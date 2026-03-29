@@ -1,0 +1,88 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const zlink_mod = b.addModule("zlink", .{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const lib_root = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const lib = b.addLibrary(.{
+        .name = "zlink",
+        .linkage = .static,
+        .root_module = lib_root,
+    });
+    b.installArtifact(lib);
+
+    const exe_root = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    exe_root.addImport("zlink", zlink_mod);
+
+    const exe = b.addExecutable(.{
+        .name = "zlink-demo",
+        .root_module = exe_root,
+    });
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run the demo executable");
+    const run_cmd = b.addRunArtifact(exe);
+    run_step.dependOn(&run_cmd.step);
+
+    const lib_tests = b.addTest(.{
+        .root_module = lib_root,
+    });
+
+    const run_lib_tests = b.addRunArtifact(lib_tests);
+
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_lib_tests.step);
+
+    const integration_test_root = b.createModule(.{
+        .root_source_file = b.path("tests/integration_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    integration_test_root.addImport("zlink", zlink_mod);
+
+    const integration_tests = b.addTest(.{
+        .root_module = integration_test_root,
+    });
+
+    const run_integration_tests = b.addRunArtifact(integration_tests);
+
+    const integration_test_step = b.step("test-integration", "Run integration tests");
+    integration_test_step.dependOn(&run_integration_tests.step);
+
+    const perf_test_root = b.createModule(.{
+        .root_source_file = b.path("tests/perf_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    perf_test_root.addImport("zlink", zlink_mod);
+
+    const perf_tests = b.addTest(.{
+        .root_module = perf_test_root,
+    });
+
+    const run_perf_tests = b.addRunArtifact(perf_tests);
+
+    const perf_test_step = b.step("test-perf", "Run performance tests");
+    perf_test_step.dependOn(&run_perf_tests.step);
+
+    const all_tests_step = b.step("test-all", "Run all tests");
+    all_tests_step.dependOn(&run_lib_tests.step);
+    all_tests_step.dependOn(&run_integration_tests.step);
+    all_tests_step.dependOn(&run_perf_tests.step);
+}

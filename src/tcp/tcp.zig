@@ -1,0 +1,329 @@
+/// TCP传输层模块
+/// TCP transport layer module
+///
+/// 功能说明：
+/// - 解析和构建TCP段
+/// - 支持IPv4和IPv6
+/// - 面向连接的可靠传输
+///
+/// TCP头格式 (20字节基本头):
+/// +------+------+------+------+
+/// | Source Port   | Dest Port  |  0-3
+/// +------+------+------+------+
+/// | Sequence Number           |  4-7
+/// +------+------+------+------+
+/// | Acknowledgment Number     |  8-11
+/// +------+------+------+------+
+/// | Data |Reserved|U|A|P|R|S|F|  12-15
+/// |Offset|      |R|C|S|S|Y|I|
+/// |      |      |G|K|H|T|N|N|
+/// +------+------+------+------+
+/// | Window        | Checksum   |  16-19
+/// +------+------+------+------+
+/// | Urgent Pointer            |  20-23
+/// +------+------+------+------+
+
+const std = @import("std");
+const core = @import("../core/types.zig");
+const worker_ctx = @import("../core/worker_ctx.zig");
+const mem = @import("../mem/buffer.zig");
+const ipv4 = @import("../l3/ipv4.zig");
+const ipv6 = @import("../l3/ipv6.zig");
+const session = @import("../session/types.zig");
+const deliver = @import("../session/deliver.zig");
+
+/// TCP头最小长度
+/// TCP header minimum length
+pub const TCP_HDR_MIN_SIZE: u16 = 20;
+
+/// TCP头最大长度
+/// TCP header maximum length
+pub const TCP_HDR_MAX_SIZE: u16 = 60;
+
+/// TCP标志位
+/// TCP flags
+pub const TCP_FLAG_FIN: u8 = 0x01;
+pub const TCP_FLAG_SYN: u8 = 0x02;
+pub const TCP_FLAG_RST: u8 = 0x04;
+pub const TCP_FLAG_PSH: u8 = 0x08;
+pub const TCP_FLAG_ACK: u8 = 0x10;
+pub const TCP_FLAG_URG: u8 = 0x20;
+pub const TCP_FLAG_ECE: u8 = 0x40;
+pub const TCP_FLAG_CWR: u8 = 0x80;
+
+/// TCP头结构
+/// TCP header structure
+pub const TcpHdr = packed struct {
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    data_offset_flags: u16,
+    window: u16,
+    checksum: u16,
+    urgent_ptr: u16,
+};
+
+/// TCP解析结果
+/// TCP parse result
+pub const TcpView = struct {
+    hdr: TcpHdr,
+    seq_num: u32,
+    ack_num: u32,
+    data_offset: u8,
+    flags: u8,
+    window: u16,
+    payload_offset: u16,
+    payload_len: u16,
+};
+
+/// 获取数据偏移(字节)
+/// Get data offset in bytes
+pub fn dataOffsetBytes(hdr: *const TcpHdr) u8 {
+    const offset_words = (@as(u8, @truncate(std.mem.bigToNative(u16, hdr.data_offset_flags) >> 12)) & 0x0F);
+    return offset_words * 4;
+}
+
+/// 获取标志位
+/// Get flags
+pub fn flags(hdr: *const TcpHdr) u8 {
+    return @as(u8, @truncate(std.mem.bigToNative(u16, hdr.data_offset_flags))) & 0xFF;
+}
+
+/// 解析TCP头
+/// Parse TCP header from buffer
+pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
+    if (buf.len < TCP_HDR_MIN_SIZE) return core.Error.Invalid;
+
+    const data = mem.slice(buf);
+    const hdr_ptr: *const TcpHdr = @ptrCast(@alignCast(data[0..TCP_HDR_MIN_SIZE]));
+    const hdr = hdr_ptr.*;
+
+    const offset_bytes = dataOffsetBytes(&hdr);
+    if (offset_bytes < TCP_HDR_MIN_SIZE or offset_bytes > TCP_HDR_MAX_SIZE) return core.Error.Invalid;
+    if (buf.len < offset_bytes) return core.Error.Invalid;
+
+    const payload_len = if (buf.len > offset_bytes) buf.len - offset_bytes else 0;
+
+    return TcpView{
+        .hdr = hdr,
+        .seq_num = std.mem.bigToNative(u32, hdr.seq_num),
+        .ack_num = std.mem.bigToNative(u32, hdr.ack_num),
+        .data_offset = offset_bytes,
+        .flags = flags(&hdr),
+        .window = std.mem.bigToNative(u16, hdr.window),
+        .payload_offset = offset_bytes,
+        .payload_len = payload_len,
+    };
+}
+
+/// 写入TCP头
+/// Write TCP header to buffer
+pub fn write(buf: *mem.Buffer, hdr: TcpHdr) core.Error!void {
+    const offset_bytes = dataOffsetBytes(&hdr);
+    const hdr_space = try mem.prepend(buf, offset_bytes);
+
+    var native_hdr = TcpHdr{
+        .src_port = std.mem.nativeToBig(u16, hdr.src_port),
+        .dst_port = std.mem.nativeToBig(u16, hdr.dst_port),
+        .seq_num = std.mem.nativeToBig(u32, hdr.seq_num),
+        .ack_num = std.mem.nativeToBig(u32, hdr.ack_num),
+        .data_offset_flags = std.mem.nativeToBig(u16, hdr.data_offset_flags),
+        .window = std.mem.nativeToBig(u16, hdr.window),
+        .checksum = std.mem.nativeToBig(u16, hdr.checksum),
+        .urgent_ptr = std.mem.nativeToBig(u16, hdr.urgent_ptr),
+    };
+
+    @memcpy(hdr_space[0..TCP_HDR_MIN_SIZE], std.mem.asBytes(&native_hdr));
+}
+
+/// 构建TCP头数据偏移和标志字段
+/// Build TCP header data offset and flags field
+pub fn buildOffsetFlags(data_offset_words: u8, tcp_flags: u8) u16 {
+    return (@as(u16, data_offset_words & 0x0F) << 12) | @as(u16, tcp_flags);
+}
+
+/// 折叠校验和
+/// Fold checksum to 16 bits
+fn foldChecksum(sum: u32) u16 {
+    var s = sum;
+    while (s >> 16 != 0) {
+        s = (s & 0xFFFF) + (s >> 16);
+    }
+    return @truncate(s);
+}
+
+/// 计算IPv4伪首部校验和
+/// Calculate IPv4 pseudo header checksum
+pub fn checksumIpv4(src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, length: u16, payload: []const u8) u16 {
+    var sum: u32 = 0;
+
+    sum += @as(u32, (src_ip >> 16) & 0xFFFF);
+    sum += @as(u32, src_ip & 0xFFFF);
+    sum += @as(u32, (dst_ip >> 16) & 0xFFFF);
+    sum += @as(u32, dst_ip & 0xFFFF);
+    sum += @as(u32, @intFromEnum(core.Proto.tcp));
+    sum += @as(u32, length);
+
+    sum = foldChecksum(sum);
+
+    var i: usize = 0;
+    while (i + 1 < payload.len) : (i += 2) {
+        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
+    }
+    if (payload.len % 2 == 1) {
+        sum += @as(u32, payload[payload.len - 1]) << 8;
+    }
+
+    return foldChecksum(sum);
+}
+
+/// 计算IPv6伪首部校验和
+/// Calculate IPv6 pseudo header checksum
+pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, payload: []const u8) u16 {
+    var sum: u32 = 0;
+
+    var i: usize = 0;
+    while (i + 1 < src_ip.len) : (i += 2) {
+        sum += @as(u32, src_ip[i]) << 8 | @as(u32, src_ip[i + 1]);
+    }
+
+    i = 0;
+    while (i + 1 < dst_ip.len) : (i += 2) {
+        sum += @as(u32, dst_ip[i]) << 8 | @as(u32, dst_ip[i + 1]);
+    }
+
+    sum += @as(u32, ipv6.IPV6_NEXT_TCP);
+    sum += @as(u32, length);
+
+    sum = foldChecksum(sum);
+
+    i = 0;
+    while (i + 1 < payload.len) : (i += 2) {
+        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
+    }
+    if (payload.len % 2 == 1) {
+        sum += @as(u32, payload[payload.len - 1]) << 8;
+    }
+
+    return foldChecksum(sum);
+}
+
+/// 处理IPv4上的TCP接收
+/// Handle TCP receive on IPv4
+pub fn handleRx(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer, ip: ipv4.Ipv4View) core.Error!void {
+    const tcp_view = try parse(buf);
+
+    const key = session.PcbKey{
+        .proto = .tcp,
+        .local_ip = ip.hdr.dst,
+        .local_port = tcp_view.hdr.dst_port,
+        .remote_ip = ip.hdr.src,
+        .remote_port = tcp_view.hdr.src_port,
+    };
+
+    if (ctx.sessions.lookup(key)) |sock| {
+        deliver.tcp(sock.id, buf, tcp_view.payload_offset, tcp_view.payload_len);
+    }
+}
+
+/// 处理IPv6上的TCP接收
+/// Handle TCP receive on IPv6
+pub fn handleRxIpv6(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer, ip6: ipv6.Ipv6View) core.Error!void {
+    _ = ip6;
+    const tcp_view = try parse(buf);
+
+    const key = session.PcbKey{
+        .proto = .tcp,
+        .local_ip = 0,
+        .local_port = tcp_view.hdr.dst_port,
+        .remote_ip = 0,
+        .remote_port = tcp_view.hdr.src_port,
+    };
+
+    if (ctx.sessions.lookup(key)) |sock| {
+        deliver.tcp(sock.id, buf, tcp_view.payload_offset, tcp_view.payload_len);
+    }
+}
+
+/// 开始监听
+/// Start listening
+pub fn listen(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId) core.Error!void {
+    _ = ctx;
+    _ = sock;
+    return core.Error.NotSupported;
+}
+
+/// 发起连接
+/// Initiate connection
+pub fn connect(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId) core.Error!void {
+    _ = ctx;
+    _ = sock;
+    return core.Error.NotSupported;
+}
+
+/// 发送数据
+/// Send data
+pub fn send(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId, data: []const u8) core.Error!usize {
+    _ = ctx;
+    _ = sock;
+    _ = data;
+    return core.Error.NotSupported;
+}
+
+/// 接收数据
+/// Receive data
+pub fn recv(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId, out: []u8) core.Error!usize {
+    _ = ctx;
+    _ = sock;
+    _ = out;
+    return core.Error.NotSupported;
+}
+
+/// 重传超时处理
+/// Handle retransmission timeout
+pub fn onRetransmitTimeout(ctx: *worker_ctx.WorkerCtx, pcb: session.PcbId) core.Error!void {
+    _ = ctx;
+    _ = pcb;
+    return core.Error.NotSupported;
+}
+
+test "tcp parse and write" {
+    const testing = std.testing;
+
+    var data: [128]u8 = undefined;
+    var buf = mem.Buffer{
+        .data = &data,
+        .head = 128,
+        .len = 0,
+        .capacity = 128,
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    const test_payload = "hello";
+    try mem.copyFrom(&buf, test_payload);
+
+    const offset_flags = buildOffsetFlags(5, TCP_FLAG_ACK);
+    const hdr = TcpHdr{
+        .src_port = 12345,
+        .dst_port = 80,
+        .seq_num = 1000,
+        .ack_num = 2000,
+        .data_offset_flags = offset_flags,
+        .window = 65535,
+        .checksum = 0,
+        .urgent_ptr = 0,
+    };
+    try write(&buf, hdr);
+
+    try testing.expectEqual(TCP_HDR_MIN_SIZE + test_payload.len, buf.len);
+
+    const view = try parse(&buf);
+    try testing.expectEqual(@as(u16, 12345), std.mem.bigToNative(u16, view.hdr.src_port));
+    try testing.expectEqual(@as(u16, 80), std.mem.bigToNative(u16, view.hdr.dst_port));
+    try testing.expectEqual(@as(u32, 1000), view.seq_num);
+    try testing.expectEqual(@as(u32, 2000), view.ack_num);
+    try testing.expectEqual(TCP_FLAG_ACK, view.flags);
+}

@@ -100,20 +100,32 @@ pub const RxQueue = struct {
     }
 };
 
-/// 套接字接收队列表
-/// Socket receive queue table
-pub var socket_rx_queues: [MAX_SOCKETS]RxQueue = [_]RxQueue{RxQueue.init()} ** MAX_SOCKETS;
+/// 连接接收队列别名
+/// Connection receive queue alias
+pub const ConnRxQueue = RxQueue;
+
+/// 连接接收条目别名
+/// Connection receive entry alias
+pub const ConnRxEntry = RxEntry;
 
 /// 最大套接字数量
 /// Maximum number of sockets
 pub const MAX_SOCKETS: usize = 1024;
 
-/// 分发UDP数据到套接字
-/// Deliver UDP data to socket
+/// 连接接收队列表
+/// Connection receive queue table
+pub var conn_rx_queues: [MAX_SOCKETS]ConnRxQueue = [_]ConnRxQueue{ConnRxQueue.init()} ** MAX_SOCKETS;
+
+/// 过渡期别名：当前实现仍有 socket 语义调用点
+/// Transitional alias for current socket-oriented call sites
+pub const socket_rx_queues = &conn_rx_queues;
+
+/// 分发UDP数据到连接
+/// Deliver UDP data to connection
 pub fn udp(sock: types.SocketId, buf: *mem.Buffer) void {
     if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return;
 
-    var queue = &socket_rx_queues[sock];
+    var queue = &conn_rx_queues[sock];
 
     const entry = RxEntry{
         .buf = buf,
@@ -126,12 +138,19 @@ pub fn udp(sock: types.SocketId, buf: *mem.Buffer) void {
     queue.push(entry) catch {};
 }
 
-/// 分发TCP数据到套接字
-/// Deliver TCP data to socket
+/// 通过连接句柄分发UDP数据
+/// Deliver UDP data by connection handle
+pub fn udpHandle(handle: types.ConnHandle, buf: *mem.Buffer) void {
+    if (!handle.isValid()) return;
+    udp(@intCast(handle.slot), buf);
+}
+
+/// 分发TCP数据到连接
+/// Deliver TCP data to connection
 pub fn tcp(sock: types.SocketId, buf: *mem.Buffer, payload_off: u16, payload_len: u16) void {
     if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return;
 
-    var queue = &socket_rx_queues[sock];
+    var queue = &conn_rx_queues[sock];
 
     const entry = RxEntry{
         .buf = buf,
@@ -144,37 +163,65 @@ pub fn tcp(sock: types.SocketId, buf: *mem.Buffer, payload_off: u16, payload_len
     queue.push(entry) catch {};
 }
 
-/// 从套接字接收队列获取数据
-/// Receive data from socket receive queue
+/// 通过连接句柄分发TCP数据
+/// Deliver TCP data by connection handle
+pub fn tcpHandle(handle: types.ConnHandle, buf: *mem.Buffer, payload_off: u16, payload_len: u16) void {
+    if (!handle.isValid()) return;
+    tcp(@intCast(handle.slot), buf, payload_off, payload_len);
+}
+
+/// 从连接接收队列获取数据
+/// Receive data from connection receive queue
 pub fn recvFromQueue(sock: types.SocketId) ?RxEntry {
     if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return null;
 
-    var queue = &socket_rx_queues[sock];
+    var queue = &conn_rx_queues[sock];
     return queue.pop();
 }
 
-/// 获取套接字接收队列长度
-/// Get socket receive queue length
+/// 通过连接句柄从接收队列获取数据
+/// Receive data from queue by connection handle
+pub fn recvFromConn(handle: types.ConnHandle) ?ConnRxEntry {
+    if (!handle.isValid()) return null;
+    return recvFromQueue(@intCast(handle.slot));
+}
+
+/// 获取连接接收队列长度
+/// Get connection receive queue length
 pub fn queueLen(sock: types.SocketId) u16 {
     if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return 0;
 
-    return socket_rx_queues[sock].len();
+    return conn_rx_queues[sock].len();
 }
 
-/// 初始化套接字接收队列
-/// Initialize socket receive queue
+/// 通过连接句柄获取接收队列长度
+/// Get receive queue length by connection handle
+pub fn queueLenConn(handle: types.ConnHandle) u16 {
+    if (!handle.isValid()) return 0;
+    return queueLen(@intCast(handle.slot));
+}
+
+/// 初始化连接接收队列
+/// Initialize connection receive queue
 pub fn initQueue(sock: types.SocketId) void {
     if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return;
 
-    socket_rx_queues[sock] = RxQueue.init();
+    conn_rx_queues[sock] = ConnRxQueue.init();
 }
 
-/// 清空套接字接收队列
-/// Clear socket receive queue
+/// 清空连接接收队列
+/// Clear connection receive queue
 pub fn clearQueue(sock: types.SocketId) void {
     if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return;
 
-    socket_rx_queues[sock].clear();
+    conn_rx_queues[sock].clear();
+}
+
+/// 通过连接句柄清空接收队列
+/// Clear receive queue by connection handle
+pub fn clearConnQueue(handle: types.ConnHandle) void {
+    if (!handle.isValid()) return;
+    clearQueue(@intCast(handle.slot));
 }
 
 test "rx queue operations" {

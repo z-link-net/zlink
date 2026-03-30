@@ -9,6 +9,21 @@ const ipv6 = @import("../l3/ipv6.zig");
 const udp = @import("../udp/udp.zig");
 const tcp = @import("../tcp/tcp.zig");
 
+/// 过渡期 runtime helper。
+/// Transitional runtime helper.
+///
+/// 说明：
+/// - 该文件属于当前仓库中的历史 runtime 方向残留
+/// - 它不是协议核心库的推荐 public boundary
+/// - 长期应移入第 2 步用户态高性能协议栈项目
+/// - 当前仅作为兼容层保留，避免打断现有调用路径
+
+/// 运行一次轮询循环。
+/// Run one polling iteration.
+///
+/// 注意：
+/// - 这是过渡期 helper，而非未来 Engine API
+/// - 当前 `now_ns` / timer 消费逻辑仍较简化
 pub fn runOnce(ctx: *worker_ctx.WorkerCtx) types.Error!void {
     var rx_buf: [64]netif.RxPacket = undefined;
     const n = try ctx.netif.pollRx(rx_buf[0..]);
@@ -56,6 +71,12 @@ pub fn runOnce(ctx: *worker_ctx.WorkerCtx) types.Error!void {
     }
 }
 
+/// 持续运行轮询循环。
+/// Run the polling loop continuously.
+///
+/// 注意：
+/// - 该函数属于 runtime 风格接口
+/// - 后续应由外部项目接管，不应继续作为当前仓库主模型扩展
 pub fn run(ctx: *worker_ctx.WorkerCtx) !void {
     while (true) {
         _ = try runOnce(ctx);

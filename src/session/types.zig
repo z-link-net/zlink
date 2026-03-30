@@ -1,19 +1,57 @@
-/// 会话类型定义模块
-/// Session type definitions module
+/// 会话与句柄类型定义模块
+/// Session and handle type definitions module
 ///
 /// 功能说明：
-/// - 定义会话标识符类型
-/// - 定义会话键类型
-/// - 定义会话状态类型
+/// - 定义协议核心库稳定句柄类型
+/// - 定义过渡期会话标识符与查找键
+/// - 为后续 Engine / Event 边界收敛预留类型基础
 
 const core = @import("../core/types.zig");
 
-/// 套接字ID类型
-/// Socket ID type
+/// 句柄槽位索引
+/// Handle slot index
+pub const HandleIndex = u32;
+
+/// 句柄世代计数
+/// Handle generation counter
+pub const HandleGeneration = u32;
+
+/// 连接句柄
+/// Stable external handle for a connection
+pub const ConnHandle = struct {
+    slot: HandleIndex,
+    generation: HandleGeneration,
+
+    pub fn invalid() ConnHandle {
+        return .{ .slot = 0, .generation = 0 };
+    }
+
+    pub fn isValid(self: ConnHandle) bool {
+        return self.slot != 0;
+    }
+};
+
+/// 监听器句柄
+/// Stable external handle for a listener
+pub const ListenerHandle = struct {
+    slot: HandleIndex,
+    generation: HandleGeneration,
+
+    pub fn invalid() ListenerHandle {
+        return .{ .slot = 0, .generation = 0 };
+    }
+
+    pub fn isValid(self: ListenerHandle) bool {
+        return self.slot != 0;
+    }
+};
+
+/// 过渡期套接字 ID
+/// Transitional socket identifier kept for compatibility with current code
 pub const SocketId = u32;
 
-/// 协议控制块ID类型
-/// Protocol Control Block ID type
+/// 过渡期协议控制块 ID
+/// Transitional PCB identifier kept for compatibility with current code
 pub const PcbId = u32;
 
 /// 无效的套接字ID
@@ -37,6 +75,77 @@ pub const PcbKey = struct {
     remote_ip: core.Ipv4Addr,
     /// 远程端口
     remote_port: core.Port,
+};
+
+/// 对外地址结构
+/// External address structure
+pub const SockAddr = struct {
+    /// IPv4 地址
+    ip: core.Ipv4Addr,
+    /// 端口号
+    port: core.Port,
+};
+
+/// 引擎导出的事件类型
+/// Engine-exported event types
+pub const EventType = enum(u8) {
+    accept_ready,
+    connected,
+    recv_ready,
+    send_ready,
+    closed,
+    reset,
+    err,
+};
+
+/// 事件中的三层协议提示
+/// Layer-3 protocol hint for events
+pub const EventL3Proto = enum(u8) {
+    arp,
+    ipv4,
+    ipv6,
+};
+
+/// 事件中的四层协议提示
+/// Layer-4 protocol hint for events
+pub const EventL4Proto = enum(u8) {
+    udp,
+    tcp,
+    icmpv6,
+};
+
+/// 引擎事件
+/// Stable engine event structure
+pub const Event = struct {
+    typ: EventType,
+    conn: ?ConnHandle = null,
+    listener: ?ListenerHandle = null,
+    l3_proto: ?EventL3Proto = null,
+    l4_proto: ?EventL4Proto = null,
+    readable_bytes: u32 = 0,
+    writable_bytes: u32 = 0,
+    err: ?core.Error = null,
+};
+
+/// 待发送逻辑帧元数据
+/// Pending logical TX frame metadata
+pub const TxFrameMeta = struct {
+    frame_len: u16,
+    l3_proto: enum(u8) {
+        ipv4,
+        ipv6,
+    },
+    l4_proto: ?core.Proto = null,
+};
+
+/// 协议核心统计信息
+/// Protocol engine statistics
+pub const Stats = struct {
+    rx_frames: u64 = 0,
+    tx_frames: u64 = 0,
+    dropped_frames: u64 = 0,
+    udp_datagrams: u64 = 0,
+    tcp_segments: u64 = 0,
 };
 
 /// TCP连接状态
@@ -104,15 +213,6 @@ pub const SessionEntry = struct {
     recv_window: u16,
     /// 发送窗口大小
     send_window: u16,
-};
-
-/// 套接字地址结构
-/// Socket address structure
-pub const SockAddr = struct {
-    /// IP地址
-    ip: core.Ipv4Addr,
-    /// 端口号
-    port: core.Port,
 };
 
 /// 套接字选项

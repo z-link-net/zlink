@@ -1,6 +1,7 @@
 build.zig.zon
-.claude
+.claude/
 .zig-cache
 .docs/
 readme-prompt.md
 zig-out/
+.prompt/

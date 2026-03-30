@@ -35,10 +35,14 @@ pub const SessionState = enum {
 pub const Session = struct {
     /// 会话键
     key: types.PcbKey,
-    /// Socket ID
+    /// 过渡期 Socket ID（当前实现仍在使用）
     socket_id: types.SocketId,
-    /// PCB ID
+    /// 过渡期 PCB ID（当前实现仍在使用）
     pcb_id: types.PcbId,
+    /// 稳定连接句柄代数
+    conn_generation: types.HandleGeneration,
+    /// 稳定监听器句柄代数
+    listener_generation: types.HandleGeneration,
     /// 会话状态
     state: SessionState,
     /// TCP状态 (仅TCP使用)
@@ -47,6 +51,14 @@ pub const Session = struct {
     in_use: bool,
     /// 下一个条目 (哈希冲突链)
     next: ?u32,
+
+    pub fn connHandle(self: *const Session) types.ConnHandle {
+        return .{ .slot = self.socket_id, .generation = self.conn_generation };
+    }
+
+    pub fn listenerHandle(self: *const Session) types.ListenerHandle {
+        return .{ .slot = self.socket_id, .generation = self.listener_generation };
+    }
 };
 
 /// 会话表结构
@@ -64,6 +76,10 @@ pub const SessionTable = struct {
     next_socket_id: types.SocketId,
     /// 下一个PCB ID
     next_pcb_id: types.PcbId,
+    /// 下一连接句柄代数
+    next_conn_generation: types.HandleGeneration,
+    /// 下一监听器句柄代数
+    next_listener_generation: types.HandleGeneration,
     /// 当前会话数
     count: u32,
 
@@ -94,6 +110,8 @@ pub const SessionTable = struct {
             .free_head = 0,
             .next_socket_id = 1,
             .next_pcb_id = 1,
+            .next_conn_generation = 1,
+            .next_listener_generation = 1,
             .count = 0,
         };
     }
@@ -127,7 +145,7 @@ pub const SessionTable = struct {
     /// 创建UDP会话
     /// Create UDP session
     /// 参数 local: 本地端口
-    /// 返回: Socket ID
+    /// 返回: 过渡期 Socket ID（后续将收敛为稳定 ConnHandle）
     pub fn createUdp(self: *SessionTable, local: core.Port) core.Error!types.SocketId {
         const idx = self.free_head orelse return core.Error.NoMem;
         const session = &self.sessions[idx];
@@ -138,6 +156,9 @@ pub const SessionTable = struct {
 
         const pcb_id = self.next_pcb_id;
         self.next_pcb_id += 1;
+
+        const conn_generation = self.next_conn_generation;
+        self.next_conn_generation +|= 1;
 
         const key = types.PcbKey{
             .proto = .udp,
@@ -150,6 +171,8 @@ pub const SessionTable = struct {
         session.key = key;
         session.socket_id = socket_id;
         session.pcb_id = pcb_id;
+        session.conn_generation = conn_generation;
+        session.listener_generation = 0;
         session.state = .established;
         session.tcp_state = .closed;
         session.in_use = true;
@@ -163,10 +186,18 @@ pub const SessionTable = struct {
         return socket_id;
     }
 
+    /// 创建UDP连接句柄
+    /// Create UDP connection handle
+    pub fn createUdpHandle(self: *SessionTable, local: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.createUdp(local);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.connHandle();
+    }
+
     /// 创建TCP监听器
     /// Create TCP listener
     /// 参数 local: 本地端口
-    /// 返回: Socket ID
+    /// 返回: 过渡期 Socket ID（后续将收敛为稳定 ListenerHandle）
     pub fn createTcpListener(self: *SessionTable, local: core.Port) core.Error!types.SocketId {
         const idx = self.free_head orelse return core.Error.NoMem;
         const session = &self.sessions[idx];
@@ -177,6 +208,9 @@ pub const SessionTable = struct {
 
         const pcb_id = self.next_pcb_id;
         self.next_pcb_id += 1;
+
+        const listener_generation = self.next_listener_generation;
+        self.next_listener_generation +|= 1;
 
         const key = types.PcbKey{
             .proto = .tcp,
@@ -189,6 +223,8 @@ pub const SessionTable = struct {
         session.key = key;
         session.socket_id = socket_id;
         session.pcb_id = pcb_id;
+        session.conn_generation = 0;
+        session.listener_generation = listener_generation;
         session.state = .listening;
         session.tcp_state = .listen;
         session.in_use = true;
@@ -202,11 +238,19 @@ pub const SessionTable = struct {
         return socket_id;
     }
 
+    /// 创建TCP监听器句柄
+    /// Create TCP listener handle
+    pub fn createTcpListenerHandle(self: *SessionTable, local: core.Port) core.Error!types.ListenerHandle {
+        const sock = try self.createTcpListener(local);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.listenerHandle();
+    }
+
     /// 创建TCP连接
     /// Create TCP connection
     /// 参数 dst_ip: 目标IP
     /// 参数 dst_port: 目标端口
-    /// 返回: Socket ID
+    /// 返回: 过渡期 Socket ID（后续将收敛为稳定 ConnHandle）
     pub fn connectTcp(self: *SessionTable, dst_ip: core.Ipv4Addr, dst_port: core.Port) core.Error!types.SocketId {
         const idx = self.free_head orelse return core.Error.NoMem;
         const session = &self.sessions[idx];
@@ -217,6 +261,9 @@ pub const SessionTable = struct {
 
         const pcb_id = self.next_pcb_id;
         self.next_pcb_id += 1;
+
+        const conn_generation = self.next_conn_generation;
+        self.next_conn_generation +|= 1;
 
         const key = types.PcbKey{
             .proto = .tcp,
@@ -229,6 +276,8 @@ pub const SessionTable = struct {
         session.key = key;
         session.socket_id = socket_id;
         session.pcb_id = pcb_id;
+        session.conn_generation = conn_generation;
+        session.listener_generation = 0;
         session.state = .connecting;
         session.tcp_state = .syn_sent;
         session.in_use = true;
@@ -240,6 +289,14 @@ pub const SessionTable = struct {
         self.count += 1;
 
         return socket_id;
+    }
+
+    /// 创建TCP连接句柄
+    /// Create TCP connection handle
+    pub fn connectTcpHandle(self: *SessionTable, dst_ip: core.Ipv4Addr, dst_port: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.connectTcp(dst_ip, dst_port);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.connHandle();
     }
 
     /// 关闭会话
@@ -286,6 +343,24 @@ pub const SessionTable = struct {
             }
         }
         return null;
+    }
+
+    /// 根据连接句柄获取会话
+    /// Get session by connection handle
+    pub fn getByConnHandle(self: *SessionTable, handle: types.ConnHandle) ?*Session {
+        if (!handle.isValid()) return null;
+        const session = self.getBySocket(@intCast(handle.slot)) orelse return null;
+        if (session.conn_generation != handle.generation) return null;
+        return session;
+    }
+
+    /// 根据监听器句柄获取会话
+    /// Get session by listener handle
+    pub fn getByListenerHandle(self: *SessionTable, handle: types.ListenerHandle) ?*Session {
+        if (!handle.isValid()) return null;
+        const session = self.getBySocket(@intCast(handle.slot)) orelse return null;
+        if (session.listener_generation != handle.generation) return null;
+        return session;
     }
 
     /// 计算键哈希值

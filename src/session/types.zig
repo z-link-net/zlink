@@ -62,6 +62,13 @@ pub const SOCKET_ID_INVALID: SocketId = 0;
 /// Invalid PCB ID
 pub const PCB_ID_INVALID: PcbId = 0;
 
+/// 地址族
+/// Address family
+pub const AddressFamily = enum(u8) {
+    ipv4,
+    ipv6,
+};
+
 /// 会话键结构
 /// Session key structure for lookup
 pub const PcbKey = struct {
@@ -131,11 +138,9 @@ pub const Event = struct {
 /// Pending logical TX frame metadata
 pub const TxFrameMeta = struct {
     frame_len: u16,
-    l3_proto: enum(u8) {
-        ipv4,
-        ipv6,
-    },
-    l4_proto: ?core.Proto = null,
+    payload_len: u16,
+    l3_proto: EventL3Proto,
+    l4_proto: ?EventL4Proto = null,
 };
 
 /// 协议核心统计信息

@@ -3,11 +3,13 @@
 ///
 /// 功能说明：
 /// - 这是面向当前代码的过渡封装层
-/// - 保留旧的 runtime 风格调用接口
-/// - 同时开始暴露 handle-oriented 兼容接口
-/// - 长期目标是被 Engine 边界替代，而不是继续扩展为 runtime 主入口
+/// - 保留旧的 runtime 风格调用接口，避免立即打断历史路径
+/// - 同时暴露少量 handle-oriented 兼容接口
+/// - 不应继续扩展为新的主边界
+/// - 长期目标是由 `src/core/engine.zig` 提供的 Engine API 取代
 
 const core_types = @import("../core/types.zig");
+const engine_mod = @import("../core/engine.zig");
 const worker_ctx = @import("../core/worker_ctx.zig");
 const session = @import("../session/types.zig");
 const deliver = @import("../session/deliver.zig");
@@ -15,6 +17,34 @@ const buffer = @import("../mem/buffer.zig");
 const udp_mod = @import("../udp/udp.zig");
 const tcp_mod = @import("../tcp/tcp.zig");
 const tcp_state = @import("../tcp/state.zig");
+
+/// 稳定 Engine 类型
+/// Stable Engine type
+pub const Engine = engine_mod.Engine;
+
+/// 借用的输入帧视图
+/// Borrowed packet view
+pub const PacketView = engine_mod.PacketView;
+
+/// 协议事件
+/// Protocol event
+pub const Event = engine_mod.Event;
+
+/// 事件类型
+/// Event type
+pub const EventType = engine_mod.EventType;
+
+/// 待发送帧元数据
+/// Pending TX frame metadata
+pub const TxFrameMeta = engine_mod.TxFrameMeta;
+
+/// 协议统计
+/// Protocol statistics
+pub const Stats = engine_mod.Stats;
+
+/// Deadline
+/// Deadline type
+pub const Deadline = engine_mod.Deadline;
 
 /// 过渡期套接字ID类型
 /// Transitional socket ID type
@@ -35,6 +65,128 @@ pub const SockAddr = session.SockAddr;
 /// 套接字选项
 /// Socket options
 pub const SockOpt = session.SockOpt;
+
+/// 新主边界：Engine-first wrappers
+/// New primary boundary: Engine-first wrappers
+pub fn initEngine(allocator: @import("std").mem.Allocator, cfg: engine_mod.Config) core_types.Error!Engine {
+    return Engine.init(allocator, cfg);
+}
+
+/// 输入借用帧到 Engine
+/// Ingest a borrowed frame into Engine
+pub fn engineIngestFrame(engine: *Engine, frame: PacketView) core_types.Error!void {
+    return engine.ingestFrame(frame);
+}
+
+/// 推进 Engine 时间
+/// Advance Engine time
+pub fn engineAdvance(engine: *Engine, now_ns: u64) core_types.Error!void {
+    return engine.advance(now_ns);
+}
+
+/// 获取下一次 deadline
+/// Get next Engine deadline
+pub fn engineNextDeadline(engine: *const Engine) Deadline {
+    return engine.nextDeadline();
+}
+
+/// 轮询一个 Engine 事件
+/// Poll one Engine event
+pub fn enginePollEvent(engine: *Engine) ?Event {
+    return engine.pollEvent();
+}
+
+/// 批量轮询 Engine 事件
+/// Poll multiple Engine events
+pub fn enginePollEvents(engine: *Engine, out: []Event) usize {
+    return engine.pollEvents(out);
+}
+
+/// 查看待发送帧元数据
+/// Peek pending TX metadata from Engine
+pub fn enginePeekTx(engine: *const Engine) ?TxFrameMeta {
+    return engine.peekTx();
+}
+
+/// 写出下一个待发送帧
+/// Serialize next pending TX frame from Engine
+pub fn engineWriteNextTx(engine: *Engine, out: []u8) core_types.Error!usize {
+    return engine.writeNextTx(out);
+}
+
+/// 获取 Engine 统计
+/// Get Engine statistics
+pub fn engineGetStats(engine: *const Engine) Stats {
+    return engine.getStats();
+}
+
+/// 创建 UDP 句柄（Engine 主边界）
+/// Open UDP handle through Engine
+pub fn engineOpenUdp(engine: *Engine, local_port: core_types.Port) core_types.Error!ConnHandle {
+    return engine.openUdp(local_port);
+}
+
+/// 创建 IPv6 UDP 句柄（Engine 主边界）
+/// Open IPv6 UDP handle through Engine
+pub fn engineOpenUdp6(engine: *Engine, local_port: core_types.Port) core_types.Error!ConnHandle {
+    return engine.openUdp6(local_port);
+}
+
+/// 创建 TCP 监听器（Engine 主边界）
+/// Create TCP listener through Engine
+pub fn engineListen(engine: *Engine, local_port: core_types.Port) core_types.Error!ListenerHandle {
+    return engine.listen(local_port);
+}
+
+/// 接受连接（Engine 主边界）
+/// Accept connection through Engine
+pub fn engineAccept(engine: *Engine, listener: ListenerHandle) core_types.Error!ConnHandle {
+    return engine.accept(listener);
+}
+
+/// 发起 IPv4 TCP 连接（Engine 主边界）
+/// Connect IPv4 TCP through Engine
+pub fn engineConnect(engine: *Engine, remote_ip: core_types.Ipv4Addr, remote_port: core_types.Port) core_types.Error!ConnHandle {
+    return engine.connect(remote_ip, remote_port);
+}
+
+/// 发起 IPv6 TCP 连接（Engine 主边界）
+/// Connect IPv6 TCP through Engine
+pub fn engineConnect6(engine: *Engine, remote_port: core_types.Port) core_types.Error!ConnHandle {
+    return engine.connect6(remote_port);
+}
+
+/// 发送数据（Engine 主边界）
+/// Send through Engine
+pub fn engineSend(engine: *Engine, conn: ConnHandle, data: []const u8) core_types.Error!usize {
+    return engine.send(conn, data);
+}
+
+/// 接收数据（Engine 主边界）
+/// Receive through Engine
+pub fn engineRecv(engine: *Engine, conn: ConnHandle, out: []u8) core_types.Error!usize {
+    return engine.recv(conn, out);
+}
+
+/// 关闭连接（Engine 主边界）
+/// Close connection through Engine
+pub fn engineClose(engine: *Engine, conn: ConnHandle) core_types.Error!void {
+    return engine.close(conn);
+}
+
+/// 中止连接（Engine 主边界）
+/// Abort connection through Engine
+pub fn engineAbort(engine: *Engine, conn: ConnHandle) core_types.Error!void {
+    return engine.abort(conn);
+}
+
+/// 旧 runtime 风格兼容接口
+/// Legacy runtime-style compatibility APIs
+///
+/// 说明：
+/// - 以下接口服务于历史 `WorkerCtx + socket-like` 路径
+/// - 不建议作为新代码入口继续扩展
+/// - 新代码应优先使用上面的 Engine-first wrappers
 
 /// 打开UDP套接字
 /// Open UDP socket
@@ -233,6 +385,10 @@ pub fn getTcpStateName(tcb: *const tcp_state.Tcb) []const u8 {
 
 /// 初始化工作上下文
 /// Initialize worker context
+///
+/// 注意：
+/// - 这是历史 runtime 路径的兼容辅助函数
+/// - 新主边界应优先使用 `core/engine.zig` 中的 Engine
 pub fn initWorkerCtx(
     id: core_types.CoreId,
     cfg: *const @import("../core/config.zig").Config,
@@ -250,24 +406,23 @@ pub fn initWorkerCtx(
         .timer = timer,
         .arp_cache = @import("../l2/arp.zig").ArpCache.init(),
         .iface = @import("../l3/iface.zig").Iface{
-            .name = [_]u8{0} ** 16,
             .mac = [_]u8{0} ** 6,
             .ip = 0,
             .netmask = 0,
-            .gateway = 0,
+            .gw = null,
             .mtu = 1500,
         },
     };
 }
 
-/// 运行事件循环一次
-/// Run event loop once
+/// 运行事件循环一次（legacy runtime path）
+/// Run event loop once (legacy runtime path)
 pub fn runOnce(ctx: *worker_ctx.WorkerCtx) core_types.Error!void {
     return @import("../core/loop.zig").runOnce(ctx);
 }
 
-/// 运行事件循环
-/// Run event loop
+/// 运行事件循环（legacy runtime path）
+/// Run event loop (legacy runtime path)
 pub fn run(ctx: *worker_ctx.WorkerCtx) !void {
     return @import("../core/loop.zig").run(ctx);
 }

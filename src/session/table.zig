@@ -41,8 +41,8 @@ pub const Session = struct {
     pcb_id: types.PcbId,
     /// 稳定连接句柄代数
     conn_generation: types.HandleGeneration,
-    /// 稳定监听器句柄代数
-    listener_generation: types.HandleGeneration,
+    /// 地址族
+    addr_family: types.AddressFamily,
     /// 会话状态
     state: SessionState,
     /// TCP状态 (仅TCP使用)
@@ -173,6 +173,7 @@ pub const SessionTable = struct {
         session.pcb_id = pcb_id;
         session.conn_generation = conn_generation;
         session.listener_generation = 0;
+        session.addr_family = .ipv4;
         session.state = .established;
         session.tcp_state = .closed;
         session.in_use = true;
@@ -190,6 +191,23 @@ pub const SessionTable = struct {
     /// Create UDP connection handle
     pub fn createUdpHandle(self: *SessionTable, local: core.Port) core.Error!types.ConnHandle {
         const sock = try self.createUdp(local);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.connHandle();
+    }
+
+    /// 创建IPv6 UDP会话
+    /// Create IPv6 UDP session
+    pub fn createUdpV6(self: *SessionTable, local: core.Port) core.Error!types.SocketId {
+        const sock = try self.createUdp(local);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        session.addr_family = .ipv6;
+        return sock;
+    }
+
+    /// 创建IPv6 UDP连接句柄
+    /// Create IPv6 UDP connection handle
+    pub fn createUdpHandleV6(self: *SessionTable, local: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.createUdpV6(local);
         const session = self.getBySocket(sock) orelse return core.Error.NotFound;
         return session.connHandle();
     }
@@ -225,6 +243,7 @@ pub const SessionTable = struct {
         session.pcb_id = pcb_id;
         session.conn_generation = 0;
         session.listener_generation = listener_generation;
+        session.addr_family = .ipv4;
         session.state = .listening;
         session.tcp_state = .listen;
         session.in_use = true;
@@ -244,6 +263,57 @@ pub const SessionTable = struct {
         const sock = try self.createTcpListener(local);
         const session = self.getBySocket(sock) orelse return core.Error.NotFound;
         return session.listenerHandle();
+    }
+
+    /// 创建已接受的TCP连接
+    /// Create an accepted TCP connection
+    pub fn createAcceptedTcp(self: *SessionTable, local_port: core.Port) core.Error!types.SocketId {
+        const idx = self.free_head orelse return core.Error.NoMem;
+        const session = &self.sessions[idx];
+        self.free_head = session.next;
+
+        const socket_id = self.next_socket_id;
+        self.next_socket_id += 1;
+
+        const pcb_id = self.next_pcb_id;
+        self.next_pcb_id += 1;
+
+        const conn_generation = self.next_conn_generation;
+        self.next_conn_generation +|= 1;
+
+        const key = types.PcbKey{
+            .proto = .tcp,
+            .local_ip = 0,
+            .local_port = local_port,
+            .remote_ip = 0,
+            .remote_port = 0,
+        };
+
+        session.key = key;
+        session.socket_id = socket_id;
+        session.pcb_id = pcb_id;
+        session.conn_generation = conn_generation;
+        session.listener_generation = 0;
+        session.addr_family = .ipv4;
+        session.state = .established;
+        session.tcp_state = .established;
+        session.in_use = true;
+
+        const hash = self.hashKey(key);
+        session.next = self.buckets[hash];
+        self.buckets[hash] = idx;
+
+        self.count += 1;
+
+        return socket_id;
+    }
+
+    /// 创建已接受的TCP连接句柄
+    /// Create accepted TCP connection handle
+    pub fn createAcceptedTcpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.createAcceptedTcp(local_port);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.connHandle();
     }
 
     /// 创建TCP连接
@@ -278,6 +348,7 @@ pub const SessionTable = struct {
         session.pcb_id = pcb_id;
         session.conn_generation = conn_generation;
         session.listener_generation = 0;
+        session.addr_family = .ipv4;
         session.state = .connecting;
         session.tcp_state = .syn_sent;
         session.in_use = true;
@@ -295,6 +366,23 @@ pub const SessionTable = struct {
     /// Create TCP connection handle
     pub fn connectTcpHandle(self: *SessionTable, dst_ip: core.Ipv4Addr, dst_port: core.Port) core.Error!types.ConnHandle {
         const sock = try self.connectTcp(dst_ip, dst_port);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.connHandle();
+    }
+
+    /// 创建IPv6 TCP连接
+    /// Create IPv6 TCP connection
+    pub fn connectTcpV6(self: *SessionTable, dst_port: core.Port) core.Error!types.SocketId {
+        const sock = try self.connectTcp(0, dst_port);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        session.addr_family = .ipv6;
+        return sock;
+    }
+
+    /// 创建IPv6 TCP连接句柄
+    /// Create IPv6 TCP connection handle
+    pub fn connectTcpHandleV6(self: *SessionTable, dst_port: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.connectTcpV6(dst_port);
         const session = self.getBySocket(sock) orelse return core.Error.NotFound;
         return session.connHandle();
     }

@@ -12,12 +12,16 @@ const config_mod = @import("config.zig");
 const handles = @import("handles.zig");
 const event_mod = @import("event.zig");
 const deadline_mod = @import("deadline.zig");
+const timer_mod = @import("../timer/timer.zig");
 const session_table_mod = @import("../session/table.zig");
 const deliver_mod = @import("../session/deliver.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
+const udp_mod = @import("../udp/udp.zig");
+const tcp_mod = @import("../tcp/tcp.zig");
+const icmpv6_mod = @import("../l3/icmpv6.zig");
 
 pub const Config = config_mod.Config;
 pub const ConnHandle = handles.ConnHandle;
@@ -30,6 +34,7 @@ pub const TxFrameMeta = event_mod.TxFrameMeta;
 pub const Stats = event_mod.Stats;
 pub const Deadline = deadline_mod.Deadline;
 pub const SessionTable = session_table_mod.SessionTable;
+pub const Timer = timer_mod.Timer;
 
 /// 借用的输入帧视图
 /// Borrowed input frame view
@@ -50,6 +55,7 @@ pub const Engine = struct {
     allocator: std.mem.Allocator,
     cfg: Config,
     sessions: SessionTable,
+    timer: Timer,
     stats: Stats = .{},
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_count: usize = 0,
@@ -64,6 +70,7 @@ pub const Engine = struct {
             .allocator = allocator,
             .cfg = cfg,
             .sessions = try SessionTable.init(allocator),
+            .timer = try Timer.init(allocator),
             .stats = .{},
             .pending_events = undefined,
             .pending_event_count = 0,
@@ -75,6 +82,7 @@ pub const Engine = struct {
     /// 释放协议引擎资源
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
+        self.timer.deinit();
         self.sessions.deinit();
     }
 
@@ -96,25 +104,10 @@ pub const Engine = struct {
         switch (eth_view.hdr.ether_type) {
             ethernet.ETHER_TYPE_IPV4 => {
                 const ip4 = try ipv4_mod.parse(&l3_buf);
+                var l4_buf = self.subBuffer(&l3_buf, ip4.payload_offset, ip4.payload_len);
                 switch (ip4.hdr.proto) {
-                    @intFromEnum(types.Proto.udp) => {
-                        try self.pushEvent(.{
-                            .typ = .recv_ready,
-                            .l3_proto = .ipv4,
-                            .l4_proto = .udp,
-                            .readable_bytes = ip4.payload_len,
-                        });
-                        return;
-                    },
-                    @intFromEnum(types.Proto.tcp) => {
-                        try self.pushEvent(.{
-                            .typ = .recv_ready,
-                            .l3_proto = .ipv4,
-                            .l4_proto = .tcp,
-                            .readable_bytes = ip4.payload_len,
-                        });
-                        return;
-                    },
+                    @intFromEnum(types.Proto.udp) => return self.handleUdpPlaceholder(.ipv4, &l4_buf),
+                    @intFromEnum(types.Proto.tcp) => return self.handleTcpPlaceholder(.ipv4, &l4_buf),
                     else => {
                         try self.pushEvent(.{
                             .typ = .err,
@@ -127,34 +120,11 @@ pub const Engine = struct {
             },
             ethernet.ETHER_TYPE_IPV6 => {
                 const ip6 = try ipv6_mod.parse(&l3_buf);
+                var l4_buf = self.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
                 switch (ip6.hdr.next_header) {
-                    ipv6_mod.IPV6_NEXT_UDP => {
-                        try self.pushEvent(.{
-                            .typ = .recv_ready,
-                            .l3_proto = .ipv6,
-                            .l4_proto = .udp,
-                            .readable_bytes = ip6.payload_len,
-                        });
-                        return;
-                    },
-                    ipv6_mod.IPV6_NEXT_TCP => {
-                        try self.pushEvent(.{
-                            .typ = .recv_ready,
-                            .l3_proto = .ipv6,
-                            .l4_proto = .tcp,
-                            .readable_bytes = ip6.payload_len,
-                        });
-                        return;
-                    },
-                    ipv6_mod.IPV6_NEXT_ICMPV6 => {
-                        try self.pushEvent(.{
-                            .typ = .recv_ready,
-                            .l3_proto = .ipv6,
-                            .l4_proto = .icmpv6,
-                            .readable_bytes = ip6.payload_len,
-                        });
-                        return;
-                    },
+                    ipv6_mod.IPV6_NEXT_UDP => return self.handleUdpPlaceholder(.ipv6, &l4_buf),
+                    ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpPlaceholder(.ipv6, &l4_buf),
+                    ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Placeholder(&l4_buf),
                     else => {
                         try self.pushEvent(.{
                             .typ = .err,
@@ -186,14 +156,46 @@ pub const Engine = struct {
     /// 推进协议时间
     /// Advance protocol time
     pub fn advance(self: *Engine, now_ns: u64) types.Error!void {
-        _ = now_ns;
-        self.deadline = null;
+        var evs: [16]timer_mod.Event = undefined;
+        const count = self.timer.poll(now_ns, evs[0..]);
+
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            switch (evs[i]) {
+                .custom => |v| {
+                    try self.pushEvent(.{
+                        .typ = .send_ready,
+                        .writable_bytes = @intCast(v),
+                    });
+                },
+                else => {
+                    try self.pushEvent(.{
+                        .typ = .err,
+                        .err = types.Error.NotSupported,
+                    });
+                },
+            }
+        }
+
+        self.deadline = self.timer.nextDeadline();
     }
 
     /// 获取下一次需要推进的 deadline
     /// Get the next deadline requiring advancement
     pub fn nextDeadline(self: *const Engine) Deadline {
         return self.deadline;
+    }
+
+    /// 创建UDP连接句柄
+    /// Create a UDP connection handle
+    pub fn openUdp(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        return self.sessions.createUdpHandle(local_port);
+    }
+
+    /// 创建IPv6 UDP连接句柄
+    /// Create an IPv6 UDP connection handle
+    pub fn openUdp6(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        return self.sessions.createUdpHandleV6(local_port);
     }
 
     /// 创建监听器
@@ -203,6 +205,8 @@ pub const Engine = struct {
         try self.pushEvent(.{
             .typ = .accept_ready,
             .listener = listener,
+            .l3_proto = .ipv4,
+            .l4_proto = .tcp,
         });
         return listener;
     }
@@ -210,18 +214,42 @@ pub const Engine = struct {
     /// 接受连接
     /// Accept a pending connection
     pub fn accept(self: *Engine, listener: ListenerHandle) types.Error!ConnHandle {
-        _ = self;
-        _ = listener;
-        return types.Error.NotSupported;
+        const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
+        const conn = try self.sessions.createAcceptedTcpHandle(session.key.local_port);
+        try self.pushEvent(.{
+            .typ = .connected,
+            .conn = conn,
+            .listener = listener,
+            .l3_proto = self.sessionL3Proto(session),
+            .l4_proto = self.sessionL4Proto(session),
+        });
+        return conn;
     }
 
     /// 发起连接
     /// Create an outgoing connection
     pub fn connect(self: *Engine, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle {
         const conn = try self.sessions.connectTcpHandle(remote_ip, remote_port);
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
         try self.pushEvent(.{
             .typ = .connected,
             .conn = conn,
+            .l3_proto = self.sessionL3Proto(session),
+            .l4_proto = self.sessionL4Proto(session),
+        });
+        return conn;
+    }
+
+    /// 发起IPv6连接
+    /// Create an outgoing IPv6 connection
+    pub fn connect6(self: *Engine, remote_port: types.Port) types.Error!ConnHandle {
+        const conn = try self.sessions.connectTcpHandleV6(remote_port);
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+        try self.pushEvent(.{
+            .typ = .connected,
+            .conn = conn,
+            .l3_proto = self.sessionL3Proto(session),
+            .l4_proto = self.sessionL4Proto(session),
         });
         return conn;
     }
@@ -234,19 +262,41 @@ pub const Engine = struct {
     /// - 当前最小实现不保留 payload 内容，只建立待发送元数据占位
     /// - 后续实现应在调用期间 copy-in 到 Engine 内部发送结构
     pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) types.Error!usize {
-        _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
         if (data.len == 0) return types.Error.Invalid;
 
         const payload_len: u16 = @intCast(data.len);
-        const frame_len: u16 = 14 + 20 + 20 + payload_len;
+        const l3_proto: EventL3Proto = switch (session.addr_family) {
+            .ipv4 => .ipv4,
+            .ipv6 => .ipv6,
+        };
+        const l4_proto: EventL4Proto = switch (session.key.proto) {
+            .tcp => .tcp,
+            .udp => .udp,
+        };
+        const ip_header_len: u16 = switch (l3_proto) {
+            .ipv4 => ipv4_mod.IPV4_HDR_MIN_SIZE,
+            .ipv6 => ipv6_mod.IPV6_HDR_SIZE,
+            .arp => return types.Error.NotSupported,
+        };
+        const l4_header_len: u16 = switch (l4_proto) {
+            .tcp => 20,
+            .udp => 8,
+            .icmpv6 => unreachable,
+        };
+        const frame_len: u16 = ethernet.ETH_HDR_SIZE + ip_header_len + l4_header_len + payload_len;
+
         self.setPendingTx(.{
             .frame_len = frame_len,
-            .l3_proto = .ipv4,
-            .l4_proto = .tcp,
+            .payload_len = payload_len,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
         });
         try self.pushEvent(.{
             .typ = .send_ready,
             .conn = conn,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
             .writable_bytes = payload_len,
         });
         return data.len;
@@ -272,20 +322,33 @@ pub const Engine = struct {
     /// Close a connection
     pub fn close(self: *Engine, conn: ConnHandle) types.Error!void {
         const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+        const l3_proto = self.sessionL3Proto(session);
+        const l4_proto = self.sessionL4Proto(session);
         self.sessions.close(session.socket_id);
         deliver_mod.clearConnQueue(conn);
         try self.pushEvent(.{
             .typ = .closed,
             .conn = conn,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
         });
     }
 
     /// 中止连接
     /// Abort a connection
     pub fn abort(self: *Engine, conn: ConnHandle) types.Error!void {
-        _ = self;
-        _ = conn;
-        return types.Error.NotSupported;
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+        const l3_proto = self.sessionL3Proto(session);
+        const l4_proto = self.sessionL4Proto(session);
+        self.sessions.close(session.socket_id);
+        deliver_mod.clearConnQueue(conn);
+        self.pending_tx = null;
+        try self.pushEvent(.{
+            .typ = .reset,
+            .conn = conn,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
+        });
     }
 
     /// 轮询一个事件
@@ -322,15 +385,81 @@ pub const Engine = struct {
     ///
     /// 所有权说明：
     /// - `out` 由调用方拥有
-    /// - 未来实现应仅写入调用方提供的缓冲区，不持有该内存
+    /// - 当前最小实现会写入协议头骨架与零值 payload
+    /// - 后续实现应用真实协议状态替换这些占位字段
     pub fn writeNextTx(self: *Engine, out: []u8) types.Error!usize {
         const meta = self.pending_tx orelse return types.Error.NotFound;
         if (out.len < meta.frame_len) return types.Error.NoMem;
 
-        @memset(out[0..meta.frame_len], 0);
+        var buf = buffer_mod.Buffer{
+            .data = out.ptr,
+            .head = @intCast(out.len),
+            .len = 0,
+            .capacity = @intCast(out.len),
+            .owner_core = 0,
+            .refcnt = 1,
+            .flags = .{},
+        };
+        buffer_mod.clear(&buf);
+
+        if (meta.payload_len > 0) {
+            const start = out.len - meta.payload_len;
+            @memset(out[start..], 0);
+            buf.head = @intCast(start);
+            buf.len = meta.payload_len;
+        }
+
+        const l4_len: u16 = switch (meta.l4_proto orelse return types.Error.NotSupported) {
+            .udp => blk: {
+                try udp_mod.write(&buf, .{
+                    .src_port = 0,
+                    .dst_port = 0,
+                    .length = udp_mod.UDP_HDR_SIZE + meta.payload_len,
+                    .checksum = 0,
+                });
+                break :blk udp_mod.UDP_HDR_SIZE;
+            },
+            .tcp => blk: {
+                try tcp_mod.write(&buf, .{
+                    .src_port = 0,
+                    .dst_port = 0,
+                    .seq_num = 0,
+                    .ack_num = 0,
+                    .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
+                    .window = 65535,
+                    .checksum = 0,
+                    .urgent_ptr = 0,
+                });
+                break :blk tcp_mod.TCP_HDR_MIN_SIZE;
+            },
+            .icmpv6 => return types.Error.NotSupported,
+        };
+
+        const ether_type: u16 = switch (meta.l3_proto) {
+            .ipv4 => blk: {
+                try ipv4_mod.write(&buf, ipv4_mod.buildHeader(self.cfg.iface.ip, 0, switch (meta.l4_proto.?) {
+                    .udp => @intFromEnum(types.Proto.udp),
+                    .tcp => @intFromEnum(types.Proto.tcp),
+                    .icmpv6 => return types.Error.NotSupported,
+                }, l4_len + meta.payload_len));
+                break :blk ethernet.ETHER_TYPE_IPV4;
+            },
+            .ipv6 => blk: {
+                try ipv6_mod.write(&buf, ipv6_mod.buildHeader(self.cfg.ipv6_addr orelse [_]u8{0} ** 16, [_]u8{0} ** 16, switch (meta.l4_proto.?) {
+                    .udp => ipv6_mod.IPV6_NEXT_UDP,
+                    .tcp => ipv6_mod.IPV6_NEXT_TCP,
+                    .icmpv6 => ipv6_mod.IPV6_NEXT_ICMPV6,
+                }, l4_len + meta.payload_len));
+                break :blk ethernet.ETHER_TYPE_IPV6;
+            },
+            .arp => return types.Error.NotSupported,
+        };
+
+        try ethernet.buildFrame(&buf, [_]u8{0} ** 6, self.cfg.iface.mac, ether_type);
+
         self.pending_tx = null;
         self.stats.tx_frames += 1;
-        return meta.frame_len;
+        return buf.len;
     }
 
     /// 获取统计信息
@@ -339,14 +468,65 @@ pub const Engine = struct {
         return self.stats;
     }
 
+    fn handleUdpPlaceholder(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.Buffer) types.Error!void {
+        const udp = try udp_mod.parse(buf);
+        try self.pushEvent(.{
+            .typ = .recv_ready,
+            .l3_proto = l3_proto,
+            .l4_proto = .udp,
+            .readable_bytes = udp.payload_len,
+        });
+    }
+
+    fn handleTcpPlaceholder(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.Buffer) types.Error!void {
+        const tcp = try tcp_mod.parse(buf);
+        try self.pushEvent(.{
+            .typ = .recv_ready,
+            .l3_proto = l3_proto,
+            .l4_proto = .tcp,
+            .readable_bytes = tcp.payload_len,
+        });
+    }
+
+    fn handleIcmpv6Placeholder(self: *Engine, buf: *buffer_mod.Buffer) types.Error!void {
+        _ = try icmpv6_mod.parse(buf);
+        try self.pushEvent(.{
+            .typ = .recv_ready,
+            .l3_proto = .ipv6,
+            .l4_proto = .icmpv6,
+            .readable_bytes = buf.len,
+        });
+    }
+
     fn pushEvent(self: *Engine, ev: Event) types.Error!void {
         if (self.pending_event_count >= MAX_PENDING_EVENTS) return types.Error.NoMem;
         self.pending_events[self.pending_event_count] = ev;
         self.pending_event_count += 1;
     }
 
+    fn sessionL3Proto(self: *const Engine, session: *const session_table_mod.Session) EventL3Proto {
+        _ = self;
+        return switch (session.addr_family) {
+            .ipv4 => .ipv4,
+            .ipv6 => .ipv6,
+        };
+    }
+
+    fn sessionL4Proto(self: *const Engine, session: *const session_table_mod.Session) EventL4Proto {
+        _ = self;
+        return switch (session.key.proto) {
+            .tcp => .tcp,
+            .udp => .udp,
+        };
+    }
+
     fn setPendingTx(self: *Engine, meta: TxFrameMeta) void {
         self.pending_tx = meta;
+    }
+
+    fn scheduleCustomDeadline(self: *Engine, deadline_ns: u64, value: u64) types.Error!void {
+        _ = try self.timer.schedule(deadline_ns, .{ .custom = value });
+        self.deadline = self.timer.nextDeadline();
     }
 
     fn borrowedBuffer(self: *Engine, data: []const u8) buffer_mod.Buffer {
@@ -386,11 +566,16 @@ test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
         0x08, 0x00,
-        0x45, 0x00, 0x00, 0x14,
+        0x45, 0x00, 0x00, 0x28,
         0x00, 0x00, 0x00, 0x00,
         0x40, 0x06, 0x00, 0x00,
         0xc0, 0xa8, 0x01, 0x01,
         0xc0, 0xa8, 0x01, 0x02,
+        0x00, 0x50, 0x30, 0x39,
+        0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+        0x50, 0x10, 0xff, 0xff,
+        0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -399,7 +584,7 @@ test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
     try testing.expectEqual(EventType.recv_ready, ev.typ);
     try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
     try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
-    try testing.expectEqual(@as(u32, 20), ev.readable_bytes);
+    try testing.expectEqual(@as(u32, 0), ev.readable_bytes);
     try testing.expectEqual(@as(u64, 1), engine.getStats().rx_frames);
 }
 
@@ -409,11 +594,19 @@ test "engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    var frame: [14 + 40]u8 = [_]u8{0} ** (14 + 40);
+    var frame: [14 + 40 + 8]u8 = [_]u8{0} ** (14 + 40 + 8);
     frame[12] = 0x86;
     frame[13] = 0xdd;
     frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x08;
     frame[20] = 17;
+    frame[54] = 0x14;
+    frame[55] = 0xe9;
+    frame[56] = 0x00;
+    frame[57] = 0x35;
+    frame[58] = 0x00;
+    frame[59] = 0x08;
 
     try engine.ingestFrame(.{ .data = &frame });
 
@@ -421,7 +614,32 @@ test "engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
     try testing.expectEqual(EventType.recv_ready, ev.typ);
     try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
     try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
-    try testing.expectEqual(@as(u32, 40), ev.readable_bytes);
+    try testing.expectEqual(@as(u32, 0), ev.readable_bytes);
+}
+
+test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var frame: [14 + 40 + 4]u8 = [_]u8{0} ** (14 + 40 + 4);
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x04;
+    frame[20] = 58;
+    frame[54] = 128;
+    frame[55] = 0;
+
+    try engine.ingestFrame(.{ .data = &frame });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.icmpv6, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
 }
 
 test "engine ingestFrame rejects unsupported IPv4 protocol" {
@@ -470,6 +688,96 @@ test "engine ingestFrame accepts minimal ARP ethernet frame" {
     try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
 }
 
+test "engine advance processes scheduled custom deadlines" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    try engine.scheduleCustomDeadline(100, 7);
+    try testing.expectEqual(@as(?u64, 100), engine.nextDeadline());
+
+    try engine.advance(50);
+    try testing.expectEqual(@as(?u64, 100), engine.nextDeadline());
+    try testing.expect(engine.pollEvent() == null);
+
+    try engine.advance(100);
+    try testing.expect(engine.nextDeadline() == null);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    try testing.expectEqual(@as(u32, 7), ev.writable_bytes);
+}
+
+test "engine accept can allocate a connection from a listener" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    const conn = try engine.accept(listener);
+    try testing.expect(conn.isValid());
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine abort clears state and emits reset event" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    engine.setPendingTx(.{
+        .frame_len = 32,
+        .payload_len = 0,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+    });
+
+    try engine.abort(conn);
+    try testing.expect(engine.peekTx() == null);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.reset, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine openUdp allocates udp connection handle" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    try testing.expect(conn.isValid());
+}
+
+test "engine openUdp6 allocates ipv6 udp connection handle" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp6(5353);
+    try testing.expect(conn.isValid());
+}
+
 test "engine send creates pending tx metadata and send_ready event" {
     const testing = std.testing;
 
@@ -484,13 +792,83 @@ test "engine send creates pending tx metadata and send_ready event" {
 
     const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u16, 14 + 20 + 20 + 7), meta.frame_len);
+    try testing.expectEqual(@as(u16, 7), meta.payload_len);
+    try testing.expectEqual(EventL3Proto.ipv4, meta.l3_proto);
     try testing.expect(meta.l4_proto != null);
-    try testing.expectEqual(types.Proto.tcp, meta.l4_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.send_ready, ev.typ);
     try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
     try testing.expectEqual(@as(u32, 7), ev.writable_bytes);
+}
+
+test "engine send can produce udp tx metadata" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    const sent = try engine.send(conn, "dns");
+    try testing.expectEqual(@as(usize, 3), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventL3Proto.ipv4, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.udp, meta.l4_proto.?);
+    try testing.expectEqual(@as(u16, 14 + 20 + 8 + 3), meta.frame_len);
+    try testing.expectEqual(@as(u16, 3), meta.payload_len);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
+}
+
+test "engine send can produce ipv6 udp tx metadata when ipv6 is configured" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp6(5353);
+    const sent = try engine.send(conn, "v6u");
+    try testing.expectEqual(@as(usize, 3), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventL3Proto.ipv6, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.udp, meta.l4_proto.?);
+    try testing.expectEqual(@as(u16, 14 + ipv6_mod.IPV6_HDR_SIZE + 8 + 3), meta.frame_len);
+    try testing.expectEqual(@as(u16, 3), meta.payload_len);
+}
+
+test "engine send can produce ipv6 tcp tx metadata when ipv6 is configured" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.connect6(443);
+    _ = engine.pollEvent();
+
+    const sent = try engine.send(conn, "v6");
+    try testing.expectEqual(@as(usize, 2), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventL3Proto.ipv6, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
+    try testing.expectEqual(@as(u16, 14 + ipv6_mod.IPV6_HDR_SIZE + 20 + 2), meta.frame_len);
+    try testing.expectEqual(@as(u16, 2), meta.payload_len);
 }
 
 test "engine recv reads from connection delivery queue" {
@@ -567,6 +945,8 @@ test "engine listen allocates listener handle" {
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);
     try testing.expect(ev.listener != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
 }
 
 test "engine connect allocates connection handle" {
@@ -581,6 +961,8 @@ test "engine connect allocates connection handle" {
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.connected, ev.typ);
     try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
 }
 
 test "engine init and stats" {
@@ -629,19 +1011,129 @@ test "engine peekTx and writeNextTx use caller buffer" {
     defer engine.deinit();
 
     engine.setPendingTx(.{
-        .frame_len = 32,
+        .frame_len = 42,
+        .payload_len = 0,
         .l3_proto = .ipv4,
         .l4_proto = .udp,
     });
 
     const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u16, 32), meta.frame_len);
+    try testing.expectEqual(@as(u16, 42), meta.frame_len);
 
     var out: [64]u8 = undefined;
     const written = try engine.writeNextTx(out[0..]);
-    try testing.expectEqual(@as(usize, 32), written);
+    try testing.expectEqual(@as(usize, 42), written);
     try testing.expect(engine.peekTx() == null);
     try testing.expectEqual(@as(u64, 1), engine.getStats().tx_frames);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV4, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip4 = try ipv4_mod.parse(&l3_buf);
+    try testing.expectEqual(@as(u8, @intFromEnum(types.Proto.udp)), ip4.hdr.proto);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip4.payload_offset, ip4.payload_len);
+    const udp = try udp_mod.parse(&l4_buf);
+    try testing.expectEqual(@as(u16, udp_mod.UDP_HDR_SIZE), udp.hdr.length);
+}
+
+test "engine writeNextTx serializes ipv4 tcp skeleton" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.setPendingTx(.{
+        .frame_len = 54,
+        .payload_len = 0,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+    });
+
+    var out: [96]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 54), written);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV4, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip4 = try ipv4_mod.parse(&l3_buf);
+    try testing.expectEqual(@as(u8, @intFromEnum(types.Proto.tcp)), ip4.hdr.proto);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip4.payload_offset, ip4.payload_len);
+    const tcp = try tcp_mod.parse(&l4_buf);
+    try testing.expectEqual(@as(u8, tcp_mod.TCP_HDR_MIN_SIZE), tcp.data_offset);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_ACK, tcp.flags);
+}
+
+test "engine writeNextTx serializes ipv6 tcp skeleton" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    engine.setPendingTx(.{
+        .frame_len = 74,
+        .payload_len = 0,
+        .l3_proto = .ipv6,
+        .l4_proto = .tcp,
+    });
+
+    var out: [128]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 74), written);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV6, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip6 = try ipv6_mod.parse(&l3_buf);
+    try testing.expectEqual(ipv6_mod.IPV6_NEXT_TCP, ip6.hdr.next_header);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
+    const tcp = try tcp_mod.parse(&l4_buf);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_ACK, tcp.flags);
+}
+
+test "engine writeNextTx serializes ipv6 udp skeleton" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    engine.setPendingTx(.{
+        .frame_len = 62,
+        .payload_len = 0,
+        .l3_proto = .ipv6,
+        .l4_proto = .udp,
+    });
+
+    var out: [128]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 62), written);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV6, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip6 = try ipv6_mod.parse(&l3_buf);
+    try testing.expectEqual(ipv6_mod.IPV6_NEXT_UDP, ip6.hdr.next_header);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
+    const udp = try udp_mod.parse(&l4_buf);
+    try testing.expectEqual(@as(u16, udp_mod.UDP_HDR_SIZE), udp.hdr.length);
 }
 
 test "engine nextDeadline defaults to null" {

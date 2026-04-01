@@ -141,6 +141,9 @@ pub const TxFrameMeta = struct {
     payload_len: u16,
     l3_proto: EventL3Proto,
     l4_proto: ?EventL4Proto = null,
+    src_port: core.Port = 0,
+    dst_port: core.Port = 0,
+    tcp_flags: u8 = 0,
 };
 
 /// 协议核心统计信息

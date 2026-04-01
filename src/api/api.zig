@@ -34,6 +34,14 @@ pub const Event = engine_mod.Event;
 /// Event type
 pub const EventType = engine_mod.EventType;
 
+/// 事件中的三层协议提示
+/// Event L3 protocol hint
+pub const EventL3Proto = engine_mod.EventL3Proto;
+
+/// 事件中的四层协议提示
+/// Event L4 protocol hint
+pub const EventL4Proto = engine_mod.EventL4Proto;
+
 /// 待发送帧元数据
 /// Pending TX frame metadata
 pub const TxFrameMeta = engine_mod.TxFrameMeta;
@@ -136,6 +144,12 @@ pub fn engineOpenUdp6(engine: *Engine, local_port: core_types.Port) core_types.E
 /// Create TCP listener through Engine
 pub fn engineListen(engine: *Engine, local_port: core_types.Port) core_types.Error!ListenerHandle {
     return engine.listen(local_port);
+}
+
+/// 创建 IPv6 TCP 监听器（Engine 主边界）
+/// Create IPv6 TCP listener through Engine
+pub fn engineListen6(engine: *Engine, local_port: core_types.Port) core_types.Error!ListenerHandle {
+    return engine.listen6(local_port);
 }
 
 /// 接受连接（Engine 主边界）

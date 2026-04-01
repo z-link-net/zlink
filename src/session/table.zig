@@ -142,6 +142,57 @@ pub const SessionTable = struct {
         return null;
     }
 
+    /// 根据本地端口和地址族查找UDP会话
+    /// Find UDP session by local port and address family
+    pub fn findUdpByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*Session {
+        for (self.sessions) |*session| {
+            if (session.in_use and session.key.proto == .udp and session.key.local_port == local_port and session.addr_family == family) {
+                return session;
+            }
+        }
+        return null;
+    }
+
+    /// 根据本地端口查找UDP会话
+    /// Find UDP session by local port
+    pub fn findUdpByLocalPort(self: *SessionTable, local_port: core.Port) ?*Session {
+        return self.findUdpByLocalPortFamily(local_port, .ipv4);
+    }
+
+    /// 根据本地端口和地址族查找TCP监听器
+    /// Find TCP listener by local port and address family
+    pub fn findTcpListenerByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*Session {
+        for (self.sessions) |*session| {
+            if (session.in_use and session.key.proto == .tcp and session.state == .listening and session.key.local_port == local_port and session.addr_family == family) {
+                return session;
+            }
+        }
+        return null;
+    }
+
+    /// 根据本地端口查找TCP监听器
+    /// Find TCP listener by local port
+    pub fn findTcpListenerByLocalPort(self: *SessionTable, local_port: core.Port) ?*Session {
+        return self.findTcpListenerByLocalPortFamily(local_port, .ipv4);
+    }
+
+    /// 根据本地端口和地址族查找已存在TCP连接
+    /// Find active TCP connection by local port and address family
+    pub fn findTcpConnByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*Session {
+        for (self.sessions) |*session| {
+            if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.key.local_port == local_port and session.addr_family == family) {
+                return session;
+            }
+        }
+        return null;
+    }
+
+    /// 根据本地端口查找已存在TCP连接
+    /// Find active TCP connection by local port
+    pub fn findTcpConnByLocalPort(self: *SessionTable, local_port: core.Port) ?*Session {
+        return self.findTcpConnByLocalPortFamily(local_port, .ipv4);
+    }
+
     /// 创建UDP会话
     /// Create UDP session
     /// 参数 local: 本地端口
@@ -265,6 +316,23 @@ pub const SessionTable = struct {
         return session.listenerHandle();
     }
 
+    /// 创建IPv6 TCP监听器
+    /// Create IPv6 TCP listener
+    pub fn createTcpListenerV6(self: *SessionTable, local: core.Port) core.Error!types.SocketId {
+        const sock = try self.createTcpListener(local);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        session.addr_family = .ipv6;
+        return sock;
+    }
+
+    /// 创建IPv6 TCP监听器句柄
+    /// Create IPv6 TCP listener handle
+    pub fn createTcpListenerHandleV6(self: *SessionTable, local: core.Port) core.Error!types.ListenerHandle {
+        const sock = try self.createTcpListenerV6(local);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.listenerHandle();
+    }
+
     /// 创建已接受的TCP连接
     /// Create an accepted TCP connection
     pub fn createAcceptedTcp(self: *SessionTable, local_port: core.Port) core.Error!types.SocketId {
@@ -312,6 +380,23 @@ pub const SessionTable = struct {
     /// Create accepted TCP connection handle
     pub fn createAcceptedTcpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const sock = try self.createAcceptedTcp(local_port);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        return session.connHandle();
+    }
+
+    /// 创建IPv6已接受TCP连接
+    /// Create accepted IPv6 TCP connection
+    pub fn createAcceptedTcpV6(self: *SessionTable, local_port: core.Port) core.Error!types.SocketId {
+        const sock = try self.createAcceptedTcp(local_port);
+        const session = self.getBySocket(sock) orelse return core.Error.NotFound;
+        session.addr_family = .ipv6;
+        return sock;
+    }
+
+    /// 创建IPv6已接受TCP连接句柄
+    /// Create accepted IPv6 TCP connection handle
+    pub fn createAcceptedTcpHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.createAcceptedTcpV6(local_port);
         const session = self.getBySocket(sock) orelse return core.Error.NotFound;
         return session.connHandle();
     }

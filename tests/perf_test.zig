@@ -247,7 +247,7 @@ test "perf: tcp write+parse roundtrip" {
 // ─── Session 表查找 ───────────────────────────────────────────────────────────
 
 test "perf: session table lookup by port" {
-    var table = try zlink.session_table.SessionTable.init(std.testing.allocator);
+    var table = try zlink.engine.SessionTable.init(std.testing.allocator);
     defer table.deinit();
 
     var i: u16 = 0;
@@ -276,7 +276,7 @@ test "perf: session table lookup by port" {
 }
 
 test "perf: session table lookup by socket id" {
-    var table = try zlink.session_table.SessionTable.init(std.testing.allocator);
+    var table = try zlink.engine.SessionTable.init(std.testing.allocator);
     defer table.deinit();
 
     var sockets: [1000]zlink.ConnHandle = undefined;

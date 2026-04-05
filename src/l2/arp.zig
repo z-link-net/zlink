@@ -1,6 +1,6 @@
 /// ARP协议模块
 /// ARP (Address Resolution Protocol) module
-/// 
+///
 /// 功能说明：
 /// - IP地址到MAC地址的解析
 /// - ARP缓存管理
@@ -14,13 +14,9 @@
 /// +------+------+------+------+------+
 /// | Target HA (6B)    | Target PA (4B)|
 /// +------+------+------+------+------+
-
 const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
-const worker_ctx = @import("../core/worker_ctx.zig");
-const netif = @import("../netif/netif.zig");
-const eth = @import("ethernet.zig");
 const iface_mod = @import("../l3/iface.zig");
 
 /// ARP操作码
@@ -229,76 +225,6 @@ pub fn writeReply(buf: *mem.Buffer, iface: iface_mod.Iface, target_mac: core.Mac
 
     @memcpy(hdr_space[18..24], &target_mac);
     std.mem.writeInt(u32, hdr_space[24..28], target_ip, .big);
-}
-
-/// 处理接收到的ARP包
-/// Handle received ARP packet
-pub fn handleRx(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer) core.Error!void {
-    const hdr = try parse(buf);
-
-    if (hdr.htype != 1 or hdr.ptype != 0x0800) {
-        return;
-    }
-
-    if (hdr.hlen != 6 or hdr.plen != 4) {
-        return;
-    }
-
-    const now_ns: u64 = 0;
-
-    if (hdr.spa != 0) {
-        ctx.arp_cache.insert(hdr.spa, hdr.sha, now_ns);
-    }
-
-    if (hdr.tpa == ctx.iface.ip) {
-        if (hdr.oper == ARP_OP_REQUEST) {
-            try sendReply(ctx, hdr.sha, hdr.spa);
-        }
-    }
-}
-
-/// 发送ARP请求
-/// Send ARP request
-pub fn sendRequest(ctx: *worker_ctx.WorkerCtx, target_ip: core.Ipv4Addr) core.Error!void {
-    const buf = try ctx.pool.alloc(ctx.id);
-    errdefer ctx.pool.free(buf);
-
-    mem.clear(buf);
-    try writeRequest(buf, ctx.iface, target_ip);
-
-    const broadcast = core.MacAddr{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    try eth.buildFrame(buf, broadcast, ctx.iface.mac, eth.ETHER_TYPE_ARP);
-
-    const pkt = netif.TxPacket{ .buf = buf };
-    try ctx.netif.tx(pkt);
-}
-
-/// 发送ARP响应
-/// Send ARP reply
-pub fn sendReply(ctx: *worker_ctx.WorkerCtx, target_mac: core.MacAddr, target_ip: core.Ipv4Addr) core.Error!void {
-    const buf = try ctx.pool.alloc(ctx.id);
-    errdefer ctx.pool.free(buf);
-
-    mem.clear(buf);
-    try writeReply(buf, ctx.iface, target_mac, target_ip);
-    try eth.buildFrame(buf, target_mac, ctx.iface.mac, eth.ETHER_TYPE_ARP);
-
-    const pkt = netif.TxPacket{ .buf = buf };
-    try ctx.netif.tx(pkt);
-}
-
-/// 使用MAC地址发送数据
-/// Transmit with MAC address
-pub fn txWithMac(ctx: *worker_ctx.WorkerCtx, dst_mac: core.MacAddr, buf: *mem.Buffer, ether_type: u16) core.Error!void {
-    try eth.buildFrame(buf, dst_mac, ctx.iface.mac, ether_type);
-    const pkt = netif.TxPacket{ .buf = buf };
-    return ctx.netif.tx(pkt);
-}
-
-/// 解析IP地址并获取MAC (如果缓存中存在)
-/// Resolve IP address to MAC (if cached)
-pub fn resolve(ctx: *worker_ctx.WorkerCtx, ip: core.Ipv4Addr, now_ns: u64) ?core.MacAddr {
-    return ctx.arp_cache.lookup(ip, now_ns);
 }
 
 test "arp header parse" {

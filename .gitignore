@@ -7,3 +7,4 @@ zig-out/
 .prompt/
 /.kilo*
 /plans/
+/.vscode

@@ -65,29 +65,6 @@ pub const timer = @import("timer/timer.zig");
 pub const validation = @import("core/validation.zig");
 
 /// ═══════════════════════════════════════════════════════════
-/// 资源限制模块 (STABLE)
-/// 资源限制功能
-/// ═══════════════════════════════════════════════════════════
-pub const resource = @import("core/resource.zig");
-
-/// ═══════════════════════════════════════════════════════════
-/// DoS 防护模块 (STABLE)
-/// DoS 攻击防护功能
-/// ═══════════════════════════════════════════════════════════
-pub const dos_protection = @import("core/dos_protection.zig");
-
-/// ═══════════════════════════════════════════════════════════
-/// 过渡期导出 (DEPRECATED - 后续将移除)
-/// 内部实现细节，不应被外部直接使用
-/// ═══════════════════════════════════════════════════════════
-/// @deprecated 将迁入 Engine 内部或移除
-pub const session = @import("session/types.zig");
-/// @deprecated 将迁入 Engine 内部或移除
-pub const session_table = @import("session/table.zig");
-/// @deprecated 将迁入 Engine 内部或移除
-pub const deliver = @import("session/deliver.zig");
-
-/// ═══════════════════════════════════════════════════════════
 /// Internal-only (不应被文档推荐)
 /// 仅供内部使用，接口可能随时变更
 /// ═══════════════════════════════════════════════════════════

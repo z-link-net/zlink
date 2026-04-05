@@ -28,9 +28,9 @@
 /// - `Stats` 计数器种类可自由扩展，但不支持移除已有计数项
 ///
 /// [UNSTABLE] 不稳定接口
-/// - `TxFrameMeta` 等面向占位的发送参数在 L4 协议补完后可能发生字段增删
+/// - `TxFrameMeta` 等发送参数在 L4 协议补完后可能发生字段增删
 /// - `pending_tx`, `pending_tx_data` 等内部字段可能重构
-/// - `handleUdpPlaceholder`, `handleTcpPlaceholder` 等占位方法将被真实实现替代
+/// - `handleUdpRx`, `handleTcpRx` 等内部处理方法可能继续重构
 ///
 /// [INTERNAL] 内部接口
 /// - `engine_rx.zig`, `engine_tx.zig`, `engine_time.zig` 为内部实现
@@ -94,8 +94,10 @@ pub const Engine = struct {
     cfg: Config,
     sessions: SessionTable,
     timer: Timer,
+    conn_rx_queues: []deliver_mod.ConnRxQueue,
     stats: Stats = .{},
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
+    pending_event_head: usize = 0,
     pending_event_count: usize = 0,
     pending_tx: ?TxFrameMeta = null,
     pending_tx_data: [1500]u8 = undefined,
@@ -106,13 +108,27 @@ pub const Engine = struct {
     /// Initialize protocol engine
     pub fn init(allocator: std.mem.Allocator, cfg: Config) types.Error!Engine {
         try config_mod.validate(&cfg);
+        var sessions = try SessionTable.init(allocator);
+        errdefer sessions.deinit();
+
+        var timer = try Timer.init(allocator);
+        errdefer timer.deinit();
+
+        const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
+        errdefer allocator.free(conn_rx_queues);
+        for (conn_rx_queues) |*queue| {
+            queue.* = deliver_mod.ConnRxQueue.init();
+        }
+
         return Engine{
             .allocator = allocator,
             .cfg = cfg,
-            .sessions = try SessionTable.init(allocator),
-            .timer = try Timer.init(allocator),
+            .sessions = sessions,
+            .timer = timer,
+            .conn_rx_queues = conn_rx_queues,
             .stats = .{},
             .pending_events = undefined,
+            .pending_event_head = 0,
             .pending_event_count = 0,
             .pending_tx = null,
             .pending_tx_data = undefined,
@@ -124,6 +140,8 @@ pub const Engine = struct {
     /// 释放协议引擎资源
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
+        deliver_mod.clearAllQueues(self.allocator, self.conn_rx_queues);
+        self.allocator.free(self.conn_rx_queues);
         self.timer.deinit();
         self.sessions.deinit();
     }
@@ -156,8 +174,8 @@ pub const Engine = struct {
                 const ip4 = try ipv4_mod.parse(&l3_buf);
                 var l4_buf = rx_impl.subBuffer(&l3_buf, ip4.payload_offset, ip4.payload_len);
                 switch (ip4.hdr.proto) {
-                    @intFromEnum(types.Proto.udp) => return self.handleUdpPlaceholder(.ipv4, &l4_buf),
-                    @intFromEnum(types.Proto.tcp) => return self.handleTcpPlaceholder(.ipv4, &l4_buf),
+                    @intFromEnum(types.Proto.udp) => return self.handleUdpRx(.ipv4, &l4_buf),
+                    @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, &l4_buf),
                     else => {
                         try self.pushEvent(.{
                             .typ = .err,
@@ -173,9 +191,9 @@ pub const Engine = struct {
                 const ip6 = try ipv6_mod.parse(&l3_buf);
                 var l4_buf = rx_impl.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
                 switch (ip6.hdr.next_header) {
-                    ipv6_mod.IPV6_NEXT_UDP => return self.handleUdpPlaceholder(.ipv6, &l4_buf),
-                    ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpPlaceholder(.ipv6, &l4_buf),
-                    ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Placeholder(&l4_buf),
+                    ipv6_mod.IPV6_NEXT_UDP => return self.handleUdpRx(.ipv6, &l4_buf),
+                    ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpRx(.ipv6, &l4_buf),
+                    ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Rx(&l4_buf),
                     else => {
                         try self.pushEvent(.{
                             .typ = .err,
@@ -319,6 +337,7 @@ pub const Engine = struct {
             .l4_proto = .tcp,
             .src_port = session.key.local_port,
             .dst_port = remote_port,
+            .dst_ip = remote_ip,
             .tcp_flags = tcp_mod.TCP_FLAG_SYN,
         });
 
@@ -335,8 +354,8 @@ pub const Engine = struct {
 
     /// 发起IPv6连接
     /// Create an outgoing IPv6 connection
-    pub fn connect6(self: *Engine, remote_port: types.Port) types.Error!ConnHandle {
-        const conn = try self.sessions.connectTcpHandleV6(remote_port);
+    pub fn connect6(self: *Engine, remote_ip: types.Ipv6Addr, remote_port: types.Port) types.Error!ConnHandle {
+        const conn = try self.sessions.connectTcpHandleV6(remote_ip, remote_port);
         const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
         self.setPendingTx(.{
@@ -346,6 +365,7 @@ pub const Engine = struct {
             .l4_proto = .tcp,
             .src_port = session.key.local_port,
             .dst_port = remote_port,
+            .dst_ip6 = remote_ip,
             .tcp_flags = tcp_mod.TCP_FLAG_SYN,
         });
 
@@ -405,6 +425,7 @@ pub const Engine = struct {
             .src_port = session.key.local_port,
             .dst_port = session.key.remote_port,
             .dst_ip = session.key.remote_ip,
+            .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
             .tcp_flags = tcp_flags,
         });
         try self.pushEvent(.{
@@ -419,8 +440,8 @@ pub const Engine = struct {
 
     /// 发送UDP数据（单发，无连接状态）
     /// Send UDP datagram statelessly
-    pub fn sendTo(self: *Engine, sock: session_types.SocketId, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
-        const session = self.sessions.getBySocket(sock) orelse return types.Error.NotFound;
+    pub fn sendTo(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
         if (session.key.proto != .udp) return types.Error.NotSupported;
         if (data.len == 0) return types.Error.Invalid;
 
@@ -451,8 +472,43 @@ pub const Engine = struct {
         });
         try self.pushEvent(.{
             .typ = .send_ready,
-            .conn = .{ .slot = sock, .generation = 0 },
+            .conn = conn,
             .l3_proto = l3_proto,
+            .l4_proto = .udp,
+            .writable_bytes = payload_len,
+        });
+
+        return data.len;
+    }
+
+    /// 发送IPv6 UDP数据（单发，无连接状态）
+    /// Send IPv6 UDP datagram statelessly
+    pub fn sendTo6(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+        if (session.key.proto != .udp) return types.Error.NotSupported;
+        if (session.addr_family != .ipv6) return types.Error.NotSupported;
+        if (data.len == 0) return types.Error.Invalid;
+
+        const payload_len: u16 = @intCast(data.len);
+        const frame_len: u16 = ethernet.ETH_HDR_SIZE + ipv6_mod.IPV6_HDR_SIZE + udp_mod.UDP_HDR_SIZE + payload_len;
+
+        if (payload_len > self.pending_tx_data.len) return types.Error.NoMem;
+        std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
+
+        self.setPendingTx(.{
+            .frame_len = frame_len,
+            .payload_len = payload_len,
+            .l3_proto = .ipv6,
+            .l4_proto = .udp,
+            .src_port = session.key.local_port,
+            .dst_port = dst_port,
+            .dst_ip6 = dst_ip,
+            .tcp_flags = 0,
+        });
+        try self.pushEvent(.{
+            .typ = .send_ready,
+            .conn = conn,
+            .l3_proto = .ipv6,
             .l4_proto = .udp,
             .writable_bytes = payload_len,
         });
@@ -465,15 +521,14 @@ pub const Engine = struct {
     pub fn recv(self: *Engine, conn: ConnHandle, out: []u8) types.Error!usize {
         _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
-        const entry = deliver_mod.recvFromConn(conn) orelse return types.Error.WouldBlock;
-        const data = buffer_mod.slice(entry.buf);
-        const payload_start = entry.payload_off;
-        const payload_end = payload_start + entry.payload_len;
+        const peeked = deliver_mod.peekFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
+        if (peeked.data.len > out.len) return types.Error.NoMem;
 
-        if (entry.payload_len > out.len) return types.Error.NoMem;
+        const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
+        defer self.allocator.free(entry.data);
 
-        @memcpy(out[0..entry.payload_len], data[payload_start..payload_end]);
-        return entry.payload_len;
+        @memcpy(out[0..entry.data.len], entry.data);
+        return entry.data.len;
     }
 
     /// 关闭连接
@@ -498,7 +553,7 @@ pub const Engine = struct {
         });
 
         self.sessions.close(session.socket_id);
-        deliver_mod.clearConnQueue(conn);
+        deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
         try self.pushEvent(.{
             .typ = .closed,
             .conn = conn,
@@ -525,7 +580,7 @@ pub const Engine = struct {
         });
 
         self.sessions.close(session.socket_id);
-        deliver_mod.clearConnQueue(conn);
+        deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
         try self.pushEvent(.{
             .typ = .reset,
             .conn = conn,
@@ -567,15 +622,19 @@ pub const Engine = struct {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // MARK: - 内部实现（RX placeholder handlers / 事件队列 / 辅助函数）
+    // MARK: - 内部实现（RX handlers / 事件队列 / 辅助函数）
     //
     // 以下函数为包内私有（无 pub），仅在 Engine 方法中调用。
     // 会话匹配逻辑委托给 engine_rx.zig，推事件在本文件内完成。
     // ═══════════════════════════════════════════════════════════════════════════
 
-    fn handleUdpPlaceholder(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.Buffer) types.Error!void {
+    fn handleUdpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.Buffer) types.Error!void {
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleUdp(rx_ctx, l3_proto, buf);
+        if (result.matched_conn) |conn| {
+            const payload = buffer_mod.sliceConst(buf)[udp_mod.UDP_HDR_SIZE .. udp_mod.UDP_HDR_SIZE + result.payload_len];
+            try deliver_mod.enqueueToConn(self.allocator, self.conn_rx_queues, conn, payload);
+        }
         try self.pushEvent(.{
             .typ = .recv_ready,
             .conn = result.matched_conn,
@@ -585,9 +644,14 @@ pub const Engine = struct {
         });
     }
 
-    fn handleTcpPlaceholder(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.Buffer) types.Error!void {
+    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.Buffer) types.Error!void {
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleTcp(rx_ctx, l3_proto, buf);
+        if (result.matched_conn != null and result.payload_len > 0) {
+            const tcp = try tcp_mod.parse(buf);
+            const payload = buffer_mod.sliceConst(buf)[tcp.payload_offset .. tcp.payload_offset + tcp.payload_len];
+            try deliver_mod.enqueueToConn(self.allocator, self.conn_rx_queues, result.matched_conn.?, payload);
+        }
         try self.pushEvent(.{
             .typ = result.event_type,
             .conn = result.matched_conn,
@@ -598,7 +662,7 @@ pub const Engine = struct {
         });
     }
 
-    fn handleIcmpv6Placeholder(self: *Engine, buf: *buffer_mod.Buffer) types.Error!void {
+    fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.Buffer) types.Error!void {
         const result = try rx_impl.handleIcmpv6(buf);
         try self.pushEvent(.{
             .typ = .recv_ready,
@@ -612,7 +676,8 @@ pub const Engine = struct {
 
     fn pushEvent(self: *Engine, ev: Event) types.Error!void {
         if (self.pending_event_count >= MAX_PENDING_EVENTS) return types.Error.NoMem;
-        self.pending_events[self.pending_event_count] = ev;
+        const tail = (self.pending_event_head + self.pending_event_count) % MAX_PENDING_EVENTS;
+        self.pending_events[tail] = ev;
         self.pending_event_count += 1;
     }
 
@@ -620,10 +685,8 @@ pub const Engine = struct {
     /// Poll one event
     pub fn pollEvent(self: *Engine) ?Event {
         if (self.pending_event_count == 0) return null;
-        const ev = self.pending_events[0];
-        if (self.pending_event_count > 1) {
-            std.mem.copyForwards(Event, self.pending_events[0 .. self.pending_event_count - 1], self.pending_events[1..self.pending_event_count]);
-        }
+        const ev = self.pending_events[self.pending_event_head];
+        self.pending_event_head = (self.pending_event_head + 1) % MAX_PENDING_EVENTS;
         self.pending_event_count -= 1;
         return ev;
     }
@@ -1268,7 +1331,8 @@ test "engine send can produce ipv6 tcp tx metadata when ipv6 is configured" {
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
 
-    const conn = try engine.connect6(443);
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const conn = try engine.connect6(remote_ip6, 443);
     _ = engine.pollEvent();
 
     const sent = try engine.send(conn, "v6");
@@ -1294,19 +1358,7 @@ test "engine recv reads from connection delivery queue" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    var data: [64]u8 = undefined;
-    var buf = buffer_mod.Buffer{
-        .data = &data,
-        .head = 64,
-        .len = 0,
-        .capacity = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .flags = .{},
-    };
-
-    try buffer_mod.copyFrom(&buf, "hello");
-    deliver_mod.tcpHandle(conn, &buf, 0, 5);
+    try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "hello");
 
     var out: [16]u8 = undefined;
     const n = try engine.recv(conn, out[0..]);
@@ -1324,23 +1376,11 @@ test "engine close clears connection delivery queue and emits event" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    var data: [64]u8 = undefined;
-    var buf = buffer_mod.Buffer{
-        .data = &data,
-        .head = 64,
-        .len = 0,
-        .capacity = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .flags = .{},
-    };
-
-    try buffer_mod.copyFrom(&buf, "bye");
-    deliver_mod.tcpHandle(conn, &buf, 0, 3);
-    try testing.expect(deliver_mod.queueLenConn(conn) > 0);
+    try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "bye");
+    try testing.expect(deliver_mod.queueLenConn(engine.conn_rx_queues, conn) > 0);
 
     try engine.close(conn);
-    try testing.expectEqual(@as(u16, 0), deliver_mod.queueLenConn(conn));
+    try testing.expectEqual(@as(u16, 0), deliver_mod.queueLenConn(engine.conn_rx_queues, conn));
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.closed, ev.typ);

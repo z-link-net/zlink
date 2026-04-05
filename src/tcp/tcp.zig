@@ -22,15 +22,11 @@
 /// +------+------+------+------+
 /// | Urgent Pointer            |  20-23
 /// +------+------+------+------+
-
 const std = @import("std");
 const core = @import("../core/types.zig");
-const worker_ctx = @import("../core/worker_ctx.zig");
 const mem = @import("../mem/buffer.zig");
 const ipv4 = @import("../l3/ipv4.zig");
 const ipv6 = @import("../l3/ipv6.zig");
-const session = @import("../session/types.zig");
-const deliver = @import("../session/deliver.zig");
 
 /// TCP头最小长度
 /// TCP header minimum length
@@ -89,13 +85,6 @@ pub fn dataOffsetBytesWire(data_offset_flags_wire: u16) u8 {
 pub fn dataOffsetBytesNative(data_offset_flags_native: u16) u8 {
     const offset_words = @as(u8, @truncate(data_offset_flags_native >> 12)) & 0x0F;
     return offset_words * 4;
-}
-
-/// 向后兼容包装器（停用）
-/// Deprecated shim kept for backward compatibility
-/// @deprecated 请使用 dataOffsetBytesWire 或 dataOffsetBytesNative
-pub fn dataOffsetBytes(hdr: *const TcpHdr) u8 {
-    return dataOffsetBytesWire(hdr.data_offset_flags);
 }
 
 /// 获取标志位（网络字节序输入）
@@ -252,85 +241,6 @@ pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, p
     }
 
     return foldChecksum(sum);
-}
-
-/// 处理IPv4上的TCP接收
-/// Handle TCP receive on IPv4
-pub fn handleRx(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer, ip: ipv4.Ipv4View) core.Error!void {
-    const tcp_view = try parse(buf);
-
-    const key = session.PcbKey{
-        .proto = .tcp,
-        .local_ip = ip.hdr.dst,
-        .local_port = tcp_view.hdr.dst_port,
-        .remote_ip = ip.hdr.src,
-        .remote_port = tcp_view.hdr.src_port,
-    };
-
-    if (ctx.sessions.lookup(key)) |sock| {
-        deliver.tcp(sock.id, buf, tcp_view.payload_offset, tcp_view.payload_len);
-    }
-}
-
-/// 处理IPv6上的TCP接收
-/// Handle TCP receive on IPv6
-pub fn handleRxIpv6(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer, ip6: ipv6.Ipv6View) core.Error!void {
-    _ = ip6;
-    const tcp_view = try parse(buf);
-
-    const key = session.PcbKey{
-        .proto = .tcp,
-        .local_ip = 0,
-        .local_port = tcp_view.hdr.dst_port,
-        .remote_ip = 0,
-        .remote_port = tcp_view.hdr.src_port,
-    };
-
-    if (ctx.sessions.lookup(key)) |sock| {
-        deliver.tcp(sock.id, buf, tcp_view.payload_offset, tcp_view.payload_len);
-    }
-}
-
-/// 开始监听
-/// Start listening
-pub fn listen(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId) core.Error!void {
-    _ = ctx;
-    _ = sock;
-    return core.Error.NotSupported;
-}
-
-/// 发起连接
-/// Initiate connection
-pub fn connect(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId) core.Error!void {
-    _ = ctx;
-    _ = sock;
-    return core.Error.NotSupported;
-}
-
-/// 发送数据
-/// Send data
-pub fn send(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId, data: []const u8) core.Error!usize {
-    _ = ctx;
-    _ = sock;
-    _ = data;
-    return core.Error.NotSupported;
-}
-
-/// 接收数据
-/// Receive data
-pub fn recv(ctx: *worker_ctx.WorkerCtx, sock: session.SocketId, out: []u8) core.Error!usize {
-    _ = ctx;
-    _ = sock;
-    _ = out;
-    return core.Error.NotSupported;
-}
-
-/// 重传超时处理
-/// Handle retransmission timeout
-pub fn onRetransmitTimeout(ctx: *worker_ctx.WorkerCtx, pcb: session.PcbId) core.Error!void {
-    _ = ctx;
-    _ = pcb;
-    return core.Error.NotSupported;
 }
 
 test "tcp parse and write" {

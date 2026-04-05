@@ -274,7 +274,7 @@ pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr,
             if (buf.len >= 24) {
                 const flags = std.mem.readInt(u32, data[4..8], .big);
                 const is_router = (flags & 0x80000000) != 0;
-                
+
                 var target_addr: core.Ipv6Addr = undefined;
                 @memcpy(&target_addr, data[8..24]);
 

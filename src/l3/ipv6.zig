@@ -354,7 +354,7 @@ test "ipv6 parse checks minimal limits and structural faults" {
     // EdgeCase 1: Insufficient buffer len
     try mem.prepend(&buf, IPV6_HDR_SIZE - 1);
     try testing.expectError(core.Error.Invalid, parse(&buf));
-    
+
     // Reset buffer
     buf.head = storage.len;
     buf.len = 0;

@@ -11,9 +11,6 @@
 /// - 根据 TxFrameMeta 序列化 L4/L3/L2 头
 /// - 将帧拷贝到调用方提供的缓冲区前部
 ///
-/// 注意：
-/// - 当前 payload 填充为零（占位）
-/// - 真实实现需在阶段六补完 payload copy-in
 const std = @import("std");
 const types = @import("types.zig");
 const core = types;
@@ -80,15 +77,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
                 },
                 .ipv6 => blk2: {
                     const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
-                    var dst6: core.Ipv6Addr = [_]u8{0} ** 16;
-                    if (meta.dst_ip) |ip4| {
-                        dst6[10] = 0xFF;
-                        dst6[11] = 0xFF;
-                        dst6[12] = @intCast((ip4 >> 24) & 0xFF);
-                        dst6[13] = @intCast((ip4 >> 16) & 0xFF);
-                        dst6[14] = @intCast((ip4 >> 8) & 0xFF);
-                        dst6[15] = @intCast(ip4 & 0xFF);
-                    }
+                    const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
                     const pseudo_payload = buffer_mod.sliceConst(&buf);
                     break :blk2 udp_mod.checksumIpv6(src6, dst6, udp_len, pseudo_payload);
                 },
@@ -128,7 +117,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
             };
             try ipv4_mod.write(&buf, ipv4_mod.buildHeader(
                 cfg.iface.ip,
-                0,
+                meta.dst_ip orelse 0,
                 proto,
                 l4_len + meta.payload_len,
             ));
@@ -141,9 +130,10 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
                 .icmpv6 => ipv6_mod.IPV6_NEXT_ICMPV6,
             };
             const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
+            const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
             try ipv6_mod.write(&buf, ipv6_mod.buildHeader(
                 src6,
-                [_]u8{0} ** 16,
+                dst6,
                 next_header,
                 l4_len + meta.payload_len,
             ));

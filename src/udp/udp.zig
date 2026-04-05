@@ -12,15 +12,10 @@
 /// +------+------+------+------+
 /// | Length        | Checksum   |  4-7
 /// +------+------+------+------+
-
 const std = @import("std");
 const core = @import("../core/types.zig");
-const worker_ctx = @import("../core/worker_ctx.zig");
 const mem = @import("../mem/buffer.zig");
-const ipv4 = @import("../l3/ipv4.zig");
 const ipv6 = @import("../l3/ipv6.zig");
-const session = @import("../session/types.zig");
-const deliver = @import("../session/deliver.zig");
 
 /// UDP头长度
 /// UDP header length
@@ -153,60 +148,6 @@ pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, p
     }
 
     return foldChecksum(sum);
-}
-
-/// 处理IPv4上的UDP接收
-/// Handle UDP receive on IPv4
-pub fn handleRx(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer, ip: ipv4.Ipv4View) core.Error!void {
-    const udp_view = try parse(buf);
-
-    const key = session.PcbKey{
-        .proto = .udp,
-        .local_ip = ip.hdr.dst,
-        .local_port = udp_view.hdr.dst_port,
-        .remote_ip = ip.hdr.src,
-        .remote_port = udp_view.hdr.src_port,
-    };
-
-    if (ctx.sessions.lookup(key)) |sock| {
-        deliver.udp(sock.id, buf);
-    }
-}
-
-/// 处理IPv6上的UDP接收
-/// Handle UDP receive on IPv6
-pub fn handleRxIpv6(ctx: *worker_ctx.WorkerCtx, buf: *mem.Buffer, ip6: ipv6.Ipv6View) core.Error!void {
-    _ = ip6;
-    const udp_view = try parse(buf);
-
-    const key = session.PcbKey{
-        .proto = .udp,
-        .local_ip = 0,
-        .local_port = udp_view.hdr.dst_port,
-        .remote_ip = 0,
-        .remote_port = udp_view.hdr.src_port,
-    };
-
-    if (ctx.sessions.lookup(key)) |sock| {
-        deliver.udp(sock.id, buf);
-    }
-}
-
-/// 发送UDP数据报
-/// Send UDP datagram
-pub fn sendTo(
-    ctx: *worker_ctx.WorkerCtx,
-    sock: session.SocketId,
-    dst_ip: core.Ipv4Addr,
-    dst_port: core.Port,
-    payload: []const u8,
-) core.Error!void {
-    _ = ctx;
-    _ = sock;
-    _ = dst_ip;
-    _ = dst_port;
-    _ = payload;
-    return core.Error.NotSupported;
 }
 
 test "udp parse and write" {

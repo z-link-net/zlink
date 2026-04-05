@@ -34,9 +34,9 @@ pub const SessionState = enum {
 pub const Session = struct {
     /// 会话键
     key: types.PcbKey,
-    /// 过渡期 Socket ID（当前实现仍在使用）
+    /// 套接字 ID
     socket_id: types.SocketId,
-    /// 过渡期 PCB ID（当前实现仍在使用）
+    /// 协议控制块 ID
     pcb_id: types.PcbId,
     /// 稳定连接句柄代数
     conn_generation: types.HandleGeneration,
@@ -44,6 +44,8 @@ pub const Session = struct {
     listener_generation: types.HandleGeneration,
     /// 地址族
     addr_family: types.AddressFamily,
+    /// IPv6 远端地址（仅 IPv6 会话使用）
+    remote_ip6: core.Ipv6Addr,
     /// 会话状态
     state: SessionState,
     /// TCP状态 (仅TCP使用)
@@ -240,7 +242,7 @@ pub const SessionTable = struct {
     /// 创建UDP会话
     /// Create UDP session
     /// 参数 local: 本地端口
-    /// 返回: 过渡期 Socket ID（后续将收敛为稳定 ConnHandle）
+    /// 返回: Socket ID
     pub fn createUdp(self: *SessionTable, local: core.Port) core.Error!types.SocketId {
         const idx = self.free_head orelse return core.Error.NoMem;
         const session = &self.sessions[idx];
@@ -269,6 +271,7 @@ pub const SessionTable = struct {
         session.conn_generation = conn_generation;
         session.listener_generation = 0;
         session.addr_family = .ipv4;
+        session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .established;
         session.tcp_state = .closed;
         session.in_use = true;
@@ -317,7 +320,7 @@ pub const SessionTable = struct {
     /// 创建TCP监听器
     /// Create TCP listener
     /// 参数 local: 本地端口
-    /// 返回: 过渡期 Socket ID（后续将收敛为稳定 ListenerHandle）
+    /// 返回: Socket ID
     pub fn createTcpListener(self: *SessionTable, local: core.Port) core.Error!types.SocketId {
         const idx = self.free_head orelse return core.Error.NoMem;
         const session = &self.sessions[idx];
@@ -346,6 +349,7 @@ pub const SessionTable = struct {
         session.conn_generation = 0;
         session.listener_generation = listener_generation;
         session.addr_family = .ipv4;
+        session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .listening;
         session.tcp_state = .listen;
         session.in_use = true;
@@ -421,6 +425,7 @@ pub const SessionTable = struct {
         session.conn_generation = conn_generation;
         session.listener_generation = 0;
         session.addr_family = .ipv4;
+        session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .established;
         session.tcp_state = .established;
         session.in_use = true;
@@ -470,7 +475,7 @@ pub const SessionTable = struct {
     /// Create TCP connection
     /// 参数 dst_ip: 目标IP
     /// 参数 dst_port: 目标端口
-    /// 返回: 过渡期 Socket ID（后续将收敛为稳定 ConnHandle）
+    /// 返回: Socket ID
     pub fn connectTcp(self: *SessionTable, dst_ip: core.Ipv4Addr, dst_port: core.Port) core.Error!types.SocketId {
         const idx = self.free_head orelse return core.Error.NoMem;
         const session = &self.sessions[idx];
@@ -505,6 +510,7 @@ pub const SessionTable = struct {
         session.conn_generation = conn_generation;
         session.listener_generation = 0;
         session.addr_family = .ipv4;
+        session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .connecting;
         session.tcp_state = .syn_sent;
         session.in_use = true;
@@ -535,17 +541,18 @@ pub const SessionTable = struct {
 
     /// 创建IPv6 TCP连接
     /// Create IPv6 TCP connection
-    pub fn connectTcpV6(self: *SessionTable, dst_port: core.Port) core.Error!types.SocketId {
+    pub fn connectTcpV6(self: *SessionTable, dst_ip6: core.Ipv6Addr, dst_port: core.Port) core.Error!types.SocketId {
         const sock = try self.connectTcp(0, dst_port);
         const session = self.getBySocket(sock) orelse return core.Error.NotFound;
         session.addr_family = .ipv6;
+        session.remote_ip6 = dst_ip6;
         return sock;
     }
 
     /// 创建IPv6 TCP连接句柄
     /// Create IPv6 TCP connection handle
-    pub fn connectTcpHandleV6(self: *SessionTable, dst_port: core.Port) core.Error!types.ConnHandle {
-        const sock = try self.connectTcpV6(dst_port);
+    pub fn connectTcpHandleV6(self: *SessionTable, dst_ip6: core.Ipv6Addr, dst_port: core.Port) core.Error!types.ConnHandle {
+        const sock = try self.connectTcpV6(dst_ip6, dst_port);
         const session = self.getBySocket(sock) orelse return core.Error.NotFound;
         return session.connHandle();
     }

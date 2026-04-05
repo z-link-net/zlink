@@ -3,8 +3,8 @@
 ///
 /// 功能说明：
 /// - 定义协议核心库稳定句柄类型
-/// - 定义过渡期会话标识符与查找键
-/// - 为后续 Engine / Event 边界收敛预留类型基础
+/// - 定义会话标识符与查找键
+/// - 定义 Engine / Event 边界使用的公共类型基础
 const core = @import("../core/types.zig");
 
 /// 句柄槽位索引
@@ -45,12 +45,12 @@ pub const ListenerHandle = struct {
     }
 };
 
-/// 过渡期套接字 ID
-/// Transitional socket identifier kept for compatibility with current code
+/// 套接字 ID
+/// Socket identifier
 pub const SocketId = u32;
 
-/// 过渡期协议控制块 ID
-/// Transitional PCB identifier kept for compatibility with current code
+/// 协议控制块 ID
+/// PCB identifier
 pub const PcbId = u32;
 
 /// 无效的套接字ID
@@ -180,6 +180,7 @@ pub const TxFrameMeta = struct {
     src_port: core.Port = 0,
     dst_port: core.Port = 0,
     dst_ip: ?core.Ipv4Addr = null,
+    dst_ip6: ?core.Ipv6Addr = null,
     tcp_flags: u8 = 0,
 };
 

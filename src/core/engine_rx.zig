@@ -18,7 +18,6 @@
 /// 注意：
 /// - 所有"会话匹配 → 推事件"的逻辑目前仍属于占位实现
 /// - 在阶段六协议补完后这里应演进为真实协议状态推进
-
 const std = @import("std");
 const types = @import("types.zig");
 const buffer_mod = @import("../mem/buffer.zig");

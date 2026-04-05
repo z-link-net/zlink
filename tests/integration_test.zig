@@ -124,6 +124,69 @@ test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
     try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
 }
 
+test "integration: engine recv returns copied udp payload" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+
+    const frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        5353,
+        "dns!",
+    );
+
+    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+
+    var out: [16]u8 = undefined;
+    const received = try engine.recv(ev.conn.?, out[0..]);
+    try testing.expectEqual(@as(usize, 4), received);
+    try testing.expectEqualStrings("dns!", out[0..received]);
+}
+
+test "integration: engines keep receive queues isolated" {
+    const testing = std.testing;
+
+    var engine1 = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine1.deinit();
+
+    var engine2 = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine2.deinit();
+
+    _ = try engine1.openUdp(5353);
+    const conn2 = try engine2.openUdp(5353);
+
+    const frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        5353,
+        "dns!",
+    );
+
+    try engine1.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+
+    const ev1 = engine1.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev1.typ);
+    try testing.expect(engine2.pollEvent() == null);
+
+    var out1: [16]u8 = undefined;
+    const received1 = try engine1.recv(ev1.conn.?, out1[0..]);
+    try testing.expectEqualStrings("dns!", out1[0..received1]);
+
+    var out2: [16]u8 = undefined;
+    try testing.expectError(zlink.Error.WouldBlock, engine2.recv(conn2, out2[0..]));
+}
+
 test "integration: engine ingests tcp syn and attaches listener handle" {
     const testing = std.testing;
 
@@ -206,6 +269,67 @@ test "integration: engine writeNextTx serializes ipv4 udp frame skeleton" {
     const udp = try zlink.udp.parse(&udp_buf);
     try testing.expectEqual(@as(zlink.Port, 5353), udp.hdr.src_port);
     try testing.expectEqual(@as(zlink.Port, 0), udp.hdr.dst_port);
+    try testing.expectEqual(@as(u16, zlink.udp.UDP_HDR_SIZE + 3), udp.hdr.length);
+}
+
+test "integration: engine writeNextTx serializes ipv6 udp frame with destination" {
+    const testing = std.testing;
+
+    var cfg = zlink.defaultConfig();
+    cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+
+    var engine = try zlink.Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp6(5353);
+    const dst_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const sent = try engine.sendTo6(conn, dst_ip6, 9999, "v6u");
+    try testing.expectEqual(@as(usize, 3), sent);
+
+    const send_ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.send_ready, send_ev.typ);
+
+    var out: [160]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+
+    var frame_buf = zlink.buffer.Buffer{
+        .data = out[0..written].ptr,
+        .head = 0,
+        .len = @intCast(written),
+        .capacity = @intCast(written),
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    const eth = try zlink.ethernet.parse(&frame_buf);
+    try testing.expectEqual(zlink.ethernet.ETHER_TYPE_IPV6, eth.hdr.ether_type);
+
+    var ip_buf = zlink.buffer.Buffer{
+        .data = out[eth.payload_offset..written].ptr,
+        .head = 0,
+        .len = eth.payload_len,
+        .capacity = eth.payload_len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+    const ip6 = try zlink.ipv6.parse(&ip_buf);
+    try testing.expectEqualSlices(u8, &cfg.ipv6_addr.?, &ip6.hdr.src);
+    try testing.expectEqualSlices(u8, &dst_ip6, &ip6.hdr.dst);
+
+    var udp_buf = zlink.buffer.Buffer{
+        .data = out[eth.payload_offset + ip6.payload_offset .. written].ptr,
+        .head = 0,
+        .len = ip6.payload_len,
+        .capacity = ip6.payload_len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+    const udp = try zlink.udp.parse(&udp_buf);
+    try testing.expectEqual(@as(zlink.Port, 5353), udp.hdr.src_port);
+    try testing.expectEqual(@as(zlink.Port, 9999), udp.hdr.dst_port);
     try testing.expectEqual(@as(u16, zlink.udp.UDP_HDR_SIZE + 3), udp.hdr.length);
 }
 
@@ -382,6 +506,79 @@ test "integration: engine multiple events queued correctly" {
     try testing.expect(engine.pollEvent() == null);
 }
 
+test "integration: event queue keeps order under wrap-around pressure" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+
+    var payload: [2]u8 = undefined;
+
+    var i: u16 = 0;
+    while (i < 50) : (i += 1) {
+        payload[0] = @intCast((i >> 8) & 0xFF);
+        payload[1] = @intCast(i & 0xFF);
+        const frame = try makeIpv4UdpFrame(
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+            0xC0A80101,
+            0xC0A80102,
+            12000 + @as(u16, @intCast(i % 100)),
+            5353,
+            payload[0..],
+        );
+        try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 2] });
+    }
+
+    i = 0;
+    while (i < 20) : (i += 1) {
+        const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+        try testing.expect(ev.conn != null);
+
+        var out: [8]u8 = undefined;
+        const n = try engine.recv(ev.conn.?, out[0..]);
+        try testing.expectEqual(@as(usize, 2), n);
+
+        const got = (@as(u16, out[0]) << 8) | @as(u16, out[1]);
+        try testing.expectEqual(i, got);
+    }
+
+    i = 50;
+    while (i < 70) : (i += 1) {
+        payload[0] = @intCast((i >> 8) & 0xFF);
+        payload[1] = @intCast(i & 0xFF);
+        const frame = try makeIpv4UdpFrame(
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+            0xC0A80101,
+            0xC0A80102,
+            13000 + @as(u16, @intCast(i % 100)),
+            5353,
+            payload[0..],
+        );
+        try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 2] });
+    }
+
+    i = 20;
+    while (i < 70) : (i += 1) {
+        const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+        try testing.expect(ev.conn != null);
+
+        var out: [8]u8 = undefined;
+        const n = try engine.recv(ev.conn.?, out[0..]);
+        try testing.expectEqual(@as(usize, 2), n);
+
+        const got = (@as(u16, out[0]) << 8) | @as(u16, out[1]);
+        try testing.expectEqual(i, got);
+    }
+
+    try testing.expect(engine.pollEvent() == null);
+}
+
 test "integration: udp send calculates checksum" {
     const testing = std.testing;
 
@@ -390,7 +587,7 @@ test "integration: udp send calculates checksum" {
 
     const sock = try engine.openUdp(12345);
 
-    const sent = try engine.sendTo(sock.slot, 0xC0A80102, 80, "hello");
+    const sent = try engine.sendTo(sock, 0xC0A80102, 80, "hello");
     try testing.expectEqual(@as(usize, 5), sent);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
@@ -412,6 +609,35 @@ test "integration: udp send calculates checksum" {
     const checksum = std.mem.readInt(u16, checksum_bytes, .big);
 
     try testing.expect(checksum != 0);
+}
+
+test "integration: pending tx keeps latest frame when send is called twice before flush" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(12345);
+
+    _ = try engine.sendTo(conn, 0xC0A80102, 80, "first");
+    _ = try engine.sendTo(conn, 0xC0A80103, 81, "second");
+
+    const ev1 = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    const ev2 = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.send_ready, ev1.typ);
+    try testing.expectEqual(zlink.EventType.send_ready, ev2.typ);
+
+    var out_buf: [1518]u8 = undefined;
+    const frame_len = try engine.writeNextTx(&out_buf);
+    try testing.expect(frame_len > 0);
+
+    const eth_len: usize = 14;
+    const ipv4_len: usize = 20;
+    const udp_len: usize = 8;
+    const payload = out_buf[eth_len + ipv4_len + udp_len .. frame_len];
+    try testing.expectEqualStrings("second", payload);
+
+    try testing.expectError(zlink.Error.NotFound, engine.writeNextTx(&out_buf));
 }
 
 test "integration: tcp three-way handshake" {
@@ -755,7 +981,12 @@ test "memory: long running simulation no leak" {
 
         try engine.ingestFrame(.{ .data = frame[0..46] });
 
-        while (engine.pollEvent()) |_| {}
+        while (engine.pollEvent()) |ev| {
+            if (ev.typ == zlink.EventType.recv_ready and ev.conn != null) {
+                var sink: [8]u8 = undefined;
+                _ = try engine.recv(ev.conn.?, sink[0..]);
+            }
+        }
 
         var tx_buf: [1500]u8 = undefined;
         _ = engine.writeNextTx(&tx_buf) catch {};

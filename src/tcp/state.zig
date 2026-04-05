@@ -5,7 +5,6 @@
 /// - 定义TCP连接状态
 /// - 实现状态转换逻辑
 /// - 处理状态相关事件
-
 const std = @import("std");
 const core = @import("../core/types.zig");
 const session = @import("../session/types.zig");

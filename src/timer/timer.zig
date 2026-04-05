@@ -153,13 +153,11 @@ pub const Timer = struct {
         var count: usize = 0;
 
         while (count < out.len and self.heap_size > 0) {
+            self.pruneInactiveHead();
+            if (self.heap_size == 0) break;
+
             const min_idx = self.heap[0];
             const entry = &self.entries[min_idx];
-
-            if (!entry.active) {
-                self.popMin();
-                continue;
-            }
 
             if (entry.deadline_ns > now_ns) break;
 
@@ -175,28 +173,10 @@ pub const Timer = struct {
 
     /// 获取下一个到期时间
     /// Get next deadline
-    ///
-    /// 性能说明：
-    /// - 时间复杂度：O(n)，n 为堆大小
-    /// - 扫描整个堆找到最小的活跃 deadline
-    /// - 当堆中有大量 inactive 条目时，性能会下降
-    ///
-    /// 优化建议：
-    /// - 可考虑维护一个独立的活跃条目最小堆
-    /// - 或在 poll() 时清理 inactive 条目
-    pub fn nextDeadline(self: *const Timer) ?u64 {
-        var min_deadline: ?u64 = null;
-        var i: u32 = 0;
-        while (i < self.heap_size) : (i += 1) {
-            const entry_idx = self.heap[i];
-            const entry = &self.entries[entry_idx];
-            if (entry.active) {
-                if (min_deadline == null or entry.deadline_ns < min_deadline.?) {
-                    min_deadline = entry.deadline_ns;
-                }
-            }
-        }
-        return min_deadline;
+    pub fn nextDeadline(self: *Timer) ?u64 {
+        self.pruneInactiveHead();
+        if (self.heap_size == 0) return null;
+        return self.entries[self.heap[0]].deadline_ns;
     }
 
     /// 查找空闲条目
@@ -226,7 +206,11 @@ pub const Timer = struct {
 
         if (heap_idx < self.heap_size) {
             self.heap[heap_idx] = self.heap[self.heap_size];
-            self.siftDown(heap_idx);
+            if (heap_idx > 0 and self.compare(heap_idx, (heap_idx - 1) / 2) < 0) {
+                self.siftUp(heap_idx);
+            } else {
+                self.siftDown(heap_idx);
+            }
         }
     }
 
@@ -239,6 +223,14 @@ pub const Timer = struct {
         if (self.heap_size > 0) {
             self.heap[0] = self.heap[self.heap_size];
             self.siftDown(0);
+        }
+    }
+
+    fn pruneInactiveHead(self: *Timer) void {
+        while (self.heap_size > 0) {
+            const entry = &self.entries[self.heap[0]];
+            if (entry.active) break;
+            self.popMin();
         }
     }
 
@@ -369,4 +361,20 @@ test "timer nextDeadline with inactive entries" {
     // 现在最小的 deadline 应该是 25
     const deadline3 = timer.nextDeadline();
     try testing.expectEqual(@as(?u64, 25), deadline3);
+}
+
+test "timer nextDeadline prunes inactive heap head" {
+    const testing = std.testing;
+
+    var timer = try Timer.init(testing.allocator);
+    defer timer.deinit();
+
+    _ = try timer.schedule(10, .{ .custom = 1 });
+    _ = try timer.schedule(20, .{ .custom = 2 });
+
+    const head_idx = timer.heap[0];
+    timer.entries[head_idx].active = false;
+
+    const deadline = timer.nextDeadline();
+    try testing.expectEqual(@as(?u64, 20), deadline);
 }

@@ -1,6 +1,6 @@
 /// IPv4网络层模块
 /// IPv4 network layer module
-/// 
+///
 /// 功能说明：
 /// - 解析和构建IPv4数据包头
 /// - 支持IP头校验和计算
@@ -22,7 +22,6 @@
 /// +------+------+------+------+
 /// | Dest IP              |  20-23
 /// +------+------+------+------+
-
 const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
@@ -209,7 +208,6 @@ pub fn computeChecksumBytes(bytes: []const u8) u16 {
 
 /// 计算IP头校验和（通过结构体指针，已弃用）
 /// Compute IP header checksum via struct pointer
-/// @deprecated 建议使用 computeChecksumBytes
 pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
     const bytes = std.mem.asBytes(hdr);
     return computeChecksumBytes(bytes[0..IPV4_HDR_MIN_SIZE]);

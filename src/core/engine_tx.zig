@@ -14,9 +14,9 @@
 /// 注意：
 /// - 当前 payload 填充为零（占位）
 /// - 真实实现需在阶段六补完 payload copy-in
-
 const std = @import("std");
 const types = @import("types.zig");
+const core = types;
 const buffer_mod = @import("../mem/buffer.zig");
 const event_mod = @import("event.zig");
 const ethernet = @import("../l2/ethernet.zig");
@@ -42,7 +42,7 @@ pub const EventL4Proto = event_mod.EventL4Proto;
 /// 内部细节：
 /// - 使用 prepend 风格缓冲区（head 从末尾开始）构建帧
 /// - 构建完毕后 copyForwards 到 out[0..]，保证调用方可用 out[0..written]
-/// - 当前 payload 区域零初始化（阶段六补完 copy-in）
+/// - UDP 校验和已实现（IPv4/IPv6）
 pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: config_mod.Config) types.Error!usize {
     if (out.len < meta.frame_len) return types.Error.NoMem;
 
@@ -57,7 +57,6 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     };
     buffer_mod.clear(&buf);
 
-    // payload 区域：动态填入
     if (meta.payload_len > 0) {
         const start = out.len - meta.payload_len;
         if (payload_data.len < meta.payload_len) return types.Error.Invalid;
@@ -66,14 +65,40 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
         buf.len = meta.payload_len;
     }
 
-    // L4 序列化
     const l4_len: u16 = switch (meta.l4_proto orelse return types.Error.NotSupported) {
         .udp => blk: {
+            const udp_len = udp_mod.UDP_HDR_SIZE + meta.payload_len;
+            const checksum: u16 = switch (meta.l3_proto) {
+                .ipv4 => blk2: {
+                    const pseudo_payload = buffer_mod.sliceConst(&buf);
+                    break :blk2 udp_mod.checksumIpv4(
+                        cfg.iface.ip,
+                        meta.dst_ip orelse 0,
+                        udp_len,
+                        pseudo_payload,
+                    );
+                },
+                .ipv6 => blk2: {
+                    const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
+                    var dst6: core.Ipv6Addr = [_]u8{0} ** 16;
+                    if (meta.dst_ip) |ip4| {
+                        dst6[10] = 0xFF;
+                        dst6[11] = 0xFF;
+                        dst6[12] = @intCast((ip4 >> 24) & 0xFF);
+                        dst6[13] = @intCast((ip4 >> 16) & 0xFF);
+                        dst6[14] = @intCast((ip4 >> 8) & 0xFF);
+                        dst6[15] = @intCast(ip4 & 0xFF);
+                    }
+                    const pseudo_payload = buffer_mod.sliceConst(&buf);
+                    break :blk2 udp_mod.checksumIpv6(src6, dst6, udp_len, pseudo_payload);
+                },
+                .arp => 0,
+            };
             try udp_mod.write(&buf, .{
                 .src_port = meta.src_port,
                 .dst_port = meta.dst_port,
-                .length = udp_mod.UDP_HDR_SIZE + meta.payload_len,
-                .checksum = 0,
+                .length = udp_len,
+                .checksum = checksum,
             });
             break :blk udp_mod.UDP_HDR_SIZE;
         },

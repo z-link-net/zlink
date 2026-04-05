@@ -5,7 +5,6 @@
 /// - 定义协议核心库稳定句柄类型
 /// - 定义过渡期会话标识符与查找键
 /// - 为后续 Engine / Event 边界收敛预留类型基础
-
 const core = @import("../core/types.zig");
 
 /// 句柄槽位索引
@@ -95,6 +94,43 @@ pub const SockAddr = struct {
 
 /// 引擎导出的事件类型
 /// Engine-exported event types
+///
+/// 事件触发条件 / Event Trigger Conditions:
+///
+/// accept_ready: TCP 监听器收到 SYN 包，有新连接待接受
+///   - 触发: RX 路径收到 SYN 包且匹配监听器
+///   - 后续: 调用 accept() 获取连接句柄
+///   - 协议: TCP only
+///
+/// connected: TCP 连接已建立
+///   - 触发: 客户端收到 SYN-ACK 并发送 ACK，或服务端 accept() 后收到 ACK
+///   - 后续: 可调用 recv() / send()
+///   - 协议: TCP only
+///
+/// recv_ready: 有数据可读
+///   - 触发: RX 路径收到数据包且匹配已有连接
+///   - 后续: 调用 recv() 读取数据
+///   - 协议: TCP / UDP
+///
+/// send_ready: 可发送数据
+///   - 触发: TX 路径完成帧序列化
+///   - 后续: 调用 writeNextTx() 获取帧数据
+///   - 协议: TCP / UDP
+///
+/// closed: 连接已关闭
+///   - 触发: RX 路径收到 FIN 包，或调用 close() 后发送 FIN
+///   - 后续: 连接句柄失效
+///   - 协议: TCP only
+///
+/// reset: 连接被重置
+///   - 触发: RX 路径收到 RST 包
+///   - 后续: 连接句柄失效
+///   - 协议: TCP only
+///
+/// err: 错误发生
+///   - 触发: 协议解析失败、校验和错误等
+///   - 后续: 检查 err 字段获取具体错误
+///   - 协议: 所有
 pub const EventType = enum(u8) {
     accept_ready,
     connected,
@@ -143,6 +179,7 @@ pub const TxFrameMeta = struct {
     l4_proto: ?EventL4Proto = null,
     src_port: core.Port = 0,
     dst_port: core.Port = 0,
+    dst_ip: ?core.Ipv4Addr = null,
     tcp_flags: u8 = 0,
 };
 

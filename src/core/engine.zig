@@ -11,7 +11,33 @@
 /// - engine_tx.zig   — 发送路径：帧序列化、头构建
 /// - engine_time.zig — 时间管理：定时器轮询、deadline 推进
 /// - （事件与会话管理逻辑保留在本文件，因需要访问 Engine 字段）
-
+///
+/// ═══════════════════════════════════════════════════════════
+/// 接口稳定性清单 (Stability Manifest)
+/// ═══════════════════════════════════════════════════════════
+///
+/// [FROZEN] 已冻结接口
+/// - 以下名称及其语义已冻结，禁止重命名或修改基本借用生命周期契约：
+///   `Engine`, `PacketView`, `ConnHandle`, `ListenerHandle`, `Event`, `Deadline`
+/// - Engine 的核心方法签名保持稳定：
+///   `init(allocator, cfg)`, `deinit()`, `ingestFrame(frame)`, `advance(now)`, `pollEvent()`
+///
+/// [STABLE] 稳定接口
+/// - Engine 的接收与推进路径参数与返回值签名保持稳定
+/// - `Config` 结构体字段语义稳定，可扩展新字段
+/// - `Stats` 计数器种类可自由扩展，但不支持移除已有计数项
+///
+/// [UNSTABLE] 不稳定接口
+/// - `TxFrameMeta` 等面向占位的发送参数在 L4 协议补完后可能发生字段增删
+/// - `pending_tx`, `pending_tx_data` 等内部字段可能重构
+/// - `handleUdpPlaceholder`, `handleTcpPlaceholder` 等占位方法将被真实实现替代
+///
+/// [INTERNAL] 内部接口
+/// - `engine_rx.zig`, `engine_tx.zig`, `engine_time.zig` 为内部实现
+/// - 不应被外部直接引用
+/// - 接口可能随时变更
+///
+/// ═══════════════════════════════════════════════════════════
 const std = @import("std");
 const types = @import("types.zig");
 const config_mod = @import("config.zig");
@@ -20,6 +46,7 @@ const event_mod = @import("event.zig");
 const deadline_mod = @import("deadline.zig");
 const timer_mod = @import("../timer/timer.zig");
 const session_table_mod = @import("../session/table.zig");
+const session_types = @import("../session/types.zig");
 const deliver_mod = @import("../session/deliver.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
@@ -73,6 +100,7 @@ pub const Engine = struct {
     pending_tx: ?TxFrameMeta = null,
     pending_tx_data: [1500]u8 = undefined,
     deadline: Deadline = null,
+    last_now_ns: u64 = 0,
 
     /// 初始化协议引擎
     /// Initialize protocol engine
@@ -89,6 +117,7 @@ pub const Engine = struct {
             .pending_tx = null,
             .pending_tx_data = undefined,
             .deadline = null,
+            .last_now_ns = 0,
         };
     }
 
@@ -185,11 +214,48 @@ pub const Engine = struct {
     /// 推进协议时间
     /// Advance protocol time
     pub fn advance(self: *Engine, now_ns: u64) types.Error!void {
+        self.last_now_ns = now_ns;
+
         const result = time_impl.poll(&self.timer, now_ns);
         var i: usize = 0;
         while (i < result.event_count) : (i += 1) {
             try self.pushEvent(result.events[i]);
         }
+
+        var j: usize = 0;
+        while (j < result.raw_event_count) : (j += 1) {
+            switch (result.raw_events[j]) {
+                .tcp_retransmit => |pcb_id| {
+                    if (self.sessions.getByPcbId(pcb_id)) |session| {
+                        if (session.tcp_state == .syn_sent) {
+                            try self.pushEvent(.{
+                                .typ = .err,
+                                .conn = session.connHandle(),
+                                .l3_proto = self.sessionL3Proto(session),
+                                .l4_proto = .tcp,
+                                .err = types.Error.Timeout,
+                            });
+                            session.tcp_state = .closed;
+                        }
+                    }
+                },
+                .tcp_close_timeout => |pcb_id| {
+                    if (self.sessions.getByPcbId(pcb_id)) |session| {
+                        if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_2) {
+                            try self.pushEvent(.{
+                                .typ = .closed,
+                                .conn = session.connHandle(),
+                                .l3_proto = self.sessionL3Proto(session),
+                                .l4_proto = .tcp,
+                            });
+                            session.tcp_state = .closed;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
         self.deadline = result.new_deadline;
     }
 
@@ -219,12 +285,6 @@ pub const Engine = struct {
     /// Create a listener
     pub fn listen(self: *Engine, local_port: types.Port) types.Error!ListenerHandle {
         const listener = try self.sessions.createTcpListenerHandle(local_port);
-        try self.pushEvent(.{
-            .typ = .accept_ready,
-            .listener = listener,
-            .l3_proto = .ipv4,
-            .l4_proto = .tcp,
-        });
         return listener;
     }
 
@@ -232,12 +292,6 @@ pub const Engine = struct {
     /// Create an IPv6 listener
     pub fn listen6(self: *Engine, local_port: types.Port) types.Error!ListenerHandle {
         const listener = try self.sessions.createTcpListenerHandleV6(local_port);
-        try self.pushEvent(.{
-            .typ = .accept_ready,
-            .listener = listener,
-            .l3_proto = .ipv6,
-            .l4_proto = .tcp,
-        });
         return listener;
     }
 
@@ -249,13 +303,6 @@ pub const Engine = struct {
             .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port),
             .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port),
         };
-        try self.pushEvent(.{
-            .typ = .connected,
-            .conn = conn,
-            .listener = listener,
-            .l3_proto = self.sessionL3Proto(session),
-            .l4_proto = self.sessionL4Proto(session),
-        });
         return conn;
     }
 
@@ -275,13 +322,14 @@ pub const Engine = struct {
             .tcp_flags = tcp_mod.TCP_FLAG_SYN,
         });
 
-        // Still fire connected immediately to pass synchronous legacy test harnesses.
-        try self.pushEvent(.{
-            .typ = .connected,
-            .conn = conn,
-            .l3_proto = self.sessionL3Proto(session),
-            .l4_proto = self.sessionL4Proto(session),
-        });
+        session.tcp_state = .syn_sent;
+
+        const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+        _ = self.timer.schedule(
+            self.last_now_ns + timeout_ns,
+            .{ .tcp_retransmit = session.pcb_id },
+        ) catch {};
+
         return conn;
     }
 
@@ -356,6 +404,7 @@ pub const Engine = struct {
             .l4_proto = l4_proto,
             .src_port = session.key.local_port,
             .dst_port = session.key.remote_port,
+            .dst_ip = session.key.remote_ip,
             .tcp_flags = tcp_flags,
         });
         try self.pushEvent(.{
@@ -370,8 +419,7 @@ pub const Engine = struct {
 
     /// 发送UDP数据（单发，无连接状态）
     /// Send UDP datagram statelessly
-    pub fn sendTo(self: *Engine, sock: types.SocketId, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
-        _ = dst_ip; // TODO: handle IP dynamically if using full L3 layer wrapper
+    pub fn sendTo(self: *Engine, sock: session_types.SocketId, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
         const session = self.sessions.getBySocket(sock) orelse return types.Error.NotFound;
         if (session.key.proto != .udp) return types.Error.NotSupported;
         if (data.len == 0) return types.Error.Invalid;
@@ -398,11 +446,19 @@ pub const Engine = struct {
             .l4_proto = .udp,
             .src_port = session.key.local_port,
             .dst_port = dst_port,
+            .dst_ip = dst_ip,
             .tcp_flags = 0,
+        });
+        try self.pushEvent(.{
+            .typ = .send_ready,
+            .conn = .{ .slot = sock, .generation = 0 },
+            .l3_proto = l3_proto,
+            .l4_proto = .udp,
+            .writable_bytes = payload_len,
         });
 
         return data.len;
-    } 
+    }
 
     /// 接收应用数据
     /// Receive application data
@@ -426,7 +482,11 @@ pub const Engine = struct {
         const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
         const l3_proto = self.sessionL3Proto(session);
         const l4_proto = self.sessionL4Proto(session);
-        
+
+        if (l4_proto == .tcp) {
+            session.tcp_state = .fin_wait_1;
+        }
+
         self.setPendingTx(.{
             .frame_len = ethernet.ETH_HDR_SIZE + (if (l3_proto == .ipv4) ipv4_mod.IPV4_HDR_MIN_SIZE else ipv6_mod.IPV6_HDR_SIZE) + tcp_mod.TCP_HDR_MIN_SIZE,
             .payload_len = 0,
@@ -625,17 +685,13 @@ test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x00, 0x50, 0x30, 0x39,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x00,
-        0x50, 0x10, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x00, 0x50,
+        0x30, 0x39, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -737,15 +793,12 @@ test "engine ingestFrame can attach udp handle on matching local port" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x20,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x11, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x14, 0xe9,
-        0x00, 0x0c, 0x00, 0x00,
-        'd', 'n', 's', '!',
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x00, 0x00,
+        'd',  'n',  's',  '!',
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -768,17 +821,13 @@ test "engine ingestFrame can attach tcp listener on matching local port" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x1f, 0x90,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x00,
-        0x50, 0x02, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -803,17 +852,13 @@ test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x1f, 0x90,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x02,
-        0x50, 0x12, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x12,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -838,18 +883,14 @@ test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x2d,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x1f, 0x90,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x02,
-        0x50, 0x10, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
-        'h', 'e', 'l', 'l', 'o',
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x2d,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        'h',  'e',  'l',  'l',  'o',
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -875,17 +916,13 @@ test "engine ingestFrame can classify tcp ack for an existing connection" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x1f, 0x90,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x02,
-        0x50, 0x10, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -910,17 +947,13 @@ test "engine ingestFrame can classify tcp fin for an existing connection" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x1f, 0x90,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x02,
-        0x50, 0x01, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x01,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -945,17 +978,13 @@ test "engine ingestFrame can classify tcp rst for an existing connection" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00,
-        0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00,
-        0x40, 0x06, 0x00, 0x00,
-        0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02,
-        0x12, 0x34, 0x1f, 0x90,
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x02,
-        0x50, 0x04, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x04,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });
@@ -1010,8 +1039,7 @@ test "engine ingestFrame accepts minimal ARP ethernet frame" {
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x06,
-        0x00, 0x01, 0x08, 0x00,
+        0x08, 0x06, 0x00, 0x01, 0x08, 0x00,
     };
 
     try engine.ingestFrame(.{ .data = &frame });

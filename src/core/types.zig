@@ -45,6 +45,8 @@ pub const Error = error{
     /// Successfully parsed mechanically, but variant/code is unimplemented securely
     NotSupported,
     Closed,
+    /// Operation timed out
+    Timeout,
 };
 
 /// 将IPv4地址从点分十进制字符串转换为u32

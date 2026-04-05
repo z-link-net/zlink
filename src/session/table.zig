@@ -1,6 +1,6 @@
 /// 会话表模块
 /// Session table module for connection tracking
-/// 
+///
 /// 功能说明：
 /// - 管理UDP和TCP会话
 /// - 支持会话查找、创建、关闭
@@ -9,7 +9,6 @@
 /// 性能特点：
 /// - 时间复杂度: O(1) 平均查找
 /// - 空间复杂度: O(n) n为会话数
-
 const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
@@ -76,6 +75,8 @@ pub const SessionTable = struct {
     buckets: []?u32,
     /// 监听器哈希桶 (泛型 3-tuple: proto, local_ip, local_port)
     listener_buckets: []?u32,
+    /// Socket ID 到 session 索引的哈希桶 (O(1) 查找)
+    socket_index: []?u32,
     /// 空闲链表头
     free_head: ?u32,
     /// 下一个Socket ID
@@ -86,6 +87,8 @@ pub const SessionTable = struct {
     next_conn_generation: types.HandleGeneration,
     /// 下一监听器句柄代数
     next_listener_generation: types.HandleGeneration,
+    /// 下一个临时端口
+    next_ephemeral_port: core.Port,
     /// 当前会话数
     count: u32,
 
@@ -106,9 +109,16 @@ pub const SessionTable = struct {
             allocator.free(sessions);
             return core.Error.NoMem;
         };
+        const socket_index = allocator.alloc(?u32, TABLE_SIZE) catch {
+            allocator.free(listener_buckets);
+            allocator.free(buckets);
+            allocator.free(sessions);
+            return core.Error.NoMem;
+        };
 
         @memset(buckets, null);
         @memset(listener_buckets, null);
+        @memset(socket_index, null);
 
         for (sessions, 0..) |*session, i| {
             session.in_use = false;
@@ -121,11 +131,13 @@ pub const SessionTable = struct {
             .sessions = sessions,
             .buckets = buckets,
             .listener_buckets = listener_buckets,
+            .socket_index = socket_index,
             .free_head = 0,
             .next_socket_id = 1,
             .next_pcb_id = 1,
             .next_conn_generation = 1,
             .next_listener_generation = 1,
+            .next_ephemeral_port = 49152,
             .count = 0,
         };
     }
@@ -136,6 +148,7 @@ pub const SessionTable = struct {
         self.allocator.free(self.sessions);
         self.allocator.free(self.buckets);
         self.allocator.free(self.listener_buckets);
+        self.allocator.free(self.socket_index);
     }
 
     /// 查找会话
@@ -201,13 +214,19 @@ pub const SessionTable = struct {
         return self.findTcpListenerByLocalPortFamily(local_port, .ipv4);
     }
 
-    /// 根据本地端口和地址族查找已存在TCP连接 (遍历 exact_buckets 可能需要，但当前无精确 remote 信息，只能查 active 链或退化扫描。为减少扫描，我们应通过 exact matching 查询，但此函数是 wildcard)
-    /// Find active TCP connection by local port and address family (Fallback scanner)
+    /// 根据本地端口和地址族查找已存在TCP连接
+    /// Find active TCP connection by local port and address family
+    /// 使用 listener_buckets 进行 O(1) 平均查找
     pub fn findTcpConnByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*Session {
-        for (self.sessions) |*session| {
+        const hash = self.listenerHashKey(.tcp, 0, local_port);
+        var idx = self.listener_buckets[hash];
+
+        while (idx) |i| {
+            const session = &self.sessions[i];
             if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.key.local_port == local_port and session.addr_family == family) {
                 return session;
             }
+            idx = session.next_listener;
         }
         return null;
     }
@@ -261,6 +280,9 @@ pub const SessionTable = struct {
         const exact_hash = self.hashKey(key);
         session.next = self.buckets[exact_hash];
         self.buckets[exact_hash] = idx;
+
+        const socket_hash = self.hashSocketId(socket_id);
+        self.socket_index[socket_hash] = idx;
 
         self.count += 1;
 
@@ -336,6 +358,9 @@ pub const SessionTable = struct {
         session.next = self.buckets[exact_hash];
         self.buckets[exact_hash] = idx;
 
+        const socket_hash = self.hashSocketId(socket_id);
+        self.socket_index[socket_hash] = idx;
+
         self.count += 1;
 
         return socket_id;
@@ -404,6 +429,13 @@ pub const SessionTable = struct {
         session.next = self.buckets[hash];
         self.buckets[hash] = idx;
 
+        const listener_hash = self.listenerHashKey(.tcp, 0, local_port);
+        session.next_listener = self.listener_buckets[listener_hash];
+        self.listener_buckets[listener_hash] = idx;
+
+        const socket_hash = self.hashSocketId(socket_id);
+        self.socket_index[socket_hash] = idx;
+
         self.count += 1;
 
         return socket_id;
@@ -453,10 +485,16 @@ pub const SessionTable = struct {
         const conn_generation = self.next_conn_generation;
         self.next_conn_generation +|= 1;
 
+        const local_port = self.next_ephemeral_port;
+        self.next_ephemeral_port +|= 1;
+        if (self.next_ephemeral_port > 65535) {
+            self.next_ephemeral_port = 49152;
+        }
+
         const key = types.PcbKey{
             .proto = .tcp,
             .local_ip = 0,
-            .local_port = 0,
+            .local_port = local_port,
             .remote_ip = dst_ip,
             .remote_port = dst_port,
         };
@@ -474,6 +512,13 @@ pub const SessionTable = struct {
         const hash = self.hashKey(key);
         session.next = self.buckets[hash];
         self.buckets[hash] = idx;
+
+        const listener_hash = self.listenerHashKey(.tcp, 0, local_port);
+        session.next_listener = self.listener_buckets[listener_hash];
+        self.listener_buckets[listener_hash] = idx;
+
+        const socket_hash = self.hashSocketId(socket_id);
+        self.socket_index[socket_hash] = idx;
 
         self.count += 1;
 
@@ -509,50 +554,55 @@ pub const SessionTable = struct {
     /// Close session
     /// 参数 sock: Socket ID
     pub fn close(self: *SessionTable, sock: types.SocketId) void {
-        for (self.sessions, 0..) |*session, i| {
-            if (session.in_use and session.socket_id == sock) {
-                // Delete from exact_buckets
-                const exact_hash = self.hashKey(session.key);
-                var prev_exact: ?u32 = null;
-                var idx_exact = self.buckets[exact_hash];
-                while (idx_exact) |j| {
-                    if (j == i) {
-                        if (prev_exact) |p| {
-                            self.sessions[p].next = session.next;
-                        } else {
-                            self.buckets[exact_hash] = session.next;
-                        }
-                        break;
-                    }
-                    prev_exact = j;
-                    idx_exact = self.sessions[j].next;
-                }
+        const socket_hash = self.hashSocketId(sock);
+        const idx = self.socket_index[socket_hash] orelse {
+            return;
+        };
+        const session = &self.sessions[idx];
 
-                // Delete from listener_buckets
-                const listener_hash = self.listenerHashKey(session.key.proto, session.key.local_ip, session.key.local_port);
-                var prev_listener: ?u32 = null;
-                var idx_listener = self.listener_buckets[listener_hash];
-                while (idx_listener) |j| {
-                    if (j == i) {
-                        if (prev_listener) |p| {
-                            self.sessions[p].next_listener = session.next_listener;
-                        } else {
-                            self.listener_buckets[listener_hash] = session.next_listener;
-                        }
-                        break;
-                    }
-                    prev_listener = j;
-                    idx_listener = self.sessions[j].next_listener;
-                }
-
-                session.in_use = false;
-                session.next = self.free_head;
-                session.next_listener = null;
-                self.free_head = @intCast(i);
-                self.count -= 1;
-                return;
-            }
+        if (!session.in_use or session.socket_id != sock) {
+            return;
         }
+
+        const exact_hash = self.hashKey(session.key);
+        var prev_exact: ?u32 = null;
+        var idx_exact = self.buckets[exact_hash];
+        while (idx_exact) |j| {
+            if (j == idx) {
+                if (prev_exact) |p| {
+                    self.sessions[p].next = session.next;
+                } else {
+                    self.buckets[exact_hash] = session.next;
+                }
+                break;
+            }
+            prev_exact = j;
+            idx_exact = self.sessions[j].next;
+        }
+
+        const listener_hash = self.listenerHashKey(session.key.proto, session.key.local_ip, session.key.local_port);
+        var prev_listener: ?u32 = null;
+        var idx_listener = self.listener_buckets[listener_hash];
+        while (idx_listener) |j| {
+            if (j == idx) {
+                if (prev_listener) |p| {
+                    self.sessions[p].next_listener = session.next_listener;
+                } else {
+                    self.listener_buckets[listener_hash] = session.next_listener;
+                }
+                break;
+            }
+            prev_listener = j;
+            idx_listener = self.sessions[j].next_listener;
+        }
+
+        self.socket_index[socket_hash] = null;
+
+        session.in_use = false;
+        session.next = self.free_head;
+        session.next_listener = null;
+        self.free_head = idx;
+        self.count -= 1;
     }
 
     /// 根据Socket ID获取会话
@@ -560,10 +610,11 @@ pub const SessionTable = struct {
     /// 参数 sock: Socket ID
     /// 返回: 会话指针或null
     pub fn getBySocket(self: *SessionTable, sock: types.SocketId) ?*Session {
-        for (self.sessions) |*session| {
-            if (session.in_use and session.socket_id == sock) {
-                return session;
-            }
+        const socket_hash = self.hashSocketId(sock);
+        const idx = self.socket_index[socket_hash] orelse return null;
+        const session = &self.sessions[idx];
+        if (session.in_use and session.socket_id == sock) {
+            return session;
         }
         return null;
     }
@@ -584,6 +635,17 @@ pub const SessionTable = struct {
         const session = self.getBySocket(@intCast(handle.slot)) orelse return null;
         if (session.listener_generation != handle.generation) return null;
         return session;
+    }
+
+    /// 根据 PCB ID 获取会话
+    /// Get session by PCB ID
+    pub fn getByPcbId(self: *SessionTable, pcb_id: types.PcbId) ?*Session {
+        for (self.sessions) |*session| {
+            if (session.in_use and session.pcb_id == pcb_id) {
+                return session;
+            }
+        }
+        return null;
     }
 
     /// 计算精确键哈希值 (5-tuple)
@@ -613,14 +675,22 @@ pub const SessionTable = struct {
         return h % TABLE_SIZE;
     }
 
+    /// 计算 Socket ID 哈希值
+    /// Calculate socket ID hash
+    /// 返回: 哈希值
+    fn hashSocketId(self: *const SessionTable, socket_id: types.SocketId) u32 {
+        _ = self;
+        return @as(u32, @intCast(socket_id % @as(types.SocketId, TABLE_SIZE)));
+    }
+
     /// 比较两个键是否相等
     /// Compare two keys for equality
     fn keyEquals(a: types.PcbKey, b: types.PcbKey) bool {
         return a.proto == b.proto and
-               a.local_ip == b.local_ip and
-               a.local_port == b.local_port and
-               a.remote_ip == b.remote_ip and
-               a.remote_port == b.remote_port;
+            a.local_ip == b.local_ip and
+            a.local_port == b.local_port and
+            a.remote_ip == b.remote_ip and
+            a.remote_port == b.remote_port;
     }
 };
 

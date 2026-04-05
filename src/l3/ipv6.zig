@@ -274,3 +274,107 @@ test "ipv6 parse and write" {
     try testing.expectEqual(IPV6_NEXT_TCP, view.hdr.next_header);
     try testing.expectEqual(@as(u16, @intCast(test_payload.len)), view.payload_len);
 }
+
+test "ipv6 build -> write -> parse roundtrip" {
+    const testing = std.testing;
+
+    // 构造测试地址
+    var src: core.Ipv6Addr = [_]u8{0} ** 16;
+    src[0] = 0xfe;
+    src[1] = 0x80;
+    src[15] = 0x01;
+
+    var dst: core.Ipv6Addr = [_]u8{0} ** 16;
+    dst[0] = 0xfd;
+    dst[1] = 0x00;
+    dst[15] = 0x02;
+
+    const payload_len: u16 = 100;
+
+    // 构建头部
+    const hdr = buildHeader(src, dst, IPV6_NEXT_UDP, payload_len);
+
+    // 验证 buildHeader 返回的字段
+    try testing.expectEqual(@as(u8, 6), version(&hdr));
+    try testing.expectEqual(@as(u8, 0), trafficClass(&hdr));
+    try testing.expectEqual(@as(u32, 0), flowLabel(&hdr));
+    try testing.expectEqual(payload_len, hdr.payload_len);
+    try testing.expectEqual(IPV6_NEXT_UDP, hdr.next_header);
+    try testing.expectEqual(@as(u8, 64), hdr.hop_limit);
+
+    // 写入缓冲区
+    var storage: [128]u8 = undefined;
+    var buf = mem.Buffer{
+        .data = &storage,
+        .head = storage.len,
+        .len = 0,
+        .capacity = storage.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    try write(&buf, hdr);
+
+    // 验证写入长度
+    try testing.expectEqual(IPV6_HDR_SIZE, buf.len);
+
+    // 解析回来
+    const parsed = try parse(&buf);
+
+    // 验证所有字段一致
+    try testing.expectEqual(@as(u8, 6), version(&parsed.hdr));
+    try testing.expectEqual(@as(u8, 0), trafficClass(&parsed.hdr));
+    try testing.expectEqual(@as(u32, 0), flowLabel(&parsed.hdr));
+    try testing.expectEqual(payload_len, parsed.hdr.payload_len);
+    try testing.expectEqual(IPV6_NEXT_UDP, parsed.hdr.next_header);
+    try testing.expectEqual(@as(u8, 64), parsed.hdr.hop_limit);
+    try testing.expectEqualSlices(u8, &src, &parsed.hdr.src);
+    try testing.expectEqualSlices(u8, &dst, &parsed.hdr.dst);
+
+    // 验证 payload 偏移和长度
+    try testing.expectEqual(IPV6_HDR_SIZE, parsed.payload_offset);
+    try testing.expectEqual(payload_len, parsed.payload_len);
+}
+
+test "ipv6 parse checks minimal limits and structural faults" {
+    const testing = std.testing;
+
+    var storage: [1500]u8 = undefined;
+    var buf = mem.Buffer{
+        .data = &storage,
+        .head = storage.len,
+        .len = 0,
+        .capacity = storage.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    // EdgeCase 1: Insufficient buffer len
+    try mem.prepend(&buf, IPV6_HDR_SIZE - 1);
+    try testing.expectError(core.Error.Invalid, parse(&buf));
+    
+    // Reset buffer
+    buf.head = storage.len;
+    buf.len = 0;
+
+    // EdgeCase 2: Validate payload_len overflow (requires > buf.len bound)
+    const src: core.Ipv6Addr = [_]u8{0} ** 16;
+    const dst: core.Ipv6Addr = [_]u8{0} ** 16;
+    const hdr = buildHeader(src, dst, IPV6_NEXT_UDP, 5000); // 5000 is way bigger than storage
+    try write(&buf, hdr);
+
+    // Parsing should see that buffer physically only holds 40 bytes but header demands 5000 payload
+    try testing.expectError(core.Error.Invalid, parse(&buf));
+
+    // Reset buffer
+    buf.head = storage.len;
+    buf.len = 0;
+
+    // EdgeCase 3: Ensure 0 payload_len cleanly passes and correctly interprets an empty packet payload slice
+    const hdr_zero = buildHeader(src, dst, IPV6_NEXT_UDP, 0);
+    try write(&buf, hdr_zero);
+    const parsed_zero = try parse(&buf);
+    try testing.expectEqual(@as(u16, 0), parsed_zero.payload_len);
+}

@@ -175,17 +175,28 @@ pub const Timer = struct {
 
     /// 获取下一个到期时间
     /// Get next deadline
-    /// 注意：使用线性扫描堆跳过非活跃条目，避免修改 const self
+    ///
+    /// 性能说明：
+    /// - 时间复杂度：O(n)，n 为堆大小
+    /// - 扫描整个堆找到最小的活跃 deadline
+    /// - 当堆中有大量 inactive 条目时，性能会下降
+    ///
+    /// 优化建议：
+    /// - 可考虑维护一个独立的活跃条目最小堆
+    /// - 或在 poll() 时清理 inactive 条目
     pub fn nextDeadline(self: *const Timer) ?u64 {
+        var min_deadline: ?u64 = null;
         var i: u32 = 0;
         while (i < self.heap_size) : (i += 1) {
             const entry_idx = self.heap[i];
             const entry = &self.entries[entry_idx];
             if (entry.active) {
-                return entry.deadline_ns;
+                if (min_deadline == null or entry.deadline_ns < min_deadline.?) {
+                    min_deadline = entry.deadline_ns;
+                }
             }
         }
-        return null;
+        return min_deadline;
     }
 
     /// 查找空闲条目
@@ -328,4 +339,34 @@ test "timer cancel" {
 
     const count = timer.poll(200, &events);
     try testing.expectEqual(@as(usize, 0), count);
+}
+
+test "timer nextDeadline with inactive entries" {
+    const testing = std.testing;
+
+    var timer = try Timer.init(testing.allocator);
+    defer timer.deinit();
+
+    // 添加多个定时器
+    _ = try timer.schedule(100, .{ .custom = 1 });
+    const id2 = try timer.schedule(50, .{ .custom = 2 });
+    _ = try timer.schedule(200, .{ .custom = 3 });
+
+    // 初始状态，最小的 deadline 应该是 50
+    const deadline1 = timer.nextDeadline();
+    try testing.expectEqual(@as(?u64, 50), deadline1);
+
+    // 取消最小的定时器
+    timer.cancel(id2);
+
+    // 现在最小的 deadline 应该是 100
+    const deadline2 = timer.nextDeadline();
+    try testing.expectEqual(@as(?u64, 100), deadline2);
+
+    // 添加一个更小的定时器
+    _ = try timer.schedule(25, .{ .custom = 4 });
+
+    // 现在最小的 deadline 应该是 25
+    const deadline3 = timer.nextDeadline();
+    try testing.expectEqual(@as(?u64, 25), deadline3);
 }

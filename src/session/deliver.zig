@@ -112,12 +112,28 @@ pub const ConnRxEntry = RxEntry;
 /// Maximum number of sockets
 pub const MAX_SOCKETS: usize = 1024;
 
-/// 连接接收队列表
-/// Connection receive queue table
+/// 连接接收队列表（全局状态）
+/// Connection receive queue table (global state)
+///
+/// @deprecated 该全局变量破坏 Engine 实例隔离语义
+/// @migration 后续应迁入 Engine 结构体：
+///   1. 在 Engine 中添加字段：conn_rx_queues: []ConnRxQueue
+///   2. 修改所有函数签名，添加 queue 参数
+///   3. 更新调用点通过 engine.conn_rx_queues 访问
+///
+/// 当前保留原因：
+/// - 单实例场景下工作正常
+/// - 修改影响范围大（api.zig, udp.zig, tcp.zig, tcp/input.zig）
+/// - 需要配合 Session ID 到 Engine 实例的映射机制
+///
+/// 风险提示：
+/// - 多 Engine 实例场景下数据会互相污染
+/// - 禁止在多实例场景下使用该模块
 pub var conn_rx_queues: [MAX_SOCKETS]ConnRxQueue = [_]ConnRxQueue{ConnRxQueue.init()} ** MAX_SOCKETS;
 
 /// 过渡期别名：当前实现仍有 socket 语义调用点
 /// Transitional alias for current socket-oriented call sites
+/// @deprecated 使用 engine.conn_rx_queues 替代
 pub const socket_rx_queues = &conn_rx_queues;
 
 /// 分发UDP数据到连接

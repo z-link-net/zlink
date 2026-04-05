@@ -1,5 +1,7 @@
 # zlink Architecture
 
+> **License**: Apache License 2.0
+
 ## 1. Overview
 
 `zlink` is a lightweight protocol stack core library written in Zig.

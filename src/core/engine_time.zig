@@ -27,6 +27,9 @@ pub const AdvanceResult = struct {
     /// 产生的事件列表（最多 16 个）
     events: [16]Event = undefined,
     event_count: usize = 0,
+    /// 原始定时器事件（用于 Engine 处理 TCP 事件）
+    raw_events: [16]timer_mod.Event = undefined,
+    raw_event_count: usize = 0,
 };
 
 /// 推进协议时间，返回产生的事件与新的 deadline。
@@ -49,6 +52,10 @@ pub fn poll(timer: *timer_mod.Timer, now_ns: u64) AdvanceResult {
                     .writable_bytes = @intCast(v),
                 };
                 result.event_count += 1;
+            },
+            .tcp_retransmit, .tcp_close_timeout => {
+                result.raw_events[result.raw_event_count] = raw_evs[i];
+                result.raw_event_count += 1;
             },
             else => {
                 result.events[result.event_count] = .{

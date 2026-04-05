@@ -5,7 +5,6 @@
 /// - 围绕当前 Engine 主边界验证最小闭环行为
 /// - 避免依赖已漂移的旧 build/helper API
 /// - 让 integration 成为真实主边界的冒烟信号
-
 const std = @import("std");
 const zlink = @import("zlink");
 
@@ -132,7 +131,6 @@ test "integration: engine ingests tcp syn and attaches listener handle" {
     defer engine.deinit();
 
     const listener = try engine.listen(8080);
-    _ = engine.pollEvent();
 
     const frame = try makeIpv4TcpFrame(
         .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
@@ -230,4 +228,570 @@ test "integration: engine deadline advances and emits scheduled event" {
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.send_ready, ev.typ);
     try testing.expectEqual(@as(u32, 7), ev.writable_bytes);
+}
+
+test "integration: engine rejects empty frame" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const result = engine.ingestFrame(.{ .data = "" });
+    try testing.expectError(zlink.Error.Invalid, result);
+}
+
+test "integration: engine rejects truncated ethernet frame" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const truncated_frame = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    const result = engine.ingestFrame(.{ .data = &truncated_frame });
+    try testing.expectError(zlink.Error.Invalid, result);
+}
+
+test "integration: engine handles unsupported l3 protocol" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var storage: [64]u8 = [_]u8{0} ** 64;
+    var buf = zlink.buffer.Buffer{
+        .data = storage[0..].ptr,
+        .head = @intCast(storage.len),
+        .len = 0,
+        .capacity = @intCast(storage.len),
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    const payload = "test";
+    try zlink.buffer.copyFrom(&buf, payload);
+
+    try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+        0xC0A80101,
+        0xC0A80102,
+        99,
+        @intCast(payload.len),
+    ));
+
+    try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
+
+    const frame = zlink.buffer.sliceConst(&buf);
+    const result = engine.ingestFrame(.{ .data = frame });
+    try testing.expectError(zlink.Error.NotSupported, result);
+}
+
+test "integration: engine handles unsupported l4 protocol" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var storage: [64]u8 = [_]u8{0} ** 64;
+    var buf = zlink.buffer.Buffer{
+        .data = storage[0..].ptr,
+        .head = @intCast(storage.len),
+        .len = 0,
+        .capacity = @intCast(storage.len),
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    const payload = "test";
+    try zlink.buffer.copyFrom(&buf, payload);
+
+    try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+        0xC0A80101,
+        0xC0A80102,
+        99,
+        @intCast(payload.len),
+    ));
+
+    try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
+
+    const frame = zlink.buffer.sliceConst(&buf);
+    const result = engine.ingestFrame(.{ .data = frame });
+    try testing.expectError(zlink.Error.NotSupported, result);
+}
+
+test "integration: engine stats track rx frames" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+
+    const frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        5353,
+        "test",
+    );
+
+    const initial_rx = engine.stats.rx_frames;
+    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+    try testing.expectEqual(initial_rx + 1, engine.stats.rx_frames);
+}
+
+test "integration: engine multiple events queued correctly" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+
+    const frame1 = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        5353,
+        "test1",
+    );
+
+    const frame2 = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80102,
+        0xC0A80101,
+        54321,
+        5353,
+        "test2",
+    );
+
+    try engine.ingestFrame(.{ .data = frame1[0 .. 14 + 20 + 8 + 5] });
+    try engine.ingestFrame(.{ .data = frame2[0 .. 14 + 20 + 8 + 5] });
+
+    const ev1 = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev1.typ);
+
+    const ev2 = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev2.typ);
+
+    try testing.expect(engine.pollEvent() == null);
+}
+
+test "integration: udp send calculates checksum" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const sock = try engine.openUdp(12345);
+
+    const sent = try engine.sendTo(sock.slot, 0xC0A80102, 80, "hello");
+    try testing.expectEqual(@as(usize, 5), sent);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.send_ready, ev.typ);
+
+    var out_buf: [1518]u8 = undefined;
+    const frame_len = try engine.writeNextTx(&out_buf);
+    try testing.expect(frame_len > 0);
+
+    const eth_len: usize = 14;
+    const ipv4_len: usize = 20;
+    const udp_len: usize = 8;
+    const payload_len: usize = 5;
+
+    try testing.expectEqual(eth_len + ipv4_len + udp_len + payload_len, frame_len);
+
+    const udp_start = eth_len + ipv4_len;
+    const checksum_bytes = out_buf[udp_start + 6 .. udp_start + 8];
+    const checksum = std.mem.readInt(u16, checksum_bytes, .big);
+
+    try testing.expect(checksum != 0);
+}
+
+test "integration: tcp three-way handshake" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer client.deinit();
+
+    const listener = try server.listen(80);
+
+    const conn = try client.connect(0xC0A80101, 80);
+
+    var client_tx: [1518]u8 = undefined;
+    const syn_frame_len = try client.writeNextTx(&client_tx);
+    try testing.expect(syn_frame_len > 0);
+
+    try server.ingestFrame(.{ .data = client_tx[0..syn_frame_len] });
+
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+
+    const server_conn = try server.accept(listener);
+
+    var server_tx: [1518]u8 = undefined;
+    const syn_ack_frame_len = try server.writeNextTx(&server_tx);
+    try testing.expect(syn_ack_frame_len > 0);
+
+    try client.ingestFrame(.{ .data = server_tx[0..syn_ack_frame_len] });
+
+    const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
+    try testing.expectEqual(conn, connect_ev.conn);
+
+    const ack_frame_len = try client.writeNextTx(&client_tx);
+    try testing.expect(ack_frame_len > 0);
+
+    try server.ingestFrame(.{ .data = client_tx[0..ack_frame_len] });
+
+    const ack_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.connected, ack_ev.typ);
+    try testing.expectEqual(server_conn, ack_ev.conn);
+}
+
+test "integration: tcp connection close" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer client.deinit();
+
+    const listener = try server.listen(80);
+    const client_conn = try client.connect(0xC0A80101, 80);
+
+    var client_tx: [1518]u8 = undefined;
+    const syn_frame_len = try client.writeNextTx(&client_tx);
+    try server.ingestFrame(.{ .data = client_tx[0..syn_frame_len] });
+
+    _ = server.pollEvent();
+    _ = try server.accept(listener);
+
+    var server_tx: [1518]u8 = undefined;
+    const syn_ack_frame_len = try server.writeNextTx(&server_tx);
+    try client.ingestFrame(.{ .data = server_tx[0..syn_ack_frame_len] });
+
+    _ = client.pollEvent();
+    const ack_frame_len = try client.writeNextTx(&client_tx);
+    try server.ingestFrame(.{ .data = client_tx[0..ack_frame_len] });
+    _ = server.pollEvent();
+
+    try client.close(client_conn);
+
+    const fin_frame_len = try client.writeNextTx(&client_tx);
+    try testing.expect(fin_frame_len > 0);
+
+    try server.ingestFrame(.{ .data = client_tx[0..fin_frame_len] });
+
+    const close_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.closed, close_ev.typ);
+
+    const fin_ack_frame_len = try server.writeNextTx(&server_tx);
+    try testing.expect(fin_ack_frame_len > 0);
+
+    const eth_len: usize = 14;
+    const tcp_start = eth_len + 20;
+    const flags_offset = tcp_start + 13;
+    const tcp_flags = server_tx[flags_offset];
+    try testing.expect((tcp_flags & zlink.tcp.TCP_FLAG_FIN) != 0);
+    try testing.expect((tcp_flags & zlink.tcp.TCP_FLAG_ACK) != 0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 边界条件测试 / Boundary Condition Tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+test "boundary: udp payload_len = 0" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(12345);
+
+    var frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80001,
+        0xC0A80002,
+        54321,
+        12345,
+        "",
+    );
+
+    try engine.ingestFrame(.{ .data = frame[0..42] });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+    try testing.expectEqual(conn, ev.conn);
+    try testing.expectEqual(@as(u32, 0), ev.readable_bytes);
+}
+
+test "boundary: udp payload_len near MTU" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(12345);
+
+    var large_payload: [1400]u8 = [_]u8{0xAB} ** 1400;
+    var storage: [1600]u8 = [_]u8{0} ** 1600;
+    var buf = zlink.buffer.Buffer{
+        .data = storage[0..].ptr,
+        .head = @intCast(storage.len),
+        .len = 0,
+        .capacity = @intCast(storage.len),
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    try zlink.buffer.copyFrom(&buf, large_payload[0..1400]);
+    try zlink.udp.write(&buf, .{
+        .src_port = 54321,
+        .dst_port = 12345,
+        .length = zlink.udp.UDP_HDR_SIZE + 1400,
+        .checksum = 0,
+    });
+    try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+        0xC0A80001,
+        0xC0A80002,
+        @intFromEnum(zlink.Proto.udp),
+        zlink.udp.UDP_HDR_SIZE + 1400,
+    ));
+    try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
+
+    const frame = zlink.buffer.sliceConst(&buf);
+    try engine.ingestFrame(.{ .data = frame });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+    try testing.expectEqual(@as(u32, 1400), ev.readable_bytes);
+}
+
+test "boundary: port boundary values (0, 65535)" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const conn_max = try engine.openUdp(65535);
+
+    var frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80001,
+        0xC0A80002,
+        1,
+        65535,
+        "test",
+    );
+
+    try engine.ingestFrame(.{ .data = frame[0..46] });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+    try testing.expectEqual(conn_max, ev.conn);
+}
+
+test "boundary: ipv4 address boundary values" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(12345);
+
+    var frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0x00000000,
+        0xFFFFFFFF,
+        54321,
+        12345,
+        "test",
+    );
+
+    try engine.ingestFrame(.{ .data = frame[0..46] });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 错误路径测试 / Error Path Tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+test "error: invalid ethernet frame (too short)" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var short_frame: [10]u8 = [_]u8{0} ** 10;
+    const result = engine.ingestFrame(.{ .data = short_frame[0..] });
+    try testing.expectError(zlink.Error.Invalid, result);
+}
+
+test "error: invalid ipv4 header (too short)" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var invalid_frame: [20]u8 = [_]u8{
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x14,
+        0x00, 0x00,
+    };
+    const result = engine.ingestFrame(.{ .data = invalid_frame[0..] });
+    try testing.expectError(zlink.Error.Invalid, result);
+}
+
+test "error: unsupported protocol" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var storage: [64]u8 = [_]u8{0} ** 64;
+    var buf = zlink.buffer.Buffer{
+        .data = storage[0..].ptr,
+        .head = @intCast(storage.len),
+        .len = 0,
+        .capacity = @intCast(storage.len),
+        .owner_core = 0,
+        .refcnt = 1,
+        .flags = .{},
+    };
+
+    try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+        0xC0A80001,
+        0xC0A80002,
+        250,
+        20,
+    ));
+    try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
+
+    const frame = zlink.buffer.sliceConst(&buf);
+    const result = engine.ingestFrame(.{ .data = frame });
+    try testing.expectError(zlink.Error.Invalid, result);
+}
+
+test "error: tcp connect to non-existent listener" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var syn_frame = try makeIpv4TcpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80001,
+        0xC0A80002,
+        54321,
+        9999,
+        zlink.tcp.TCP_FLAG_SYN,
+        "",
+    );
+
+    try engine.ingestFrame(.{ .data = syn_frame[0..54] });
+
+    const ev = engine.pollEvent();
+    if (ev) |e| {
+        try testing.expectEqual(zlink.EventType.recv_ready, e.typ);
+        try testing.expectEqual(@as(?zlink.ConnHandle, null), e.conn);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 内存泄漏检测 / Memory Leak Detection Tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+test "memory: engine init/deinit no leak" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    engine.deinit();
+}
+
+test "memory: multiple session creation no leak" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var i: u16 = 0;
+    while (i < 100) : (i += 1) {
+        _ = try engine.openUdp(10000 + i);
+    }
+}
+
+test "memory: long running simulation no leak" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(12345);
+
+    var iter: usize = 0;
+    var now_ns: u64 = 0;
+    while (iter < 1000) : (iter += 1) {
+        now_ns += 1_000_000;
+        try engine.advance(now_ns);
+
+        var frame = try makeIpv4UdpFrame(
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+            0xC0A80001,
+            0xC0A80002,
+            54321,
+            12345,
+            "test",
+        );
+
+        try engine.ingestFrame(.{ .data = frame[0..46] });
+
+        while (engine.pollEvent()) |_| {}
+
+        var tx_buf: [1500]u8 = undefined;
+        _ = engine.writeNextTx(&tx_buf) catch {};
+    }
+}
+
+test "memory: tcp connection lifecycle no leak" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var iter: usize = 0;
+    while (iter < 100) : (iter += 1) {
+        const listener = try engine.listen(8080);
+
+        var syn_frame = try makeIpv4TcpFrame(
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+            0xC0A80001,
+            0xC0A80002,
+            54321,
+            8080,
+            zlink.tcp.TCP_FLAG_SYN,
+            "",
+        );
+
+        try engine.ingestFrame(.{ .data = syn_frame[0..54] });
+
+        const accept_ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+        if (accept_ev.typ == .accept_ready) {
+            _ = try engine.accept(listener);
+        }
+
+        while (engine.pollEvent()) |_| {}
+
+        var tx_buf: [1500]u8 = undefined;
+        _ = engine.writeNextTx(&tx_buf) catch {};
+    }
 }

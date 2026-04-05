@@ -45,24 +45,30 @@ pub const UdpView = struct {
 
 /// 解析UDP头
 /// Parse UDP header from buffer
+///
+/// 逐字节读取，避免 @alignCast 对未对齐缓冲区的 panic。
+/// 返回的 UdpView.hdr 中所有字段均为本地字节序。
 pub fn parse(buf: *mem.Buffer) core.Error!UdpView {
     if (buf.len < UDP_HDR_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
-    const hdr_ptr: *const UdpHdr = @ptrCast(@alignCast(data[0..UDP_HDR_SIZE]));
-    const hdr = hdr_ptr.*;
+    if (data.len < UDP_HDR_SIZE) return core.Error.Invalid;
 
-    const length = std.mem.bigToNative(u16, hdr.length);
+    const src_port = std.mem.readInt(u16, data[0..2], .big);
+    const dst_port = std.mem.readInt(u16, data[2..4], .big);
+    const length = std.mem.readInt(u16, data[4..6], .big);
+    const checksum = std.mem.readInt(u16, data[6..8], .big);
+
     if (length < UDP_HDR_SIZE) return core.Error.Invalid;
 
     const payload_len = length - UDP_HDR_SIZE;
 
     return UdpView{
         .hdr = .{
-            .src_port = std.mem.bigToNative(u16, hdr.src_port),
-            .dst_port = std.mem.bigToNative(u16, hdr.dst_port),
+            .src_port = src_port,
+            .dst_port = dst_port,
             .length = length,
-            .checksum = std.mem.bigToNative(u16, hdr.checksum),
+            .checksum = checksum,
         },
         .payload_offset = UDP_HDR_SIZE,
         .payload_len = payload_len,
@@ -71,17 +77,16 @@ pub fn parse(buf: *mem.Buffer) core.Error!UdpView {
 
 /// 写入UDP头
 /// Write UDP header to buffer
+///
+/// 参数 hdr: 所有字段为本地字节序。
+/// 逐字段写入，避免 packed struct 对齐问题。
 pub fn write(buf: *mem.Buffer, hdr: UdpHdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, UDP_HDR_SIZE);
 
-    var native_hdr = UdpHdr{
-        .src_port = std.mem.nativeToBig(u16, hdr.src_port),
-        .dst_port = std.mem.nativeToBig(u16, hdr.dst_port),
-        .length = std.mem.nativeToBig(u16, hdr.length),
-        .checksum = std.mem.nativeToBig(u16, hdr.checksum),
-    };
-
-    @memcpy(hdr_space, std.mem.asBytes(&native_hdr));
+    std.mem.writeInt(u16, hdr_space[0..2], hdr.src_port, .big);
+    std.mem.writeInt(u16, hdr_space[2..4], hdr.dst_port, .big);
+    std.mem.writeInt(u16, hdr_space[4..6], hdr.length, .big);
+    std.mem.writeInt(u16, hdr_space[6..8], hdr.checksum, .big);
 }
 
 /// 折叠校验和

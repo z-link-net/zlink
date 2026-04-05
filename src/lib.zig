@@ -11,8 +11,15 @@ pub const Ipv4Addr = types.Ipv4Addr;
 pub const Ipv6Addr = types.Ipv6Addr;
 pub const Port = types.Port;
 
-/// 新的 Engine 边界
-/// New Engine boundary
+/// 新的 Engine 边界 (协议核心库主外立面)
+/// New Engine boundary (Main facade of the protocol core)
+///
+/// 接口稳定性清单 (Stability Manifest):
+/// - [FROZEN] 以下名称及其语义已冻结，禁止重命名或修改其基本借用生命周期契约：
+///   `Engine`, `PacketView`, `ConnHandle`, `ListenerHandle`, `Event`, `Deadline`
+/// - [STABLE] Engine 的接收与推进路径（`ingestFrame`, `advance`, `pollEvent`）参数与返回值签名保持稳定。
+/// - [UNSTABLE] `TxFrameMeta` 等面向占位的发送参数（`writeNextTx` / `peekTx`）在 L4 协议补完后可能发生字段增删。
+/// - [UNSTABLE] `Stats` 计数器种类可自由扩展，但不支持移除已有计数项。
 pub const engine = @import("core/engine.zig");
 pub const handles = @import("core/handles.zig");
 pub const event = @import("core/event.zig");

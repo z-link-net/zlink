@@ -77,41 +77,85 @@ pub const TcpView = struct {
     payload_len: u16,
 };
 
-/// 获取数据偏移(字节)
-/// Get data offset in bytes
-pub fn dataOffsetBytes(hdr: *const TcpHdr) u8 {
-    const offset_words = (@as(u8, @truncate(std.mem.bigToNative(u16, hdr.data_offset_flags) >> 12)) & 0x0F);
+/// 获取数据偏移(字节)，输入字段为网络字节序
+/// Get data offset in bytes from a wire-order data_offset_flags value
+pub fn dataOffsetBytesWire(data_offset_flags_wire: u16) u8 {
+    const offset_words = @as(u8, @truncate(std.mem.bigToNative(u16, data_offset_flags_wire) >> 12)) & 0x0F;
     return offset_words * 4;
 }
 
-/// 获取标志位
-/// Get flags
+/// 获取数据偏移(字节)，输入字段为本地字节序
+/// Get data offset in bytes from a native-order data_offset_flags value
+pub fn dataOffsetBytesNative(data_offset_flags_native: u16) u8 {
+    const offset_words = @as(u8, @truncate(data_offset_flags_native >> 12)) & 0x0F;
+    return offset_words * 4;
+}
+
+/// 向后兼容包装器（停用）
+/// Deprecated shim kept for backward compatibility
+/// @deprecated 请使用 dataOffsetBytesWire 或 dataOffsetBytesNative
+pub fn dataOffsetBytes(hdr: *const TcpHdr) u8 {
+    return dataOffsetBytesWire(hdr.data_offset_flags);
+}
+
+/// 获取标志位（网络字节序输入）
+/// Get flags from wire-order data_offset_flags
+pub fn flagsFromWire(data_offset_flags_wire: u16) u8 {
+    return @as(u8, @truncate(std.mem.bigToNative(u16, data_offset_flags_wire))) & 0xFF;
+}
+
+/// 获取标志位（字段为网络字节序）
+/// Get flags (hdr.data_offset_flags in network byte order)
 pub fn flags(hdr: *const TcpHdr) u8 {
-    return @as(u8, @truncate(std.mem.bigToNative(u16, hdr.data_offset_flags))) & 0xFF;
+    return flagsFromWire(hdr.data_offset_flags);
 }
 
 /// 解析TCP头
 /// Parse TCP header from buffer
+///
+/// 逐字节读取，避免 @alignCast 对未对齐输入的 panic
+/// TcpView 中不包含 hdr 字段（没有安全引用）；所有信息通过 TcpView 的显式字段访问
 pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
     if (buf.len < TCP_HDR_MIN_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
-    const hdr_ptr: *const TcpHdr = @ptrCast(@alignCast(data[0..TCP_HDR_MIN_SIZE]));
-    const hdr = hdr_ptr.*;
+    if (data.len < TCP_HDR_MIN_SIZE) return core.Error.Invalid;
 
-    const offset_bytes = dataOffsetBytes(&hdr);
+    const src_port = std.mem.readInt(u16, data[0..2], .big);
+    const dst_port = std.mem.readInt(u16, data[2..4], .big);
+    const seq_num = std.mem.readInt(u32, data[4..8], .big);
+    const ack_num = std.mem.readInt(u32, data[8..12], .big);
+    const data_offset_flags_wire = std.mem.readInt(u16, data[12..14], .big);
+    const window = std.mem.readInt(u16, data[14..16], .big);
+    const checksum = std.mem.readInt(u16, data[16..18], .big);
+    const urgent_ptr = std.mem.readInt(u16, data[18..20], .big);
+
+    const offset_bytes = dataOffsetBytesNative(data_offset_flags_wire);
     if (offset_bytes < TCP_HDR_MIN_SIZE or offset_bytes > TCP_HDR_MAX_SIZE) return core.Error.Invalid;
     if (buf.len < offset_bytes) return core.Error.Invalid;
 
-    const payload_len = if (buf.len > offset_bytes) buf.len - offset_bytes else 0;
+    const tcp_flags = @as(u8, @truncate(data_offset_flags_wire)) & 0xFF;
+    const payload_len: u16 = if (buf.len > offset_bytes) buf.len - offset_bytes else 0;
+
+    // hdr 存储本地字节序字段（parse 后突出的字段均为本地字节序）
+    const hdr = TcpHdr{
+        .src_port = src_port,
+        .dst_port = dst_port,
+        .seq_num = seq_num,
+        .ack_num = ack_num,
+        .data_offset_flags = data_offset_flags_wire,
+        .window = window,
+        .checksum = checksum,
+        .urgent_ptr = urgent_ptr,
+    };
 
     return TcpView{
         .hdr = hdr,
-        .seq_num = std.mem.bigToNative(u32, hdr.seq_num),
-        .ack_num = std.mem.bigToNative(u32, hdr.ack_num),
+        .seq_num = seq_num,
+        .ack_num = ack_num,
         .data_offset = offset_bytes,
-        .flags = flags(&hdr),
-        .window = std.mem.bigToNative(u16, hdr.window),
+        .flags = tcp_flags,
+        .window = window,
         .payload_offset = offset_bytes,
         .payload_len = payload_len,
     };
@@ -119,22 +163,23 @@ pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
 
 /// 写入TCP头
 /// Write TCP header to buffer
+///
+/// 参数 hdr: 所有多字节字段均为本地字节序。
+/// 逐字段写入以避免 packed 结构体对齐问题。
 pub fn write(buf: *mem.Buffer, hdr: TcpHdr) core.Error!void {
-    const offset_bytes = dataOffsetBytes(&hdr);
+    // 输入字段为本地字节序——不进行 bigToNative 转换
+    const offset_bytes = dataOffsetBytesNative(hdr.data_offset_flags);
     const hdr_space = try mem.prepend(buf, offset_bytes);
 
-    var native_hdr = TcpHdr{
-        .src_port = std.mem.nativeToBig(u16, hdr.src_port),
-        .dst_port = std.mem.nativeToBig(u16, hdr.dst_port),
-        .seq_num = std.mem.nativeToBig(u32, hdr.seq_num),
-        .ack_num = std.mem.nativeToBig(u32, hdr.ack_num),
-        .data_offset_flags = std.mem.nativeToBig(u16, hdr.data_offset_flags),
-        .window = std.mem.nativeToBig(u16, hdr.window),
-        .checksum = std.mem.nativeToBig(u16, hdr.checksum),
-        .urgent_ptr = std.mem.nativeToBig(u16, hdr.urgent_ptr),
-    };
-
-    @memcpy(hdr_space[0..TCP_HDR_MIN_SIZE], std.mem.asBytes(&native_hdr));
+    std.mem.writeInt(u16, hdr_space[0..2], hdr.src_port, .big);
+    std.mem.writeInt(u16, hdr_space[2..4], hdr.dst_port, .big);
+    std.mem.writeInt(u32, hdr_space[4..8], hdr.seq_num, .big);
+    std.mem.writeInt(u32, hdr_space[8..12], hdr.ack_num, .big);
+    std.mem.writeInt(u16, hdr_space[12..14], hdr.data_offset_flags, .big);
+    std.mem.writeInt(u16, hdr_space[14..16], hdr.window, .big);
+    std.mem.writeInt(u16, hdr_space[16..18], hdr.checksum, .big);
+    std.mem.writeInt(u16, hdr_space[18..20], hdr.urgent_ptr, .big);
+    // options 区域(bytes 20..offset_bytes) 由 prepend 零初始化
 }
 
 /// 构建TCP头数据偏移和标志字段

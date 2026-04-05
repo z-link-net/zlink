@@ -5,3 +5,5 @@ build.zig.zon
 readme-prompt.md
 zig-out/
 .prompt/
+/.kilo*
+/plans/

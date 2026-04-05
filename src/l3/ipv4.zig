@@ -116,36 +116,47 @@ pub fn isFragmented(hdr: *const Ipv4Hdr) bool {
 
 /// 解析IPv4头
 /// Parse IPv4 header from buffer
-/// 参数 buf: 缓冲区指针
-/// 返回: 解析结果或错误
+///
+/// 逐字节读取，避免 @alignCast 对未对齐输入缓冲区的 panic。
+/// 返回的 Ipv4View.hdr 中所有多字节字段均为本地字节序。
 pub fn parse(buf: *mem.Buffer) core.Error!Ipv4View {
     if (buf.len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
-    const hdr_ptr: *const Ipv4Hdr = @ptrCast(@alignCast(data[0..IPV4_HDR_MIN_SIZE]));
-    const hdr = hdr_ptr.*;
+    if (data.len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
+
+    const ver_ihl = data[0];
+    const dscp_ecn = data[1];
+    const total_len = std.mem.readInt(u16, data[2..4], .big);
+    const id = std.mem.readInt(u16, data[4..6], .big);
+    const flags_frag = std.mem.readInt(u16, data[6..8], .big);
+    const ttl = data[8];
+    const proto = data[9];
+    const hdr_checksum = std.mem.readInt(u16, data[10..12], .big);
+    const src = std.mem.readInt(u32, data[12..16], .big);
+    const dst = std.mem.readInt(u32, data[16..20], .big);
+
+    const hdr = Ipv4Hdr{
+        .ver_ihl = ver_ihl,
+        .dscp_ecn = dscp_ecn,
+        .total_len = total_len,
+        .id = id,
+        .flags_frag = flags_frag,
+        .ttl = ttl,
+        .proto = proto,
+        .hdr_checksum = hdr_checksum,
+        .src = src,
+        .dst = dst,
+    };
 
     if (version(&hdr) != 4) return core.Error.Invalid;
 
     const hlen = headerLen(&hdr);
     if (hlen < IPV4_HDR_MIN_SIZE or hlen > buf.len) return core.Error.Invalid;
-
-    const total_len = std.mem.bigToNative(u16, hdr.total_len);
     if (total_len < hlen or total_len > buf.len) return core.Error.Invalid;
 
     return Ipv4View{
-        .hdr = .{
-            .ver_ihl = hdr.ver_ihl,
-            .dscp_ecn = hdr.dscp_ecn,
-            .total_len = total_len,
-            .id = std.mem.bigToNative(u16, hdr.id),
-            .flags_frag = std.mem.bigToNative(u16, hdr.flags_frag),
-            .ttl = hdr.ttl,
-            .proto = hdr.proto,
-            .hdr_checksum = std.mem.bigToNative(u16, hdr.hdr_checksum),
-            .src = hdr.src,
-            .dst = hdr.dst,
-        },
+        .hdr = hdr,
         .payload_offset = hlen,
         .payload_len = total_len - hlen,
     };
@@ -153,48 +164,55 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv4View {
 
 /// 写入IPv4头
 /// Write IPv4 header to buffer
-/// 参数 buf: 缓冲区指针
-/// 参数 hdr: IPv4头结构
-/// 错误: 如果空间不足返回Invalid
+///
+/// 参数 hdr: 所有多字节字段为本地字节序（由 buildHeader 或 parse 返回）。
+/// 逐字段写入，避免 packed struct 内存布局假设。
 pub fn write(buf: *mem.Buffer, hdr: Ipv4Hdr) core.Error!void {
     const hlen = headerLen(&hdr);
     const hdr_space = try mem.prepend(buf, hlen);
-    
-    var native_hdr = Ipv4Hdr{
-        .ver_ihl = hdr.ver_ihl,
-        .dscp_ecn = hdr.dscp_ecn,
-        .total_len = std.mem.nativeToBig(u16, hdr.total_len),
-        .id = std.mem.nativeToBig(u16, hdr.id),
-        .flags_frag = std.mem.nativeToBig(u16, hdr.flags_frag),
-        .ttl = hdr.ttl,
-        .proto = hdr.proto,
-        .hdr_checksum = 0,
-        .src = hdr.src,
-        .dst = hdr.dst,
-    };
 
-    native_hdr.hdr_checksum = std.mem.nativeToBig(u16, computeChecksum(&native_hdr));
-    @memcpy(hdr_space, std.mem.asBytes(&native_hdr)[0..hlen]);
+    hdr_space[0] = hdr.ver_ihl;
+    hdr_space[1] = hdr.dscp_ecn;
+    std.mem.writeInt(u16, hdr_space[2..4], hdr.total_len, .big);
+    std.mem.writeInt(u16, hdr_space[4..6], hdr.id, .big);
+    std.mem.writeInt(u16, hdr_space[6..8], hdr.flags_frag, .big);
+    hdr_space[8] = hdr.ttl;
+    hdr_space[9] = hdr.proto;
+    // 先置零校验和字段，再计算
+    hdr_space[10] = 0;
+    hdr_space[11] = 0;
+    std.mem.writeInt(u32, hdr_space[12..16], hdr.src, .big);
+    std.mem.writeInt(u32, hdr_space[16..20], hdr.dst, .big);
+
+    // 计算校验和（直接在输出缓冲区上计算）
+    const cs = computeChecksumBytes(hdr_space[0..IPV4_HDR_MIN_SIZE]);
+    std.mem.writeInt(u16, hdr_space[10..12], cs, .big);
 }
 
-/// 计算IP头校验和
-/// Compute IP header checksum
-/// 参数 hdr: IP头指针
-/// 返回: 校验和值
-pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
-    const bytes = std.mem.asBytes(hdr);
+/// 计算IP头校验和（从网络字节序字节切片）
+/// Compute IP header checksum from a raw network-byte-order byte slice
+/// 传入时校验和字段应已置零
+pub fn computeChecksumBytes(bytes: []const u8) u16 {
     var sum: u32 = 0;
-
     var i: usize = 0;
-    while (i < IPV4_HDR_MIN_SIZE) : (i += 2) {
-        sum += @as(u32, std.mem.bigToNative(u16, @bitCast([2]u8{ bytes[i], bytes[i + 1] })));
+    while (i + 1 < bytes.len) : (i += 2) {
+        sum += @as(u32, bytes[i]) << 8 | @as(u32, bytes[i + 1]);
     }
-
+    if (bytes.len % 2 == 1) {
+        sum += @as(u32, bytes[bytes.len - 1]) << 8;
+    }
     while (sum >> 16 != 0) {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-
     return ~@as(u16, @truncate(sum));
+}
+
+/// 计算IP头校验和（通过结构体指针，已弃用）
+/// Compute IP header checksum via struct pointer
+/// @deprecated 建议使用 computeChecksumBytes
+pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
+    const bytes = std.mem.asBytes(hdr);
+    return computeChecksumBytes(bytes[0..IPV4_HDR_MIN_SIZE]);
 }
 
 /// 验证IP头校验和
@@ -205,12 +223,11 @@ pub fn verifyChecksum(buf: *mem.Buffer) bool {
     if (buf.len < IPV4_HDR_MIN_SIZE) return false;
 
     const data = mem.slice(buf);
-    const hdr_ptr: *const Ipv4Hdr = @ptrCast(@alignCast(data[0..IPV4_HDR_MIN_SIZE]));
+    if (data.len < IPV4_HDR_MIN_SIZE) return false;
 
-    const computed = computeChecksum(hdr_ptr);
-    const actual = std.mem.bigToNative(u16, hdr_ptr.hdr_checksum);
-
-    return computed == actual;
+    // 包含校验和字段计算结果应为 0
+    const computed = computeChecksumBytes(data[0..IPV4_HDR_MIN_SIZE]);
+    return computed == 0;
 }
 
 /// 构建基本IPv4头

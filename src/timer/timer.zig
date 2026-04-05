@@ -175,11 +175,12 @@ pub const Timer = struct {
 
     /// 获取下一个到期时间
     /// Get next deadline
-    /// 返回: 下一个到期时间或null
+    /// 注意：使用线性扫描堆跳过非活跃条目，避免修改 const self
     pub fn nextDeadline(self: *const Timer) ?u64 {
-        while (self.heap_size > 0) {
-            const min_idx = self.heap[0];
-            const entry = &self.entries[min_idx];
+        var i: u32 = 0;
+        while (i < self.heap_size) : (i += 1) {
+            const entry_idx = self.heap[i];
+            const entry = &self.entries[entry_idx];
             if (entry.active) {
                 return entry.deadline_ns;
             }

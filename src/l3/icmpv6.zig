@@ -29,7 +29,7 @@ pub const ICMPV6_NEIGHBOR_ADVERT: u8 = 136;
 
 /// ICMPv6头结构
 /// ICMPv6 header structure
-pub const Icmpv6Hdr = packed struct {
+pub const Icmpv6Hdr = struct {
     /// 消息类型
     msg_type: u8,
     /// 代码
@@ -40,7 +40,7 @@ pub const Icmpv6Hdr = packed struct {
 
 /// Echo消息结构
 /// Echo message structure
-pub const EchoMsg = packed struct {
+pub const EchoMsg = struct {
     hdr: Icmpv6Hdr,
     /// 标识符
     identifier: u16,
@@ -50,7 +50,7 @@ pub const EchoMsg = packed struct {
 
 /// 邻居请求消息
 /// Neighbor Solicitation message
-pub const NeighborSolicit = packed struct {
+pub const NeighborSolicit = struct {
     hdr: Icmpv6Hdr,
     /// 保留字段
     reserved: u32,
@@ -60,7 +60,7 @@ pub const NeighborSolicit = packed struct {
 
 /// 邻居通告消息
 /// Neighbor Advertisement message
-pub const NeighborAdvert = packed struct {
+pub const NeighborAdvert = struct {
     hdr: Icmpv6Hdr,
     /// 标志位 (R=路由器, S=请求, O=覆盖)
     flags: u32,
@@ -77,7 +77,7 @@ pub const NDP_OPT_MTU: u8 = 5;
 
 /// NDP选项头
 /// NDP option header
-pub const NdpOptHdr = packed struct {
+pub const NdpOptHdr = struct {
     /// 选项类型
     opt_type: u8,
     /// 选项长度(8字节单位)
@@ -184,69 +184,56 @@ fn ipv6AddrsEqual(a: core.Ipv6Addr, b: core.Ipv6Addr) bool {
 
 /// 解析ICMPv6头
 pub fn parse(buf: *mem.Buffer) core.Error!Icmpv6Hdr {
-    if (buf.len < @sizeOf(Icmpv6Hdr)) return core.Error.Invalid;
+    if (buf.len < 4) return core.Error.Invalid;
 
-    const data = mem.slice(buf);
-    const hdr_ptr: *const Icmpv6Hdr = @ptrCast(@alignCast(data[0..@sizeOf(Icmpv6Hdr)]));
-    return hdr_ptr.*;
+    const data = mem.sliceConst(buf);
+    return Icmpv6Hdr{
+        .msg_type = data[0],
+        .code = data[1],
+        .checksum = std.mem.readInt(u16, data[2..4], .big),
+    };
 }
 
 /// 写入ICMPv6头
 pub fn write(buf: *mem.Buffer, hdr: Icmpv6Hdr) core.Error!void {
-    const hdr_space = try mem.prepend(buf, @sizeOf(Icmpv6Hdr));
-    @memcpy(hdr_space, std.mem.asBytes(&hdr));
+    const hdr_space = try mem.prepend(buf, 4);
+    hdr_space[0] = hdr.msg_type;
+    hdr_space[1] = hdr.code;
+    std.mem.writeInt(u16, hdr_space[2..4], hdr.checksum, .big);
 }
 
 /// 构建Echo Request消息
 pub fn buildEchoRequest(identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
     try mem.copyFrom(buf, payload);
 
-    const echo = EchoMsg{
-        .hdr = Icmpv6Hdr{
-            .msg_type = ICMPV6_ECHO_REQUEST,
-            .code = 0,
-            .checksum = 0,
-        },
-        .identifier = std.mem.nativeToBig(u16, identifier),
-        .sequence = std.mem.nativeToBig(u16, sequence),
-    };
-
-    const hdr_space = try mem.prepend(buf, @sizeOf(EchoMsg));
-    @memcpy(hdr_space, std.mem.asBytes(&echo));
+    const hdr_space = try mem.prepend(buf, 8);
+    hdr_space[0] = ICMPV6_ECHO_REQUEST;
+    hdr_space[1] = 0;
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big); // checksum
+    std.mem.writeInt(u16, hdr_space[4..6], identifier, .big);
+    std.mem.writeInt(u16, hdr_space[6..8], sequence, .big);
 }
 
 /// 构建Echo Reply消息
 pub fn buildEchoReply(identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
     try mem.copyFrom(buf, payload);
 
-    const echo = EchoMsg{
-        .hdr = Icmpv6Hdr{
-            .msg_type = ICMPV6_ECHO_REPLY,
-            .code = 0,
-            .checksum = 0,
-        },
-        .identifier = std.mem.nativeToBig(u16, identifier),
-        .sequence = std.mem.nativeToBig(u16, sequence),
-    };
-
-    const hdr_space = try mem.prepend(buf, @sizeOf(EchoMsg));
-    @memcpy(hdr_space, std.mem.asBytes(&echo));
+    const hdr_space = try mem.prepend(buf, 8);
+    hdr_space[0] = ICMPV6_ECHO_REPLY;
+    hdr_space[1] = 0;
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big); // checksum
+    std.mem.writeInt(u16, hdr_space[4..6], identifier, .big);
+    std.mem.writeInt(u16, hdr_space[6..8], sequence, .big);
 }
 
 /// 构建邻居请求消息
 pub fn buildNeighborSolicit(target: core.Ipv6Addr, buf: *mem.Buffer) core.Error!void {
-    const ns = NeighborSolicit{
-        .hdr = Icmpv6Hdr{
-            .msg_type = ICMPV6_NEIGHBOR_SOLICIT,
-            .code = 0,
-            .checksum = 0,
-        },
-        .reserved = 0,
-        .target_addr = target,
-    };
-
-    const hdr_space = try mem.prepend(buf, @sizeOf(NeighborSolicit));
-    @memcpy(hdr_space, std.mem.asBytes(&ns));
+    const hdr_space = try mem.prepend(buf, 24);
+    hdr_space[0] = ICMPV6_NEIGHBOR_SOLICIT;
+    hdr_space[1] = 0;
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
+    std.mem.writeInt(u32, hdr_space[4..8], 0, .big);
+    @memcpy(hdr_space[8..24], &target);
 }
 
 /// 构建邻居通告消息
@@ -256,27 +243,18 @@ pub fn buildNeighborAdvert(target: core.Ipv6Addr, mac: core.MacAddr, is_router: 
     if (solicited) flags |= 0x40000000;
     flags |= 0x20000000;
 
-    const na = NeighborAdvert{
-        .hdr = Icmpv6Hdr{
-            .msg_type = ICMPV6_NEIGHBOR_ADVERT,
-            .code = 0,
-            .checksum = 0,
-        },
-        .flags = std.mem.nativeToBig(u32, flags),
-        .target_addr = target,
-    };
+    const hdr_space = try mem.prepend(buf, 24);
+    hdr_space[0] = ICMPV6_NEIGHBOR_ADVERT;
+    hdr_space[1] = 0;
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
+    std.mem.writeInt(u32, hdr_space[4..8], flags, .big);
+    @memcpy(hdr_space[8..24], &target);
 
-    const hdr_space = try mem.prepend(buf, @sizeOf(NeighborAdvert));
-    @memcpy(hdr_space, std.mem.asBytes(&na));
-
-    const opt = NdpOptHdr{
-        .opt_type = NDP_OPT_TARGET_LINK_ADDR,
-        .opt_len = 1,
-    };
-    const opt_space = try mem.append(buf, std.mem.asBytes(&opt));
-    _ = opt_space;
-
-    try mem.append(buf, &mac);
+    buf.len += 8;
+    const opt_space = mem.slice(buf);
+    opt_space[24] = NDP_OPT_TARGET_LINK_ADDR;
+    opt_space[25] = 1;
+    @memcpy(opt_space[26..32], &mac);
 }
 
 /// 处理ICMPv6消息
@@ -288,27 +266,25 @@ pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr,
     switch (hdr.msg_type) {
         ICMPV6_ECHO_REQUEST => {},
         ICMPV6_NEIGHBOR_SOLICIT => {
-            if (buf.len >= @sizeOf(NeighborSolicit)) {
-                const ns_ptr: *const NeighborSolicit = @ptrCast(@alignCast(data[0..@sizeOf(NeighborSolicit)]));
-                _ = ns_ptr;
+            if (buf.len >= 24) {
+                // handle solicit if needed
             }
         },
         ICMPV6_NEIGHBOR_ADVERT => {
-            if (buf.len >= @sizeOf(NeighborAdvert)) {
-                const na_ptr: *const NeighborAdvert = @ptrCast(@alignCast(data[0..@sizeOf(NeighborAdvert)]));
-                const flags = std.mem.bigToNative(u32, na_ptr.flags);
+            if (buf.len >= 24) {
+                const flags = std.mem.readInt(u32, data[4..8], .big);
                 const is_router = (flags & 0x80000000) != 0;
+                
+                var target_addr: core.Ipv6Addr = undefined;
+                @memcpy(&target_addr, data[8..24]);
 
-                if (buf.len > @sizeOf(NeighborAdvert) + @sizeOf(NdpOptHdr)) {
-                    const opt_off = @sizeOf(NeighborAdvert);
-                    const opt_ptr: *const NdpOptHdr = @ptrCast(@alignCast(data[opt_off .. opt_off + @sizeOf(NdpOptHdr)]));
-                    if (opt_ptr.opt_type == NDP_OPT_TARGET_LINK_ADDR and opt_ptr.opt_len >= 1) {
-                        const mac_off = opt_off + @sizeOf(NdpOptHdr);
-                        if (buf.len >= mac_off + 6) {
-                            var mac: core.MacAddr = undefined;
-                            @memcpy(&mac, data[mac_off .. mac_off + 6]);
-                            cache.insert(na_ptr.target_addr, mac, is_router, now_ns);
-                        }
+                if (buf.len >= 32) {
+                    const opt_type = data[24];
+                    const opt_len = data[25];
+                    if (opt_type == NDP_OPT_TARGET_LINK_ADDR and opt_len >= 1) {
+                        var mac: core.MacAddr = undefined;
+                        @memcpy(&mac, data[26..32]);
+                        cache.insert(target_addr, mac, is_router, now_ns);
                     }
                 }
             }

@@ -154,6 +154,9 @@ pub const Stats = struct {
     dropped_frames: u64 = 0,
     udp_datagrams: u64 = 0,
     tcp_segments: u64 = 0,
+    rx_dropped_unsupported_proto: u64 = 0,
+    rx_dropped_invalid_frame: u64 = 0,
+    rx_dropped_checksum_fail: u64 = 0,
 };
 
 /// TCP连接状态

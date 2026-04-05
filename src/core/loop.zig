@@ -13,9 +13,10 @@ const tcp = @import("../tcp/tcp.zig");
 /// Transitional runtime helper.
 ///
 /// 说明：
-/// - 该文件属于当前仓库中的历史 runtime 方向残留
+/// - 【历史包袱/ENCUMBRANCE NOTICE】该文件属于当前仓库中的历史 runtime 方向残留
+/// - 【冻结/FROZEN】禁止在其上继续扩充新的事件处理或主边界接口
 /// - 它不是协议核心库的推荐 public boundary
-/// - 长期应移入第 2 步用户态高性能协议栈项目
+/// - 长期应移入面向应用的 runtime 层
 /// - 当前仅作为兼容层保留，避免打断现有调用路径
 
 /// 运行一次轮询循环。

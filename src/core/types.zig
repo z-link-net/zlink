@@ -37,10 +37,12 @@ pub const Proto = enum(u8) {
 /// ZLink错误类型集合
 /// ZLink error type collection
 pub const Error = error{
+    /// Structural failure (e.g. malformed layer, bad checksum, insufficient bytes)
     Invalid,
     NoMem,
     NotFound,
     WouldBlock,
+    /// Successfully parsed mechanically, but variant/code is unimplemented securely
     NotSupported,
     Closed,
 };

@@ -1,14 +1,14 @@
 /// 以太网层模块
 /// Ethernet layer module
-/// 
+///
 /// 功能说明：
 /// - 解析和构建以太网帧头
-/// - 支持常见的以太网类型 (IPv4, ARP, VLAN等)
+/// - 支持常见的以太网类型 (IPv4, ARP, VLAN 等)
 ///
-/// 帧格式:
-/// +----------------+----------------+----------+---------+
-/// |  目标MAC (6B)  |  源MAC (6B)    | 类型(2B) | Payload |
-/// +----------------+----------------+----------+---------+
+/// 当前实现状态：
+/// - 仅处理基础 14 字节以太网头
+/// - 不处理 VLAN 扩展头链
+/// - parse / write 均为零拷贝/无分配边界
 
 const std = @import("std");
 const core = @import("../core/types.zig");
@@ -27,12 +27,15 @@ pub const ETH_HDR_SIZE: u16 = 14;
 
 /// 以太网帧头结构
 /// Ethernet header structure
-pub const EthHdr = packed struct {
-    /// 目标MAC地址
+///
+/// 注意：不使用 packed struct + [6]u8，
+/// Zig 不允许对无 bit-packed 表示的数组类型做 packed 布局。
+pub const EthHdr = struct {
+    /// 目标 MAC 地址
     dst: core.MacAddr,
-    /// 源MAC地址
+    /// 源 MAC 地址
     src: core.MacAddr,
-    /// 以太网类型/长度
+    /// 以太网类型/长度（本地字节序）
     ether_type: u16,
 };
 
@@ -49,52 +52,41 @@ pub const EthView = struct {
 
 /// 解析以太网帧头
 /// Parse ethernet header from buffer
-/// 参数 buf: 缓冲区指针
-/// 返回: 解析结果或错误
 pub fn parse(buf: *mem.Buffer) core.Error!EthView {
     if (buf.len < ETH_HDR_SIZE) return core.Error.Invalid;
 
-    const data = mem.slice(buf);
-    const hdr_ptr: *const EthHdr = @ptrCast(@alignCast(data[0..ETH_HDR_SIZE]));
-    const hdr = hdr_ptr.*;
+    const data = mem.sliceConst(buf);
 
-    const ether_type = std.mem.bigToNative(u16, hdr.ether_type);
-    const payload_offset = ETH_HDR_SIZE;
-    const payload_len = buf.len - ETH_HDR_SIZE;
+    var dst: core.MacAddr = undefined;
+    var src: core.MacAddr = undefined;
+    @memcpy(&dst, data[0..6]);
+    @memcpy(&src, data[6..12]);
+
+    const ether_type = std.mem.readInt(u16, data[12..14], .big);
 
     return EthView{
         .hdr = .{
-            .dst = hdr.dst,
-            .src = hdr.src,
+            .dst = dst,
+            .src = src,
             .ether_type = ether_type,
         },
-        .payload_offset = payload_offset,
-        .payload_len = payload_len,
+        .payload_offset = ETH_HDR_SIZE,
+        .payload_len = buf.len - ETH_HDR_SIZE,
     };
 }
 
 /// 写入以太网帧头
 /// Write ethernet header to buffer
-/// 参数 buf: 缓冲区指针
-/// 参数 hdr: 以太网头结构
-/// 错误: 如果空间不足返回Invalid
 pub fn write(buf: *mem.Buffer, hdr: EthHdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, ETH_HDR_SIZE);
-    const native_hdr = EthHdr{
-        .dst = hdr.dst,
-        .src = hdr.src,
-        .ether_type = std.mem.nativeToBig(u16, hdr.ether_type),
-    };
-    @memcpy(hdr_space, std.mem.asBytes(&native_hdr));
+
+    @memcpy(hdr_space[0..6], &hdr.dst);
+    @memcpy(hdr_space[6..12], &hdr.src);
+    std.mem.writeInt(u16, hdr_space[12..14], hdr.ether_type, .big);
 }
 
 /// 构建以太网帧
 /// Build ethernet frame
-/// 参数 buf: 缓冲区指针
-/// 参数 dst: 目标MAC地址
-/// 参数 src: 源MAC地址
-/// 参数 ether_type: 以太网类型
-/// 错误: 如果空间不足返回Invalid
 pub fn buildFrame(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_type: u16) core.Error!void {
     try write(buf, .{
         .dst = dst,
@@ -103,27 +95,30 @@ pub fn buildFrame(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_
     });
 }
 
-/// 检查是否为广播MAC地址
-/// Check if MAC address is broadcast
-/// 参数 mac: MAC地址
-/// 返回: 是否为广播地址
-pub fn isBroadcast(mac: core.MacAddr) bool {
-    return mac[0] == 0xFF and mac[1] == 0xFF and mac[2] == 0xFF and
-           mac[3] == 0xFF and mac[4] == 0xFF and mac[5] == 0xFF;
+/// 兼容旧测试/调用点
+pub fn build(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_type: u16) core.Error!void {
+    try buildFrame(buf, dst, src, ether_type);
 }
 
-/// 检查是否为多播MAC地址
+/// 检查是否为广播 MAC 地址
+/// Check if MAC address is broadcast
+pub fn isBroadcast(mac: core.MacAddr) bool {
+    return mac[0] == 0xFF and
+        mac[1] == 0xFF and
+        mac[2] == 0xFF and
+        mac[3] == 0xFF and
+        mac[4] == 0xFF and
+        mac[5] == 0xFF;
+}
+
+/// 检查是否为多播 MAC 地址
 /// Check if MAC address is multicast
-/// 参数 mac: MAC地址
-/// 返回: 是否为多播地址
 pub fn isMulticast(mac: core.MacAddr) bool {
     return (mac[0] & 0x01) != 0;
 }
 
-/// 检查是否为单播MAC地址
+/// 检查是否为单播 MAC 地址
 /// Check if MAC address is unicast
-/// 参数 mac: MAC地址
-/// 返回: 是否为单播地址
 pub fn isUnicast(mac: core.MacAddr) bool {
     return !isBroadcast(mac) and !isMulticast(mac);
 }
@@ -149,12 +144,14 @@ test "ethernet parse and write" {
     const src = core.MacAddr{ 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB };
 
     try buildFrame(&buf, dst, src, ETHER_TYPE_IPV4);
-    try testing.expectEqual(mem.ETH_HDR_SIZE + test_payload.len, buf.len);
+    try testing.expectEqual(@as(u16, ETH_HDR_SIZE + test_payload.len), buf.len);
 
     const view = try parse(&buf);
     try testing.expectEqualSlices(u8, &dst, &view.hdr.dst);
     try testing.expectEqualSlices(u8, &src, &view.hdr.src);
     try testing.expectEqual(ETHER_TYPE_IPV4, view.hdr.ether_type);
+    try testing.expectEqual(@as(u16, ETH_HDR_SIZE), view.payload_offset);
+    try testing.expectEqual(@as(u16, test_payload.len), view.payload_len);
 }
 
 test "ethernet mac type check" {

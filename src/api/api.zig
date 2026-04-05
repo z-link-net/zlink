@@ -2,11 +2,11 @@
 /// ZLink compatibility API layer
 ///
 /// 功能说明：
-/// - 这是面向当前代码的过渡封装层
+/// - 这是面向当前代码的过渡封装层（Compatibility Layer）
 /// - 保留旧的 runtime 风格调用接口，避免立即打断历史路径
 /// - 同时暴露少量 handle-oriented 兼容接口
-/// - 不应继续扩展为新的主边界
-/// - 长期目标是由 `src/core/engine.zig` 提供的 Engine API 取代
+/// - 【冻结/FROZEN】禁止在兼容层新增新的主能力接口。只允许做迁移封装。
+/// - 【优先级】新代码应强制优先使用 `src/core/engine.zig` 提供的 `Engine` 主边界。
 
 const core_types = @import("../core/types.zig");
 const engine_mod = @import("../core/engine.zig");
@@ -174,6 +174,10 @@ pub fn engineConnect6(engine: *Engine, remote_port: core_types.Port) core_types.
 /// Send through Engine
 pub fn engineSend(engine: *Engine, conn: ConnHandle, data: []const u8) core_types.Error!usize {
     return engine.send(conn, data);
+}
+
+pub fn engineSendTo(engine: *Engine, sock: core_types.SocketId, dst_ip: core_types.Ipv4Addr, dst_port: core_types.Port, payload: []const u8) core_types.Error!usize {
+    return engine.sendTo(sock, dst_ip, dst_port, payload);
 }
 
 /// 接收数据（Engine 主边界）

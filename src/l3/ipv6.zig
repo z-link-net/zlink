@@ -41,14 +41,17 @@ pub const IPV6_NEXT_ICMPV6: u8 = 58;
 pub const IPV6_NEXT_NONE: u8 = 59;
 pub const IPV6_NEXT_DSTOPTS: u8 = 60;
 
-/// IPv6头结构
-/// IPv6 header structure
-pub const Ipv6Hdr = packed struct {
-    /// 版本(4bit) + 流量类别(8bit) + 流标签前4位
+/// IPv6头结构（所有字段保存为本地字节序）
+/// IPv6 header structure (all fields stored in native byte order)
+///
+/// 注意：不能使用 packed struct，因为 [16]u8 数组没有 bit-packed 表示。
+/// 序列化（write）和反序列化（parse）时进行显式字节序转换。
+pub const Ipv6Hdr = struct {
+    /// 版本(4bit) + 流量类别(8bit) + 流标签前4位（本地字节序）
     ver_tc_flow0: u16,
-    /// 流标签后16位
+    /// 流标签后16位（本地字节序）
     flow_label: u16,
-    /// 负载长度
+    /// 负载长度（本地字节序）
     payload_len: u16,
     /// 下一个头类型
     next_header: u8,
@@ -72,38 +75,55 @@ pub const Ipv6View = struct {
 };
 
 /// 获取IPv6版本
-/// Get IPv6 version
+/// Get IPv6 version (hdr fields in native byte order)
 pub fn version(hdr: *const Ipv6Hdr) u8 {
-    return @as(u8, @truncate(std.mem.bigToNative(u16, hdr.ver_tc_flow0) >> 12));
+    return @as(u8, @truncate(hdr.ver_tc_flow0 >> 12));
 }
 
 /// 获取流量类别
 /// Get traffic class
 pub fn trafficClass(hdr: *const Ipv6Hdr) u8 {
-    const v = std.mem.bigToNative(u16, hdr.ver_tc_flow0);
-    return @as(u8, @truncate((v >> 4) & 0xFF));
+    return @as(u8, @truncate((hdr.ver_tc_flow0 >> 4) & 0xFF));
 }
 
 /// 获取流标签
 /// Get flow label
 pub fn flowLabel(hdr: *const Ipv6Hdr) u32 {
-    const v0 = std.mem.bigToNative(u16, hdr.ver_tc_flow0);
-    const v1 = std.mem.bigToNative(u16, hdr.flow_label);
-    return (@as(u32, v0 & 0x0FFF) << 16) | @as(u32, v1);
+    return (@as(u32, hdr.ver_tc_flow0 & 0x0FFF) << 16) | @as(u32, hdr.flow_label);
 }
 
 /// 解析IPv6头
 /// Parse IPv6 header from buffer
+/// 返回 Ipv6Hdr 中所有多字节字段均为本地字节序
 pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
     if (buf.len < IPV6_HDR_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
-    const hdr_ptr: *const Ipv6Hdr = @ptrCast(@alignCast(data[0..IPV6_HDR_SIZE]));
-    const hdr = hdr_ptr.*;
+    if (data.len < IPV6_HDR_SIZE) return core.Error.Invalid;
+
+    // 手动从网络序字节流中读取各字段
+    const ver_tc_flow0 = std.mem.readInt(u16, data[0..2], .big);
+    const flow_label = std.mem.readInt(u16, data[2..4], .big);
+    const payload_len = std.mem.readInt(u16, data[4..6], .big);
+    const next_header = data[6];
+    const hop_limit = data[7];
+
+    var src: core.Ipv6Addr = undefined;
+    var dst: core.Ipv6Addr = undefined;
+    @memcpy(&src, data[8..24]);
+    @memcpy(&dst, data[24..40]);
+
+    const hdr = Ipv6Hdr{
+        .ver_tc_flow0 = ver_tc_flow0,
+        .flow_label = flow_label,
+        .payload_len = payload_len,
+        .next_header = next_header,
+        .hop_limit = hop_limit,
+        .src = src,
+        .dst = dst,
+    };
 
     if (version(&hdr) != 6) return core.Error.Invalid;
-
-    const payload_len = std.mem.bigToNative(u16, hdr.payload_len);
 
     return Ipv6View{
         .hdr = hdr,
@@ -114,29 +134,27 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
 
 /// 写入IPv6头
 /// Write IPv6 header to buffer
+/// 参数 hdr: 所有多字节字段为本地字节序
 pub fn write(buf: *mem.Buffer, hdr: Ipv6Hdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, IPV6_HDR_SIZE);
 
-    var native_hdr = Ipv6Hdr{
-        .ver_tc_flow0 = std.mem.nativeToBig(u16, hdr.ver_tc_flow0),
-        .flow_label = std.mem.nativeToBig(u16, hdr.flow_label),
-        .payload_len = std.mem.nativeToBig(u16, hdr.payload_len),
-        .next_header = hdr.next_header,
-        .hop_limit = hdr.hop_limit,
-        .src = hdr.src,
-        .dst = hdr.dst,
-    };
-
-    @memcpy(hdr_space, std.mem.asBytes(&native_hdr));
+    // 手动将本地字节序字段写入网络序缓冲区
+    std.mem.writeInt(u16, hdr_space[0..2], hdr.ver_tc_flow0, .big);
+    std.mem.writeInt(u16, hdr_space[2..4], hdr.flow_label, .big);
+    std.mem.writeInt(u16, hdr_space[4..6], hdr.payload_len, .big);
+    hdr_space[6] = hdr.next_header;
+    hdr_space[7] = hdr.hop_limit;
+    @memcpy(hdr_space[8..24], &hdr.src);
+    @memcpy(hdr_space[24..40], &hdr.dst);
 }
 
-/// 构建基本IPv6头
-/// Build basic IPv6 header
+/// 构建基本IPv6头（返回本地字节序）
+/// Build basic IPv6 header (returns native byte order)
 pub fn buildHeader(src: core.Ipv6Addr, dst: core.Ipv6Addr, next_header: u8, payload_len: u16) Ipv6Hdr {
     return Ipv6Hdr{
-        .ver_tc_flow0 = std.mem.nativeToBig(u16, 0x6000),
+        .ver_tc_flow0 = 0x6000, // version=6, tc=0, flow0=0 (native)
         .flow_label = 0,
-        .payload_len = std.mem.nativeToBig(u16, payload_len),
+        .payload_len = payload_len,
         .next_header = next_header,
         .hop_limit = 64,
         .src = src,
@@ -195,15 +213,8 @@ pub fn addrType(addr: core.Ipv6Addr) []const u8 {
 test "ipv6 header version" {
     const testing = std.testing;
 
-    var hdr = Ipv6Hdr{
-        .ver_tc_flow0 = std.mem.nativeToBig(u16, 0x6000),
-        .flow_label = 0,
-        .payload_len = 0,
-        .next_header = IPV6_NEXT_TCP,
-        .hop_limit = 64,
-        .src = [_]u8{0} ** 16,
-        .dst = [_]u8{0} ** 16,
-    };
+    // buildHeader returns native byte order
+    const hdr = buildHeader([_]u8{0} ** 16, [_]u8{0} ** 16, IPV6_NEXT_TCP, 0);
 
     try testing.expectEqual(@as(u8, 6), version(&hdr));
     try testing.expectEqual(@as(u8, 0), trafficClass(&hdr));

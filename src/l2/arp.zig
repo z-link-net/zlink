@@ -73,7 +73,7 @@ pub const Pending = struct {
 
 /// ARP头结构
 /// ARP header structure
-pub const ArpHdr = packed struct {
+pub const ArpHdr = struct {
     /// 硬件类型 (1=以太网)
     htype: u16,
     /// 协议类型 (0x0800=IPv4)
@@ -163,62 +163,72 @@ pub const ArpCache = struct {
 /// 解析ARP头
 /// Parse ARP header from buffer
 pub fn parse(buf: *mem.Buffer) core.Error!ArpHdr {
-    if (buf.len < @sizeOf(ArpHdr)) return core.Error.Invalid;
+    if (buf.len < 28) return core.Error.Invalid;
 
     const data = mem.slice(buf);
-    const hdr_ptr: *const ArpHdr = @ptrCast(@alignCast(data[0..@sizeOf(ArpHdr)]));
+
+    const htype = std.mem.readInt(u16, data[0..2], .big);
+    const ptype = std.mem.readInt(u16, data[2..4], .big);
+    const hlen = data[4];
+    const plen = data[5];
+    const oper = std.mem.readInt(u16, data[6..8], .big);
+
+    var sha: core.MacAddr = undefined;
+    @memcpy(&sha, data[8..14]);
+    const spa = std.mem.readInt(u32, data[14..18], .big);
+
+    var tha: core.MacAddr = undefined;
+    @memcpy(&tha, data[18..24]);
+    const tpa = std.mem.readInt(u32, data[24..28], .big);
 
     return ArpHdr{
-        .htype = std.mem.bigToNative(u16, hdr_ptr.htype),
-        .ptype = std.mem.bigToNative(u16, hdr_ptr.ptype),
-        .hlen = hdr_ptr.hlen,
-        .plen = hdr_ptr.plen,
-        .oper = std.mem.bigToNative(u16, hdr_ptr.oper),
-        .sha = hdr_ptr.sha,
-        .spa = hdr_ptr.spa,
-        .tha = hdr_ptr.tha,
-        .tpa = hdr_ptr.tpa,
+        .htype = htype,
+        .ptype = ptype,
+        .hlen = hlen,
+        .plen = plen,
+        .oper = oper,
+        .sha = sha,
+        .spa = spa,
+        .tha = tha,
+        .tpa = tpa,
     };
 }
 
 /// 写入ARP请求
 /// Write ARP request to buffer
 pub fn writeRequest(buf: *mem.Buffer, iface: iface_mod.Iface, target_ip: core.Ipv4Addr) core.Error!void {
-    const hdr_space = try mem.prepend(buf, @sizeOf(ArpHdr));
+    const hdr_space = try mem.prepend(buf, 28);
 
-    const hdr = ArpHdr{
-        .htype = std.mem.nativeToBig(u16, 1),
-        .ptype = std.mem.nativeToBig(u16, 0x0800),
-        .hlen = 6,
-        .plen = 4,
-        .oper = std.mem.nativeToBig(u16, ARP_OP_REQUEST),
-        .sha = iface.mac,
-        .spa = iface.ip,
-        .tha = [_]u8{ 0, 0, 0, 0, 0, 0 },
-        .tpa = target_ip,
-    };
+    std.mem.writeInt(u16, hdr_space[0..2], 1, .big); // htype
+    std.mem.writeInt(u16, hdr_space[2..4], 0x0800, .big); // ptype
+    hdr_space[4] = 6; // hlen
+    hdr_space[5] = 4; // plen
+    std.mem.writeInt(u16, hdr_space[6..8], ARP_OP_REQUEST, .big); // oper
 
-    @memcpy(hdr_space, std.mem.asBytes(&hdr));
+    @memcpy(hdr_space[8..14], &iface.mac);
+    std.mem.writeInt(u32, hdr_space[14..18], iface.ip, .big);
+
+    const tha = [_]u8{ 0, 0, 0, 0, 0, 0 };
+    @memcpy(hdr_space[18..24], &tha);
+    std.mem.writeInt(u32, hdr_space[24..28], target_ip, .big);
 }
 
 /// 写入ARP响应
 /// Write ARP reply to buffer
 pub fn writeReply(buf: *mem.Buffer, iface: iface_mod.Iface, target_mac: core.MacAddr, target_ip: core.Ipv4Addr) core.Error!void {
-    const hdr_space = try mem.prepend(buf, @sizeOf(ArpHdr));
+    const hdr_space = try mem.prepend(buf, 28);
 
-    const hdr = ArpHdr{
-        .htype = std.mem.nativeToBig(u16, 1),
-        .ptype = std.mem.nativeToBig(u16, 0x0800),
-        .hlen = 6,
-        .plen = 4,
-        .oper = std.mem.nativeToBig(u16, ARP_OP_REPLY),
-        .sha = iface.mac,
-        .spa = iface.ip,
-        .tha = target_mac,
-        .tpa = target_ip,
-    };
+    std.mem.writeInt(u16, hdr_space[0..2], 1, .big); // htype
+    std.mem.writeInt(u16, hdr_space[2..4], 0x0800, .big); // ptype
+    hdr_space[4] = 6; // hlen
+    hdr_space[5] = 4; // plen
+    std.mem.writeInt(u16, hdr_space[6..8], ARP_OP_REPLY, .big); // oper
 
-    @memcpy(hdr_space, std.mem.asBytes(&hdr));
+    @memcpy(hdr_space[8..14], &iface.mac);
+    std.mem.writeInt(u32, hdr_space[14..18], iface.ip, .big);
+
+    @memcpy(hdr_space[18..24], &target_mac);
+    std.mem.writeInt(u32, hdr_space[24..28], target_ip, .big);
 }
 
 /// 处理接收到的ARP包

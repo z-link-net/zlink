@@ -1104,13 +1104,160 @@ pub const Engine = struct {
     }
 
     fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
+        const tcp = try tcp_mod.parse(buf);
+        const family: session_types.AddressFamily = switch (l3_proto) {
+            .ipv4, .arp => .ipv4,
+            .ipv6 => .ipv6,
+        };
+        if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0) {
+            if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                const conn = session.connHandle();
+                var free_buf_fast = true;
+                var delivered_fast: u32 = 0;
+
+                session.tcp_ctrl.dst_mac = peer_mac;
+                session.last_rx_ns = self.last_now_ns;
+
+                if (session.tcp_state == .established and
+                    tcp.payload_len > 0 and
+                    (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0 and
+                    !session.tcp_ctrl.ts_enabled and
+                    tcp.tsval == null and
+                    !tcp.sack_permitted and
+                    tcp.sack_blocks_len == 0 and
+                    session.tcp_ctrl.rtx_list == null and
+                    session.tcp_ctrl.snd_una == 0 and
+                    session.tcp_ctrl.snd_nxt == 0)
+                {
+                    const scaled_window_hot = if (session.tcp_ctrl.wscale_ok)
+                        @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+                    else
+                        @as(u32, tcp.window);
+                    session.tcp_ctrl.snd_wnd = scaled_window_hot;
+
+                    buf.data_off += tcp.payload_offset;
+                    buf.data_len = tcp.payload_len;
+                    const tcp_ooo_hot = @import("../tcp/tcp_ooo.zig");
+                    tcp_ooo_hot.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool, self.cfg.tables.max_ooo_bytes);
+                    free_buf_fast = false;
+                    const ring_hot = try self.ensureRxRing(conn.slot);
+                    delivered_fast = tcp_ooo_hot.deliverOoo(&session.tcp_ctrl, ring_hot);
+
+                    if (free_buf_fast) {
+                        self.pool.free(buf);
+                    }
+                    if (delivered_fast == 0) return;
+                    try self.pushEvent(.{
+                        .typ = .recv_ready,
+                        .conn = conn,
+                        .listener = null,
+                        .l3_proto = l3_proto,
+                        .l4_proto = .tcp,
+                        .readable_bytes = delivered_fast,
+                    });
+                    return;
+                }
+
+                if (session.tcp_ctrl.ts_enabled and tcp.tsval != null) {
+                    if (tcp_mod.seqLt(tcp.tsval.?, session.tcp_ctrl.ts_recent) and (tcp.flags & tcp_mod.TCP_FLAG_RST) == 0) {
+                        self.pool.free(buf);
+                        self.enqueueTcpControlPacket(l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK) catch {};
+                        return;
+                    }
+                }
+
+                if (session.tcp_ctrl.ts_enabled and tcp.tsval != null and tcp_mod.seqLe(tcp.seq_num, session.tcp_ctrl.rcv_nxt) and tcp_mod.seqLe(session.tcp_ctrl.rcv_nxt, tcp.seq_num +% tcp.payload_len)) {
+                    session.tcp_ctrl.ts_recent = tcp.tsval.?;
+                    session.tcp_ctrl.ts_recent_update = self.last_now_ns;
+                }
+
+                if (session.tcp_state == .syn_received and (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+                    session.tcp_state = .established;
+                }
+
+                if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+                    const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+                    const prev_snd_una = session.tcp_ctrl.snd_una;
+                    const prev_snd_wnd = session.tcp_ctrl.snd_wnd;
+
+                    const scaled_window = if (session.tcp_ctrl.wscale_ok)
+                        @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+                    else
+                        @as(u32, tcp.window);
+                    session.tcp_ctrl.snd_wnd = scaled_window;
+
+                    if (tcp.sack_permitted) {
+                        session.tcp_ctrl.sack_permitted = true;
+                    }
+                    if (tcp.sack_blocks_len > 0) {
+                        session.tcp_ctrl.recv_sack_blocks_len = tcp.sack_blocks_len;
+                        @memcpy(session.tcp_ctrl.recv_sack_blocks[0..tcp.sack_blocks_len], tcp.sack_blocks[0..tcp.sack_blocks_len]);
+                    } else {
+                        session.tcp_ctrl.recv_sack_blocks_len = 0;
+                    }
+
+                    if (scaled_window == 0 and prev_snd_wnd > 0) {
+                        _ = self.timer.schedule(self.last_now_ns + 1_000_000_000, .{ .tcp_persist = session.pcb_id }) catch {};
+                    }
+
+                    const rtt_ns = tcp_rtx.ackRtx(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns);
+                    if (tcp_rtx.maybeFastRetransmit(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns)) |rtx_pkt| {
+                        self.cc.on_loss(self.cc.ctx);
+                        self.pool.ref(rtx_pkt);
+                        if (!self.tx_ring.push(rtx_pkt)) {
+                            self.pool.free(rtx_pkt);
+                            self.stats.tx_dropped_queue_full += 1;
+                        } else {
+                            self.stats.tx_frames += 1;
+                        }
+                    }
+                    if (tcp.ack_num > prev_snd_una) {
+                        self.cc.on_ack(self.cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una);
+                    }
+                }
+
+                if (tcp.payload_len > 0) {
+                    buf.data_off += tcp.payload_offset;
+                    buf.data_len = tcp.payload_len;
+                    const tcp_ooo = @import("../tcp/tcp_ooo.zig");
+                    tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool, self.cfg.tables.max_ooo_bytes);
+                    free_buf_fast = false;
+                    const ring = try self.ensureRxRing(conn.slot);
+                    delivered_fast = tcp_ooo.deliverOoo(&session.tcp_ctrl, ring);
+                }
+
+                if (free_buf_fast) {
+                    self.pool.free(buf);
+                }
+
+                const event_type_fast: EventType = if (tcp.payload_len > 0)
+                    .recv_ready
+                else if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0)
+                    .connected
+                else
+                    .recv_ready;
+
+                if (event_type_fast == .recv_ready and delivered_fast == 0) {
+                    return;
+                }
+
+                try self.pushEvent(.{
+                    .typ = event_type_fast,
+                    .conn = conn,
+                    .listener = null,
+                    .l3_proto = l3_proto,
+                    .l4_proto = .tcp,
+                    .readable_bytes = if (delivered_fast > 0) delivered_fast else tcp.payload_len,
+                });
+                return;
+            }
+        }
+
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleTcp(rx_ctx, l3_proto, buf);
 
         var free_buf = true;
         var delivered: u32 = 0;
-
-        const tcp = try tcp_mod.parse(buf);
         // 1. SYN 防御 (SYN Cookie)
         if (result.event_type == .accept_ready) {
             // 这是一条匹配到了 Listener 的 SYN 包

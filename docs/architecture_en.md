@@ -2,11 +2,83 @@
 
 > **License**: Apache License 2.0
 
-## Overview
+## 1. Overview
 
-zlink is a lightweight network protocol stack using an event-driven architecture, supporting L2-L4 layer protocol processing. This document describes the system architecture, module organization, and data flow.
+`zlink` is a lightweight protocol stack core library written in Zig, using an event-driven architecture, supporting L2-L4 layer protocol processing.
 
-## Architecture Diagram
+It is designed as the first-stage foundational project in a larger user-space networking architecture. Its responsibility is limited to protocol processing, state machines, timers, retransmission, and protocol-level optimization.
+
+`zlink` is **not** a complete user-space netstack runtime, backend framework, language binding layer, or application platform.
+
+---
+
+## 2. Project Positioning
+
+### 2.1 Position in the Larger Architecture
+
+The full system is planned in separate stages/projects:
+
+1. **zlink** - Lightweight protocol stack core library, focus on protocol processing and optimization
+2. **User-space high-performance netstack** - Separate Zig project, focus on AF_XDP integration, worker model
+3. **C ABI and multi-language bindings** - Separate project, focus on stable external ABI
+4. **Runtime / platform layer** - Separate project, focus on application hosting and control plane
+
+### 2.2 Goals
+
+`zlink` is responsible for:
+
+- Ethernet frame parsing/building
+- ARP processing and neighbor cache
+- IPv4/IPv6 parsing/building
+- TCP/UDP state machine
+- TCP retransmission and timers
+- Listener / connection abstraction
+- Protocol events
+- Logical pending-TX model
+- Protocol-focused performance optimization
+- Deterministic and testable protocol execution
+
+### 2.3 Non-Goals
+
+`zlink` must **not** include:
+
+- AF_XDP / TUN/TAP / DPDK integration
+- NIC driver or DMA logic
+- Worker loop / CPU affinity
+- C ABI / FFI / language binding code
+- Full POSIX socket compatibility
+- OS event loop integration (epoll/eventfd etc.)
+
+---
+
+## 3. Core Design Principles
+
+### 3.1 Backend Agnostic
+`zlink` must not depend on any concrete packet I/O backend. It only understands input frames, time progression, protocol commands, pending logical transmissions, and protocol events.
+
+### 3.2 Externally Driven
+`zlink` must not run its own thread or event loop. It is driven externally by: incoming frames, time advancement, application commands, output polling.
+
+### 3.3 Per-Instance Engine
+A single `Engine` represents a logical protocol stack instance. Future upper layers may run multiple instances (one per core).
+
+### 3.4 Stable Public Boundary
+Public APIs must expose stable handles and public types, not internal implementation details.
+
+External code should interact through:
+- `Engine` / `Config` / `PacketView`
+- `ConnHandle` / `ListenerHandle`
+- `Event` / `TxFrameMeta`
+
+### 3.5 Testability First
+Must be testable without real NIC hardware, supporting synthetic frames, replayed traces, deterministic time progression.
+
+### 3.6 Correctness Before Deep Optimization
+First version prioritizes: correct boundaries, correct state transitions, correct timer model, clear ownership, stable modularity.
+
+---
+
+## 4. Architecture Diagram
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -80,9 +152,9 @@ zlink is a lightweight network protocol stack using an event-driven architecture
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-## Module Organization
+## 5. Module Organization
 
-### 1. Core Layer
+### 5.1 Core Layer
 
 #### Engine (`src/core/engine.zig`)
 
@@ -140,7 +212,7 @@ Time management.
 - Event conversion
 - Deadline calculation
 
-### 2. Session Layer
+### 5.2 Session Layer
 
 #### Session Table (`src/session/table.zig`)
 
@@ -185,7 +257,7 @@ Session {
 }
 ```
 
-### 3. Protocol Layer
+### 5.3 Protocol Layer
 
 #### L2: Ethernet (`src/l2/ethernet.zig`)
 
@@ -328,7 +400,7 @@ Receive: Frame → IPv4/IPv6 → UDP Parse → Session Match → Event
 Send: TxMeta → UDP Build → IPv4/IPv6 → Ethernet Frame
 ```
 
-### 4. Memory Layer
+### 5.4 Memory Layer
 
 #### Buffer (`src/mem/buffer.zig`)
 
@@ -348,7 +420,7 @@ Memory pool management.
 - Fast allocation/release
 - Reduced memory fragmentation
 
-### 5. Timer Layer
+### 5.5 Timer Layer
 
 #### Timer (`src/timer/timer.zig`)
 
@@ -368,9 +440,9 @@ Event {
 }
 ```
 
-## Data Flow
+## 6. Data Flow
 
-### Receive Path (RX)
+### 6.1 Receive Path (RX)
 
 ```
 ┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐
@@ -385,7 +457,7 @@ Event {
                └─────────┘    └─────────┘    └─────────┘
 ```
 
-### Transmit Path (TX)
+### 6.2 Transmit Path (TX)
 
 ```
 ┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐
@@ -400,7 +472,7 @@ Event {
                └─────────┘    └─────────┘    └─────────┘
 ```
 
-### Time Path
+### 6.3 Time Path
 
 ```
 ┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐
@@ -409,30 +481,30 @@ Event {
 └─────────┘    └─────────┘    └─────────┘    └─────────┘
 ```
 
-## Performance Characteristics
+## 7. Performance Characteristics
 
-### O(1) Lookup
+### 7.1 O(1) Lookup
 
 Session table uses three-layer hash indexes:
 1. `buckets`: 5-tuple hash (proto, local_ip, local_port, remote_ip, remote_port)
 2. `listener_buckets`: 3-tuple hash (proto, local_ip, local_port)
 3. `socket_index`: Socket ID hash
 
-### Zero Copy
+### 7.2 Zero Copy
 
 Buffer supports reference counting, avoiding data copies:
 - Pass by reference instead of value
 - Automatic release of unreferenced buffers
 
-### Batch Processing
+### 7.3 Batch Processing
 
 Supports batch event processing:
 - `pollEvents()`: Batch event retrieval
 - Reduced function call overhead
 
-## Extension Points
+## 8. Extension Points
 
-### Network Interface
+### 8.1 Network Interface
 
 Currently supported:
 - Raw frame input (`ingestFrame`)
@@ -443,23 +515,23 @@ Planned support:
 - TAP/TUN interface
 - Raw Socket
 
-### Protocol Extension
+### 8.2 Protocol Extension
 
 Protocol layer uses modular design, easy to extend:
 - New L3 protocol: Implement `parse()` and `write()`
 - New L4 protocol: Implement `parse()` and `write()`
 - Register with Engine
 
-## Limitations
+## 9. Limitations and Improvements
 
-### Current Limitations
+### 9.1 Current Limitations
 
 1. **Single-threaded**: Current implementation is single-threaded
 2. **No congestion control**: TCP has no congestion control algorithm
 3. **No retransmission**: TCP has no data retransmission mechanism
 4. **No flow control**: TCP has no flow control
 
-### Planned Improvements
+### 9.2 Planned Improvements
 
 1. **Multi-core extension**: RSS/RPS support
 2. **Congestion control**: BBR/CUBIC algorithms

@@ -1265,7 +1265,7 @@ pub const Engine = struct {
         if (self.rx_rings[slot]) |ring| return ring;
         const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch return types.Error.NoMem;
         errdefer self.allocator.destroy(ring_ptr);
-        ring_ptr.* = try spsc_ring_mod.SpscRing.init(self.allocator, ringCapacity(self.cfg));
+        ring_ptr.* = try spsc_ring_mod.SpscRing.init(self.allocator, self.cfg.tables.max_rx_frames_per_conn);
         self.rx_rings[slot] = ring_ptr;
         return ring_ptr;
     }

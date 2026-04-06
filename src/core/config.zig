@@ -32,6 +32,8 @@ pub const TableConfig = struct {
     max_pending_tx: u32 = 4096,
     /// 单连接最大乱序缓冲字节数
     max_ooo_bytes: u32 = 1 * 1024 * 1024,
+    /// 单连接最大 RX 队列缓冲帧数
+    max_rx_frames_per_conn: u32 = 1024,
     /// 最大 ARP 缓存条目数
     max_arp_entries: u32 = 1024,
     /// 最大 IPv6 邻居缓存条目数

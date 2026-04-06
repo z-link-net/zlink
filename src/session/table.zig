@@ -703,6 +703,24 @@ pub const SessionTable = struct {
         return null;
     }
 
+    /// 获取某个哈希桶的冲突链长度统计信息
+    /// 参数 listener: 是否检查监听器哈希桶
+    /// 返回: 最大冲突链长度
+    pub fn getMaxCollisionChainLength(self: *const SessionTable, listener: bool) u32 {
+        var max_len: u32 = 0;
+        const buckets_array = if (listener) self.listener_buckets else self.buckets;
+        for (buckets_array) |head_idx| {
+            var len: u32 = 0;
+            var curr_idx = head_idx;
+            while (curr_idx) |idx| {
+                len += 1;
+                curr_idx = if (listener) self.sessions[idx].next_listener else self.sessions[idx].next;
+            }
+            if (len > max_len) max_len = len;
+        }
+        return max_len;
+    }
+
     /// 计算精确键哈希值 (5-tuple)
     /// Calculate exact key hash
     /// 参数 key: 会话键
@@ -719,12 +737,12 @@ pub const SessionTable = struct {
         const SipHash = @import("std").crypto.auth.siphash.SipHash128(1, 3);
         const seed: [16]u8 = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
         var hasher = SipHash.init(&seed);
-        
+
         const proto_u8 = @as(u8, @intFromEnum(proto));
         hasher.update(&[_]u8{proto_u8});
         hasher.update(@import("std").mem.asBytes(&local_ip));
         hasher.update(@import("std").mem.asBytes(&local_port));
-        
+
         const result = hasher.final();
         const result_bytes = @import("std").mem.asBytes(&result);
         const hash_u32 = @import("std").mem.readInt(u32, result_bytes[0..4], .little);

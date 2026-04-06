@@ -57,6 +57,8 @@ pub const Timer = struct {
     next_id: TimerId,
     /// 空闲条目链表头
     free_head: ?u32,
+    /// 快速取消索引 (TimerId -> entry_idx)
+    id_to_idx: std.AutoHashMap(TimerId, u32),
     /// 分层时间轮（高频协议事件）
     wheel: wheel_mod.TimerWheel,
     /// 每个 entry 对应的 wheel node
@@ -92,6 +94,14 @@ pub const Timer = struct {
             return core.Error.NoMem;
         };
 
+        var id_to_idx = std.AutoHashMap(TimerId, u32).init(allocator);
+        id_to_idx.ensureTotalCapacity(MAX_TIMERS) catch {
+            allocator.free(wheel_ctx);
+            allocator.free(wheel_nodes);
+            allocator.free(entries);
+            return core.Error.NoMem;
+        };
+
         for (entries, 0..) |*entry, i| {
             entry.active = false;
             entry.id = @intCast(i);
@@ -110,6 +120,7 @@ pub const Timer = struct {
             .entries = entries,
             .next_id = 0,
             .free_head = null,
+            .id_to_idx = id_to_idx,
             .wheel = wheel_mod.TimerWheel.init(0),
             .wheel_nodes = wheel_nodes,
             .wheel_ctx = wheel_ctx,
@@ -123,6 +134,7 @@ pub const Timer = struct {
     /// 释放定时器资源
     /// Deinitialize timer
     pub fn deinit(self: *Timer) void {
+        self.id_to_idx.deinit();
         self.allocator.free(self.wheel_ctx);
         self.allocator.free(self.wheel_nodes);
         self.allocator.free(self.entries);
@@ -144,6 +156,7 @@ pub const Timer = struct {
         entry.deadline_ns = deadline_ns;
         entry.event = ev;
         entry.active = true;
+        self.id_to_idx.putAssumeCapacity(timer_id, entry_idx);
 
         self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
         const node = &self.wheel_nodes[entry_idx];
@@ -162,14 +175,15 @@ pub const Timer = struct {
     /// Cancel a timer
     /// 参数 id: 定时器ID
     pub fn cancel(self: *Timer, id: TimerId) void {
-        for (self.entries) |*entry| {
+        if (self.id_to_idx.get(id)) |idx| {
+            const entry = &self.entries[idx];
             if (entry.active and entry.id == id) {
                 const deadline_ns = entry.deadline_ns;
                 entry.active = false;
+                _ = self.id_to_idx.remove(id);
                 if (self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
                     self.recomputeWheelNextDeadline();
                 }
-                return;
             }
         }
     }
@@ -206,6 +220,7 @@ pub const Timer = struct {
                 need_recompute_wheel_deadline = true;
             }
             entry.active = false;
+            _ = self.id_to_idx.remove(entry.id);
         }
         if (need_recompute_wheel_deadline) self.recomputeWheelNextDeadline();
 

@@ -95,8 +95,6 @@ pub const PacketView = struct {
 };
 
 const MAX_PENDING_EVENTS = 64;
-const DEFAULT_RING_CAPACITY: u32 = 1024;
-
 /// 协议核心引擎
 /// Protocol core engine
 pub const Engine = struct {
@@ -455,7 +453,7 @@ pub const Engine = struct {
                                 .tcp_flags = tcp_mod.TCP_FLAG_ACK,
                             }, session.connHandle());
                             // 重启 persist 定时器
-                            _ = self.timer.schedule(now_ns + 1_000_000_000, .{ .tcp_persist = pcb_id }) catch {};
+                            _ = self.timer.schedule(now_ns + persistIntervalNs(self.cfg), .{ .tcp_persist = pcb_id }) catch {};
                         }
                     }
                 },
@@ -478,7 +476,7 @@ pub const Engine = struct {
                                     const l3_proto = self.sessionL3Proto(session);
 
                                     var probe_buf = self.pool.alloc(0, 0) catch return types.Error.NoMem;
-                                    probe_buf.data_off = 128;
+                                    probe_buf.data_off = packetHeadroom(self.cfg);
 
                                     try tcp_mod.write(probe_buf, .{
                                         .src_port = session.key.local_port,
@@ -753,7 +751,7 @@ pub const Engine = struct {
             const data_pkt = self.pool.alloc(0, @intCast(chunk_size)) catch return types.Error.NoMem;
             errdefer self.pool.free(data_pkt);
 
-            data_pkt.data_off = 128; // 预留给未来可能就地填充包头
+            data_pkt.data_off = packetHeadroom(self.cfg); // 预留给未来可能就地填充包头
             @memcpy(data_pkt.buf_addr[data_pkt.data_off .. data_pkt.data_off + chunk_size], data[0..chunk_size]);
             data_pkt.data_len = @intCast(chunk_size);
             data_pkt.next = null;
@@ -779,7 +777,7 @@ pub const Engine = struct {
         // 这不符合零拷贝目标。对于短包，可以复用这个机制。但对于大包或零拷贝接口，应当直接组装帧头。
         // 为了实现 J2 纯零拷贝发送，我们将直接分配一个 PacketBuf 来容纳包头，然后用 next 指针链接传入的数据（如果数据本身是 PacketBuf）。
         // 由于这里的 API 是传入 `[]const u8`，真正的零拷贝应该发生在新的 sendBuf API 中，但我们可以在这里把拷贝操作转换为分配 PacketBuf 链，为之后暴露 sendBuf 做准备。
-        if (payload_len > self.pending_tx_data.len) return types.Error.NoMem;
+        if (payload_len > txInlinePayloadCap(self.cfg)) return types.Error.NoMem;
         std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
         self.setPendingTx(.{
@@ -822,7 +820,7 @@ pub const Engine = struct {
         };
         const frame_len: u16 = ethernet.ETH_HDR_SIZE + ip_header_len + udp_mod.UDP_HDR_SIZE + payload_len;
 
-        if (payload_len > self.pending_tx_data.len) return types.Error.NoMem;
+        if (payload_len > txInlinePayloadCap(self.cfg)) return types.Error.NoMem;
         std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
         self.setPendingTx(.{
@@ -857,7 +855,7 @@ pub const Engine = struct {
         const payload_len: u16 = @intCast(data.len);
         const frame_len: u16 = ethernet.ETH_HDR_SIZE + ipv6_mod.IPV6_HDR_SIZE + udp_mod.UDP_HDR_SIZE + payload_len;
 
-        if (payload_len > self.pending_tx_data.len) return types.Error.NoMem;
+        if (payload_len > txInlinePayloadCap(self.cfg)) return types.Error.NoMem;
         std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
         self.setPendingTx(.{
@@ -903,7 +901,7 @@ pub const Engine = struct {
 
         const pkt = self.pool.alloc(0, @intCast(entry.data.len)) catch return types.Error.NoMem;
         errdefer self.pool.free(pkt);
-        pkt.data_off = 128;
+        pkt.data_off = packetHeadroom(self.cfg);
         if (entry.data.len > pkt.buf_len - pkt.data_off) return types.Error.NoMem;
         @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + entry.data.len], entry.data);
         pkt.data_len = @intCast(entry.data.len);
@@ -1070,7 +1068,7 @@ pub const Engine = struct {
 
         if (msg.hdr.msg_type == icmp_mod.ICMPV4_ECHO_REQUEST) {
             // Rate limit check
-            if ((self.stats.rx_frames % 1024) > 512) {
+            if (self.cfg.tcp.icmp_rate_budget_frames != 0 and (self.stats.rx_frames % self.cfg.tcp.icmp_rate_window_frames) > self.cfg.tcp.icmp_rate_budget_frames) {
                 self.pool.free(buf);
                 return;
             }
@@ -1080,7 +1078,7 @@ pub const Engine = struct {
                 self.pool.free(buf);
                 return types.Error.NoMem;
             };
-            reply.data_off = 128;
+            reply.data_off = packetHeadroom(self.cfg);
             reply.data_len = 0;
 
             const payload_offset = 8;
@@ -1109,7 +1107,7 @@ pub const Engine = struct {
             .ipv4, .arp => .ipv4,
             .ipv6 => .ipv6,
         };
-        if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0) {
+        if (self.cfg.tcp.rx_fastpath_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0) {
             if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
                 const conn = session.connHandle();
                 var free_buf_fast = true;
@@ -1197,7 +1195,7 @@ pub const Engine = struct {
                     }
 
                     if (scaled_window == 0 and prev_snd_wnd > 0) {
-                        _ = self.timer.schedule(self.last_now_ns + 1_000_000_000, .{ .tcp_persist = session.pcb_id }) catch {};
+                        _ = self.timer.schedule(self.last_now_ns + persistIntervalNs(self.cfg), .{ .tcp_persist = session.pcb_id }) catch {};
                     }
 
                     const rtt_ns = tcp_rtx.ackRtx(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns);
@@ -1268,7 +1266,7 @@ pub const Engine = struct {
 
             // 回复 SYN-ACK 到 tx_ring
             var syn_ack = self.pool.alloc(0, 0) catch return types.Error.NoMem;
-            syn_ack.data_off = 128;
+            syn_ack.data_off = packetHeadroom(self.cfg);
             syn_ack.data_len = 0;
             try tcp_mod.write(syn_ack, .{
                 .src_port = tcp.hdr.dst_port,
@@ -1276,7 +1274,7 @@ pub const Engine = struct {
                 .seq_num = isn,
                 .ack_num = tcp.seq_num + 1,
                 .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK),
-                .window = 65535,
+                .window = self.cfg.tcp.default_ctrl_window,
                 .checksum = 0,
                 .urgent_ptr = 0,
             });
@@ -1406,7 +1404,7 @@ pub const Engine = struct {
                     }
 
                     if (scaled_window == 0 and prev_snd_wnd > 0) {
-                        _ = self.timer.schedule(self.last_now_ns + 1_000_000_000, .{ .tcp_persist = session.pcb_id }) catch {};
+                        _ = self.timer.schedule(self.last_now_ns + persistIntervalNs(self.cfg), .{ .tcp_persist = session.pcb_id }) catch {};
                     }
 
                     const rtt_ns = tcp_rtx.ackRtx(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns);
@@ -1528,7 +1526,7 @@ pub const Engine = struct {
     ) types.Error!void {
         var ctrl = self.pool.alloc(0, 0) catch return types.Error.NoMem;
         errdefer self.pool.free(ctrl);
-        ctrl.data_off = 128;
+        ctrl.data_off = packetHeadroom(self.cfg);
         ctrl.data_len = 0;
         try tcp_mod.write(ctrl, .{
             .src_port = src_port,
@@ -1536,7 +1534,7 @@ pub const Engine = struct {
             .seq_num = 0,
             .ack_num = ack_num + 1,
             .data_offset_flags = tcp_mod.buildOffsetFlags(5, flags),
-            .window = 65535,
+            .window = self.cfg.tcp.default_ctrl_window,
             .checksum = 0,
             .urgent_ptr = 0,
         });
@@ -1696,18 +1694,29 @@ fn eventCapacity(cfg: Config) usize {
 }
 
 fn ringCapacity(cfg: Config) u32 {
-    const v: u32 = cfg.tables.max_pending_tx;
-    if (v == 0) return DEFAULT_RING_CAPACITY;
+    const v: u32 = cfg.tables.default_ring_capacity;
     if (std.math.isPowerOfTwo(v)) return v;
     var p: u32 = 1;
     while (p < v) : (p <<= 1) {}
     return p;
 }
 
+fn packetHeadroom(cfg: Config) u16 {
+    return cfg.memory.packet_headroom;
+}
+
+fn txInlinePayloadCap(cfg: Config) u16 {
+    return @min(cfg.tcp.tx_inline_payload_cap, @as(u16, 1500));
+}
+
+fn persistIntervalNs(cfg: Config) u64 {
+    return @as(u64, cfg.timers.tcp_persist_interval_ms) * 1_000_000;
+}
+
 fn ingestOneForTest(engine: *Engine, frame: []const u8) types.Error!void {
     if (frame.len == 0) return types.Error.Invalid;
     var pkt = engine.pool.alloc(0, 0) catch return types.Error.NoMem;
-    pkt.data_off = 128;
+    pkt.data_off = packetHeadroom(engine.cfg);
     if (frame.len > pkt.buf_len - pkt.data_off) {
         engine.pool.free(pkt);
         return types.Error.Invalid;
@@ -1882,7 +1891,7 @@ test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" 
     };
 
     var pkt = try engine.pool.alloc(0, 0);
-    pkt.data_off = 128;
+    pkt.data_off = packetHeadroom(engine.cfg);
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
     pkt.data_len = frame.len;
     var frames = [_]*buffer_mod.PacketBuf{pkt};
@@ -1917,7 +1926,7 @@ test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
     };
 
     var pkt = try engine.pool.alloc(0, 0);
-    pkt.data_off = 128;
+    pkt.data_off = packetHeadroom(engine.cfg);
     pkt.ol_flags = buffer_mod.OL_RX_CSUM_OK;
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
     pkt.data_len = frame.len;

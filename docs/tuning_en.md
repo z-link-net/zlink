@@ -20,6 +20,7 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `buffer_size`
   - `max_buffers`
   - `prealloc_buffers`
+  - `packet_headroom`
 - `TableConfig.*`
   - `max_tcp_conn`
   - `max_udp_sessions`
@@ -27,6 +28,7 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `max_pending_tx`
   - `max_ooo_bytes`
   - `max_rx_frames_per_conn`
+  - `default_ring_capacity`
   - `max_arp_entries`
   - `max_ndp_entries`
   - `max_events`
@@ -36,12 +38,18 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `tcp_init_rto_ms`
   - `arp_cache_timeout_ms`
   - `ndp_cache_timeout_ms`
+  - `tcp_persist_interval_ms`
 - `TcpConfig.*`
   - `init_cwnd_segments`
   - `rcv_wscale`
   - `enable_sack`
   - `enable_nagle`
   - `max_retrans`
+  - `default_ctrl_window`
+  - `rx_fastpath_enabled`
+  - `tx_inline_payload_cap`
+  - `icmp_rate_window_frames`
+  - `icmp_rate_budget_frames`
 
 ## 2) Export as Per-Connection Tuning (Conn-level)
 
@@ -95,3 +103,90 @@ Source: [types.zig](file:///root/zlink/src/session/types.zig)
   - Increase `max_ooo_bytes` and `max_rx_frames_per_conn`; tighten keepalive intervals.
 - High-rate short-lived TCP workloads
   - Keep `tcp_tw_reuse = true` and pair with application-level retry policy.
+
+## New Parameter Baselines
+
+- Low-latency services (single-node high throughput)
+  - `memory.packet_headroom = 128`
+  - `tables.default_ring_capacity = 1024` (keep power-of-two)
+  - `tcp.rx_fastpath_enabled = true`
+  - `tcp.tx_inline_payload_cap = 1400~1500`
+- Internet-facing / variable-path services
+  - `timers.tcp_persist_interval_ms = 1000~3000`
+  - `tcp.default_ctrl_window = 32768~65535`
+  - `tcp.icmp_rate_window_frames = 1024`
+  - `tcp.icmp_rate_budget_frames = 256~512`
+
+## Service-Side Config Templates
+
+### Profile A: Low-Latency First (intra-DC)
+
+```zig
+var cfg = zlink.defaultConfig();
+
+cfg.memory.packet_headroom = 128;
+cfg.tables.max_rx_frames_per_conn = 1024;
+cfg.tables.default_ring_capacity = 1024;
+cfg.tables.max_ooo_bytes = 1 * 1024 * 1024;
+
+cfg.tcp.rx_fastpath_enabled = true;
+cfg.tcp.tx_inline_payload_cap = 1500;
+cfg.tcp.default_ctrl_window = 65535;
+
+cfg.timers.tcp_persist_interval_ms = 1000;
+cfg.tcp.icmp_rate_window_frames = 1024;
+cfg.tcp.icmp_rate_budget_frames = 512;
+```
+
+### Profile B: Internet Steady-State (higher jitter/loss)
+
+```zig
+var cfg = zlink.defaultConfig();
+
+cfg.memory.packet_headroom = 128;
+cfg.tables.max_rx_frames_per_conn = 2048;
+cfg.tables.default_ring_capacity = 2048;
+cfg.tables.max_ooo_bytes = 2 * 1024 * 1024;
+
+cfg.tcp.rx_fastpath_enabled = true;
+cfg.tcp.tx_inline_payload_cap = 1400;
+cfg.tcp.default_ctrl_window = 32768;
+
+cfg.timers.tcp_persist_interval_ms = 2000;
+cfg.tcp.icmp_rate_window_frames = 1024;
+cfg.tcp.icmp_rate_budget_frames = 256;
+```
+
+### Profile C: Troubleshooting Baseline
+
+```zig
+var cfg = zlink.defaultConfig();
+
+cfg.tcp.rx_fastpath_enabled = false;
+cfg.tcp.tx_inline_payload_cap = 1500;
+cfg.timers.tcp_persist_interval_ms = 1000;
+cfg.tcp.default_ctrl_window = 65535;
+```
+
+## A/B/C Benchmark Switch Example
+
+The snippet below is intended for automated regression in service repos: pick a profile via environment variable, run multiple perf passes, and extract core metrics.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A / B / C
+PROFILE="${PROFILE:-A}"
+RUNS="${RUNS:-5}"
+
+echo "profile=${PROFILE} runs=${RUNS}"
+
+for i in $(seq 1 "${RUNS}"); do
+  echo "=== RUN ${i} (PROFILE=${PROFILE}) ==="
+  ZLINK_PROFILE="${PROFILE}" taskset -c 0 zig build test-perf -Doptimize=ReleaseFast \
+    | grep -E "avg_ns|throughput|bandwidth"
+done
+```
+
+At service startup, map `ZLINK_PROFILE` to the corresponding `cfg` template (A/B/C). This keeps business logic unchanged while swapping tuning sets.

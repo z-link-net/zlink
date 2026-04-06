@@ -17,6 +17,8 @@ pub const MemoryConfig = struct {
     max_buffers: u32 = 65536,
     /// 初始预分配数量
     prealloc_buffers: u32 = 4096,
+    /// 包头预留空间（headroom）
+    packet_headroom: u16 = 128,
 };
 
 /// 表容量配置
@@ -34,6 +36,8 @@ pub const TableConfig = struct {
     max_ooo_bytes: u32 = 1 * 1024 * 1024,
     /// 单连接最大 RX 队列缓冲帧数
     max_rx_frames_per_conn: u32 = 1024,
+    /// 连接 RX Ring 默认容量（当连接未显式设置时）
+    default_ring_capacity: u32 = 1024,
     /// 最大 ARP 缓存条目数
     max_arp_entries: u32 = 1024,
     /// 最大 IPv6 邻居缓存条目数
@@ -55,6 +59,8 @@ pub const TimerConfig = struct {
     arp_cache_timeout_ms: u32 = 60000,
     /// IPv6 邻居缓存过期时间(毫秒)
     ndp_cache_timeout_ms: u32 = 60000,
+    /// TCP persist 探测定时器间隔(毫秒)
+    tcp_persist_interval_ms: u32 = 1000,
 };
 
 /// 主配置结构
@@ -90,6 +96,16 @@ pub const TcpConfig = struct {
     enable_nagle: bool = false,
     /// TCP 最大重传次数
     max_retrans: u8 = 5,
+    /// TCP 控制报文默认窗口
+    default_ctrl_window: u16 = 65535,
+    /// 是否启用 RX fast path
+    rx_fastpath_enabled: bool = true,
+    /// TX 内联 payload 上限（字节）
+    tx_inline_payload_cap: u16 = 1500,
+    /// ICMPv4 Echo 回复限速窗口大小（每 window_frames 帧采样一次）
+    icmp_rate_window_frames: u32 = 1024,
+    /// ICMPv4 Echo 回复预算（0=禁用预算限制）
+    icmp_rate_budget_frames: u32 = 512,
 };
 
 /// 默认配置
@@ -119,12 +135,21 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.memory.buffer_size < 64) return types.Error.Invalid;
     if (cfg.memory.max_buffers == 0) return types.Error.Invalid;
     if (cfg.memory.prealloc_buffers > cfg.memory.max_buffers) return types.Error.Invalid;
+    if (cfg.memory.packet_headroom >= cfg.memory.buffer_size) return types.Error.Invalid;
     if (cfg.tables.max_tcp_conn == 0) return types.Error.Invalid;
     if (cfg.tables.max_udp_sessions == 0) return types.Error.Invalid;
     if (cfg.tables.max_listeners == 0) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
     if (cfg.tables.max_pending_tx == 0) return types.Error.Invalid;
     if (cfg.tables.max_ooo_bytes == 0) return types.Error.Invalid;
+    if (cfg.tables.default_ring_capacity == 0) return types.Error.Invalid;
+    if ((cfg.tables.default_ring_capacity & (cfg.tables.default_ring_capacity - 1)) != 0) return types.Error.Invalid;
+    if (cfg.timers.tcp_persist_interval_ms == 0) return types.Error.Invalid;
+    if (cfg.tcp.tx_inline_payload_cap == 0) return types.Error.Invalid;
+    if (cfg.tcp.tx_inline_payload_cap > 1500) return types.Error.Invalid;
+    if (cfg.tcp.default_ctrl_window == 0) return types.Error.Invalid;
+    if (cfg.tcp.icmp_rate_window_frames == 0) return types.Error.Invalid;
+    if (cfg.tcp.icmp_rate_budget_frames > cfg.tcp.icmp_rate_window_frames) return types.Error.Invalid;
     if (cfg.iface.mtu < 64 or cfg.iface.mtu > 9000) return types.Error.Invalid;
 }
 
@@ -165,6 +190,26 @@ test "config validation" {
 
     cfg = defaultConfig();
     cfg.tables.max_ooo_bytes = 0;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.memory.packet_headroom = cfg.memory.buffer_size;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.default_ring_capacity = 1000;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.timers.tcp_persist_interval_ms = 0;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tcp.tx_inline_payload_cap = 1600;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tcp.icmp_rate_budget_frames = cfg.tcp.icmp_rate_window_frames + 1;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 }
 

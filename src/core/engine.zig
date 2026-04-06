@@ -1209,7 +1209,7 @@ pub const Engine = struct {
                 }
 
                 // 更新 ts_recent
-                if (tcp.tsval != null and tcp_mod.seqLe(tcp.seq_num, session.tcp_ctrl.rcv_nxt) and tcp_mod.seqLe(session.tcp_ctrl.rcv_nxt, tcp.seq_num +% tcp.payload_len)) {
+                if (session.tcp_ctrl.ts_enabled and tcp.tsval != null and tcp_mod.seqLe(tcp.seq_num, session.tcp_ctrl.rcv_nxt) and tcp_mod.seqLe(session.tcp_ctrl.rcv_nxt, tcp.seq_num +% tcp.payload_len)) {
                     session.tcp_ctrl.ts_recent = tcp.tsval.?;
                     session.tcp_ctrl.ts_recent_update = self.last_now_ns;
                 }

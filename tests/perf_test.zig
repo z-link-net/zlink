@@ -389,17 +389,26 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     var out_buf: [2048]u8 = undefined;
 
     const timer = PerfTimer.begin();
+    var alloc_pkt_ns: u64 = 0;
+    var build_ns: u64 = 0;
+    var ingest_batch_ns: u64 = 0;
+    var poll_ns: u64 = 0;
+    var drain_recv_ns: u64 = 0;
 
     var seq: u32 = 1000;
     var i: usize = 0;
     while (i < iterations) : (i += 1) {
-        // Construct frame
-        var storage: [1500]u8 = [_]u8{0} ** 1500;
+        const t0 = PerfTimer.nowNs();
+        const pkt = try server.pool.alloc(0, 1500);
+        pkt.data_off = pkt.buf_len;
+        pkt.data_len = 0;
+        const t1 = PerfTimer.nowNs();
+
         var buf = zlink.buffer.Buffer{
-            .buf_addr = storage[0..].ptr,
-            .data_off = @intCast(storage.len),
+            .buf_addr = pkt.buf_addr,
+            .data_off = pkt.buf_len,
             .data_len = 0,
-            .buf_len = @intCast(storage.len),
+            .buf_len = pkt.buf_len,
             .owner_core = 0,
             .refcnt = 1,
             .ol_flags = 0,
@@ -429,16 +438,16 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
             zlink.tcp.TCP_HDR_MIN_SIZE + @as(u16, @intCast(payload.len)),
         ));
         try zlink.ethernet.buildFrame(&buf, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, zlink.ethernet.ETHER_TYPE_IPV4);
+        pkt.data_off = buf.data_off;
+        pkt.data_len = buf.data_len;
+        const t2 = PerfTimer.nowNs();
 
-        var final_frame: [1500]u8 = undefined;
-        const frame_slice = zlink.buffer.sliceConst(&buf);
-        @memcpy(final_frame[0..frame_slice.len], frame_slice);
+        var arr = [_]*zlink.buffer.PacketBuf{pkt};
+        server.ingestBatch(arr[0..], 0);
+        const t3 = PerfTimer.nowNs();
 
-        // Ingest into engine
-        try ingestOne(&server, final_frame[0..frame_slice.len]);
-
-        // App consumes the data to prevent SPSC Ring full
-        _ = server.pollEvent(); // Clear recv_ready event
+        _ = server.pollEvent();
+        const t4 = PerfTimer.nowNs();
         while (true) {
             const n = recvInto(&server, conn, out_buf[0..]) catch |err| {
                 if (err == error.WouldBlock) break;
@@ -446,6 +455,13 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
             };
             _ = n;
         }
+        const t5 = PerfTimer.nowNs();
+
+        alloc_pkt_ns += t1 - t0;
+        build_ns += t2 - t1;
+        ingest_batch_ns += t3 - t2;
+        poll_ns += t4 - t3;
+        drain_recv_ns += t5 - t4;
 
         seq += payload.len;
     }
@@ -454,6 +470,16 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const avg_ns = total_ns / iterations;
     const ops_per_sec = (iterations * std.time.ns_per_s) / total_ns;
     const mb_per_sec = (total_bytes * std.time.ns_per_s) / (total_ns * 1024 * 1024);
+    const alloc_pkt_avg_ns = alloc_pkt_ns / iterations;
+    const build_avg_ns = build_ns / iterations;
+    const ingest_batch_avg_ns = ingest_batch_ns / iterations;
+    const poll_avg_ns = poll_ns / iterations;
+    const drain_recv_avg_ns = drain_recv_ns / iterations;
+    const alloc_pkt_pct = (alloc_pkt_ns * 100) / total_ns;
+    const build_pct = (build_ns * 100) / total_ns;
+    const ingest_batch_pct = (ingest_batch_ns * 100) / total_ns;
+    const poll_pct = (poll_ns * 100) / total_ns;
+    const drain_recv_pct = (drain_recv_ns * 100) / total_ns;
 
     std.debug.print(
         \\[perf] TCP RX Throughput (Fast-Path + OOO + SPSC Ring)
@@ -462,6 +488,28 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         \\  avg_ns     : {d} ns/pkt
         \\  throughput : {d} pkts/s
         \\  bandwidth  : {d} MB/s
+        \\  stage_alloc_pkt: {d} ns/pkt ({d}%)
+        \\  stage_build: {d} ns/pkt ({d}%)
+        \\  stage_ingest_batch: {d} ns/pkt ({d}%)
+        \\  stage_poll_event: {d} ns/pkt ({d}%)
+        \\  stage_drain_recv: {d} ns/pkt ({d}%)
         \\
-    , .{ iterations, total_ns, total_ns / std.time.ns_per_ms, avg_ns, ops_per_sec, mb_per_sec });
+    , .{
+        iterations,
+        total_ns,
+        total_ns / std.time.ns_per_ms,
+        avg_ns,
+        ops_per_sec,
+        mb_per_sec,
+        alloc_pkt_avg_ns,
+        alloc_pkt_pct,
+        build_avg_ns,
+        build_pct,
+        ingest_batch_avg_ns,
+        ingest_batch_pct,
+        poll_avg_ns,
+        poll_pct,
+        drain_recv_avg_ns,
+        drain_recv_pct,
+    });
 }

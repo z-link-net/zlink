@@ -58,6 +58,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
     buffer_mod.clear(&buf);
 

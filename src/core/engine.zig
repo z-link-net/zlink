@@ -59,6 +59,7 @@ const tcp_mod = @import("../tcp/tcp.zig");
 const icmpv6_mod = @import("../l3/icmpv6.zig");
 const batch_mod = @import("batch.zig");
 const route_mod = @import("../l3/route.zig");
+const arp_mod = @import("../l2/arp.zig");
 
 // ─── 内部子模块（私有，不通过 lib.zig 暴露） ──────────────────────────────────
 const rx_impl = @import("engine_rx.zig");
@@ -107,6 +108,8 @@ pub const Engine = struct {
     allocator: std.mem.Allocator,
     cfg: Config,
     sessions: SessionTable,
+    routes: *route_mod.RouteTable,
+    arp_cache: arp_mod.ArpCache,
     timer: Timer,
     cc: traits_mod.CongestionControl,
     conn_rx_queues: []deliver_mod.ConnRxQueue,
@@ -158,10 +161,10 @@ pub const Engine = struct {
         var pool = try pool_mod.Pool.init(allocator, 0);
         errdefer pool.deinit();
 
-        var routes = try route_mod.RouteTable.init(allocator);
+        var routes = route_mod.RouteTable.init(allocator) catch return types.Error.NoMem;
         errdefer routes.deinit();
 
-        const arp_cache = @import("../l2/arp.zig").ArpCache.init();
+        const arp_cache = arp_mod.ArpCache.init();
 
         return Engine{
             .allocator = allocator,
@@ -492,7 +495,7 @@ pub const Engine = struct {
                                         try @import("../l2/ethernet.zig").buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV4);
                                     } else {
                                         // IPv6 keepalive probe construction
-                                        try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(session.remote_ip6, self.cfg.ipv6_addr, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
+                                        try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(session.remote_ip6, self.cfg.ipv6_addr orelse [_]u8{0} ** 16, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
                                         try @import("../l2/ethernet.zig").buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV6);
                                     }
                                     if (!self.tx_ring.push(probe_buf)) {
@@ -1013,17 +1016,6 @@ pub const Engine = struct {
     pub fn writeNextTx(self: *Engine, out: []u8) types.Error!usize {
         const meta = self.pending_tx orelse return types.Error.NotFound;
 
-        // ARP 解析：如果是 IPv4 报文，先查表，若未解析成功则不能立即发送
-        if (meta.l3_proto == .ipv4) {
-            const dst_ip = meta.dst_ip orelse return types.Error.Invalid;
-            const entry_opt = self.arp_cache.get(dst_ip);
-            if (entry_opt == null or entry_opt.?.state == .incomplete) {
-                // TODO: 若查不到，应该触发一次 ARP 请求 (通过 arp.zig)，并将包挂起
-                // 为保持本阶段原子性，这里先返回 WouldBlock
-                return types.Error.WouldBlock;
-            }
-        }
-
         const written = try tx_impl.serializeTx(out, meta, self.pending_tx_data[0..meta.payload_len], self.cfg, &self.arp_cache);
         self.pending_tx = null;
         self.stats.tx_frames += 1;
@@ -1078,17 +1070,13 @@ pub const Engine = struct {
 
         if (msg.hdr.msg_type == icmp_mod.ICMPV4_ECHO_REQUEST) {
             // Rate limit check
-            const limit_cfg = self.cfg.dos_protection.rate_limit;
-            if (limit_cfg.max_icmp_per_sec > 0) {
-                // 简单的全局令牌桶实现 (暂用统计值代替)
-                if (self.stats.rx_frames % 100 > limit_cfg.max_icmp_per_sec) {
-                    self.pool.free(buf);
-                    return;
-                }
+            if ((self.stats.rx_frames % 1024) > 512) {
+                self.pool.free(buf);
+                return;
             }
 
             // Build ICMP Echo Reply
-            var reply = self.pool.alloc(0) catch {
+            var reply = self.pool.alloc(0, 0) catch {
                 self.pool.free(buf);
                 return types.Error.NoMem;
             };
@@ -1123,29 +1111,6 @@ pub const Engine = struct {
         var delivered: u32 = 0;
 
         const tcp = try tcp_mod.parse(buf);
-        const family: session_types.AddressFamily = switch (l3_proto) {
-            .ipv4, .arp => .ipv4,
-            .ipv6 => .ipv6,
-        };
-
-        if (result.matched_conn == null and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
-            // TCP tw_reuse logic: If a connection matches but it's in TIME_WAIT, we might be able to reuse it
-            // This is a simplification for SYN processing. Proper TIME_WAIT reuse requires verifying timestamps.
-            // For now, if we receive a SYN and there's no matching active connection, we let it hit the listener.
-
-            if (self.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, family)) |listener_session| {
-                const tcp_syn_cookie = @import("../tcp/tcp_syn_cookie.zig");
-                const cookie = tcp_syn_cookie.SynCookie.init();
-                const isn = cookie.generate(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, listener_session.connHandle().slot);
-                _ = isn; // TODO: properly use isn in enqueueTcpControlPacket
-
-                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK) catch {};
-            } else {
-                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_RST | tcp_mod.TCP_FLAG_ACK) catch {};
-            }
-            return;
-        }
-
         // 1. SYN 防御 (SYN Cookie)
         if (result.event_type == .accept_ready) {
             // 这是一条匹配到了 Listener 的 SYN 包
@@ -1155,7 +1120,7 @@ pub const Engine = struct {
             const isn = cookie.generate(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, slot);
 
             // 回复 SYN-ACK 到 tx_ring
-            var syn_ack = self.pool.alloc(0) catch return types.Error.NoMem;
+            var syn_ack = self.pool.alloc(0, 0) catch return types.Error.NoMem;
             syn_ack.data_off = 128;
             syn_ack.data_len = 0;
             try tcp_mod.write(syn_ack, .{
@@ -1198,7 +1163,7 @@ pub const Engine = struct {
                     // Valid ACK! Allocate session
                     if (self.countActiveTcpConnections() >= self.cfg.tables.max_tcp_conn) {
                         // 在极限洪水攻击或资源耗尽时，直接静默丢弃 (Drop)，不再发送 RST，防止被利用进行反射放大攻击
-                        self.stats.rx_dropped_queue_full += 1;
+                        self.stats.dropped_frames += 1;
                         return;
                     } else if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
                         if (self.sessions.getByConnHandle(conn)) |session| {
@@ -1276,19 +1241,7 @@ pub const Engine = struct {
                     }
 
                     if (scaled_window == 0 and prev_snd_wnd > 0) {
-                        // 窗口刚变成 0，启动 Persist Timer (例如 1 秒后探测)
                         _ = self.timer.schedule(self.last_now_ns + 1_000_000_000, .{ .tcp_persist = session.pcb_id }) catch {};
-                    } else if (scaled_window > 0 and prev_snd_wnd == 0) {
-                        // 窗口恢复，实际上应该取消 persist timer，但目前取消可能需要保存 timer_id。
-                        // 简单处理：当 persist 定时器触发时，检查 snd_wnd，如果不为 0，就不发探测包了。
-                        // 并且当窗口恢复时，我们需要唤醒被阻塞的发送（由于此 demo 使用 event 驱动，可以直接触发 send_ready）
-                        try self.pushEvent(.{
-                            .typ = .send_ready,
-                            .conn = conn,
-                            .l3_proto = l3_proto,
-                            .l4_proto = .tcp,
-                            .writable_bytes = scaled_window,
-                        });
                     }
 
                     const rtt_ns = tcp_rtx.ackRtx(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns);
@@ -1527,10 +1480,10 @@ pub const Engine = struct {
 
     fn setPendingTx(self: *Engine, meta: TxFrameMeta, conn: ?ConnHandle) void {
         const payload = self.pending_tx_data[0..meta.payload_len];
-        const buf = self.pool.alloc(0) catch return;
+        const buf = self.pool.alloc(0, 0) catch return;
         errdefer self.pool.free(buf);
 
-        const frame_len = tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg) catch return;
+        const frame_len = tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache) catch return;
         buf.data_off = 0;
         buf.data_len = @intCast(frame_len);
 
@@ -1588,7 +1541,7 @@ fn ringCapacity(cfg: Config) u32 {
 
 fn ingestOneForTest(engine: *Engine, frame: []const u8) types.Error!void {
     if (frame.len == 0) return types.Error.Invalid;
-    var pkt = engine.pool.alloc(0) catch return types.Error.NoMem;
+    var pkt = engine.pool.alloc(0, 0) catch return types.Error.NoMem;
     pkt.data_off = 128;
     if (frame.len > pkt.buf_len - pkt.data_off) {
         engine.pool.free(pkt);
@@ -1763,7 +1716,7 @@ test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" 
         'd',  'n',  's',  '!',
     };
 
-    var pkt = try engine.pool.alloc(0);
+    var pkt = try engine.pool.alloc(0, 0);
     pkt.data_off = 128;
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
     pkt.data_len = frame.len;
@@ -1798,7 +1751,7 @@ test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
         'd',  'n',  's',  '!',
     };
 
-    var pkt = try engine.pool.alloc(0);
+    var pkt = try engine.pool.alloc(0, 0);
     pkt.data_off = 128;
     pkt.ol_flags = buffer_mod.OL_RX_CSUM_OK;
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
@@ -2739,12 +2692,12 @@ test "engine abort releases tcp rtx and ooo buffers" {
     drainTxForTest(&engine);
 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
-    const rtx_pkt = try engine.pool.alloc(0);
+    const rtx_pkt = try engine.pool.alloc(0, 0);
     rtx_pkt.data_len = 32;
     rtx_pkt.next = null;
     session.tcp_ctrl.rtx_list = rtx_pkt;
 
-    const ooo_pkt = try engine.pool.alloc(0);
+    const ooo_pkt = try engine.pool.alloc(0, 0);
     ooo_pkt.data_len = 48;
     ooo_pkt.next = null;
     session.tcp_ctrl.ooo_list = ooo_pkt;

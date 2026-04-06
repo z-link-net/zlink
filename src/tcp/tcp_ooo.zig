@@ -80,7 +80,7 @@ test "ooo insert drops packet when max_ooo_bytes is reached" {
     var session = table_mod.TcpSession{};
     session.ooo_bytes = 1000;
 
-    const pkt = try pool.alloc(0);
+    const pkt = try pool.alloc(0, 0);
     pkt.data_len = 100;
     insertOoo(&session, pkt, 10, &pool, 1024);
 

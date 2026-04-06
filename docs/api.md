@@ -9,6 +9,7 @@ zlink 是一个轻量级网络协议栈，提供 L2-L4 层协议处理能力。�
 ## 参数调优指引
 
 - 参数分层与导出边界: [tuning.md](file:///root/zlink/docs/tuning.md)
+- 运行边界与资源限制: [limits.md](file:///root/zlink/docs/limits.md)
 - 架构说明: [architecture.md](file:///root/zlink/docs/architecture.md)
 - 使用指南: [guide.md](file:///root/zlink/docs/guide.md)
 

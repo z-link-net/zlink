@@ -16,6 +16,7 @@ const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 const ipv6 = @import("../l3/ipv6.zig");
+const checksum_mod = @import("../l4/checksum.zig");
 
 /// UDP头长度
 /// UDP header length
@@ -87,67 +88,19 @@ pub fn write(buf: *mem.Buffer, hdr: UdpHdr) core.Error!void {
 /// 折叠校验和
 /// Fold checksum to 16 bits
 fn foldChecksum(sum: u32) u16 {
-    var s = sum;
-    while (s >> 16 != 0) {
-        s = (s & 0xFFFF) + (s >> 16);
-    }
-    return @truncate(s);
+    return checksum_mod.fold(sum);
 }
 
 /// 计算IPv4伪首部校验和
 /// Calculate IPv4 pseudo header checksum
 pub fn checksumIpv4(src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, length: u16, payload: []const u8) u16 {
-    var sum: u32 = 0;
-
-    sum += @as(u32, (src_ip >> 16) & 0xFFFF);
-    sum += @as(u32, src_ip & 0xFFFF);
-    sum += @as(u32, (dst_ip >> 16) & 0xFFFF);
-    sum += @as(u32, dst_ip & 0xFFFF);
-    sum += @as(u32, @intFromEnum(core.Proto.udp));
-    sum += @as(u32, length);
-
-    sum = foldChecksum(sum);
-
-    var i: usize = 0;
-    while (i + 1 < payload.len) : (i += 2) {
-        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
-    }
-    if (payload.len % 2 == 1) {
-        sum += @as(u32, payload[payload.len - 1]) << 8;
-    }
-
-    return foldChecksum(sum);
+    return checksum_mod.checksumIpv4(@intFromEnum(core.Proto.udp), src_ip, dst_ip, length, payload);
 }
 
 /// 计算IPv6伪首部校验和
 /// Calculate IPv6 pseudo header checksum
 pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, payload: []const u8) u16 {
-    var sum: u32 = 0;
-
-    var i: usize = 0;
-    while (i + 1 < src_ip.len) : (i += 2) {
-        sum += @as(u32, src_ip[i]) << 8 | @as(u32, src_ip[i + 1]);
-    }
-
-    i = 0;
-    while (i + 1 < dst_ip.len) : (i += 2) {
-        sum += @as(u32, dst_ip[i]) << 8 | @as(u32, dst_ip[i + 1]);
-    }
-
-    sum += @as(u32, ipv6.IPV6_NEXT_UDP);
-    sum += @as(u32, length);
-
-    sum = foldChecksum(sum);
-
-    i = 0;
-    while (i + 1 < payload.len) : (i += 2) {
-        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
-    }
-    if (payload.len % 2 == 1) {
-        sum += @as(u32, payload[payload.len - 1]) << 8;
-    }
-
-    return foldChecksum(sum);
+    return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_UDP, src_ip, dst_ip, length, payload);
 }
 
 test "udp parse and write" {
@@ -167,6 +120,7 @@ test "udp parse and write" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const test_payload = "hello";

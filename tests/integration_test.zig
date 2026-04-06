@@ -10,7 +10,7 @@ const zlink = @import("zlink");
 
 fn ingestOne(engine: *zlink.Engine, frame: []const u8) !void {
     if (frame.len == 0) return error.Invalid;
-    const pkt = try engine.pool.alloc(0);
+    const pkt = try engine.pool.alloc(0, @intCast(frame.len));
     errdefer engine.pool.free(pkt);
     pkt.data_off = 128;
     if (frame.len > pkt.buf_len - pkt.data_off) return error.Invalid;
@@ -51,6 +51,7 @@ fn makeIpv4UdpFrame(
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, payload);
@@ -100,6 +101,7 @@ fn makeIpv4TcpFrameEx(
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, payload);
@@ -371,6 +373,7 @@ test "integration: engine writeNextTx serializes ipv4 udp frame skeleton" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const eth = try zlink.ethernet.parse(&frame_buf);
@@ -389,6 +392,7 @@ test "integration: engine writeNextTx serializes ipv4 udp frame skeleton" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
     const ip4 = try zlink.ipv4.parse(&ip_buf);
     try testing.expectEqual(@as(u8, @intFromEnum(zlink.Proto.udp)), ip4.hdr.proto);
@@ -406,6 +410,7 @@ test "integration: engine writeNextTx serializes ipv4 udp frame skeleton" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
     const udp = try zlink.udp.parse(&udp_buf);
     try testing.expectEqual(@as(zlink.Port, 5353), udp.hdr.src_port);
@@ -446,6 +451,7 @@ test "integration: engine writeNextTx serializes ipv6 udp frame with destination
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const eth = try zlink.ethernet.parse(&frame_buf);
@@ -464,6 +470,7 @@ test "integration: engine writeNextTx serializes ipv6 udp frame with destination
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
     const ip6 = try zlink.ipv6.parse(&ip_buf);
     try testing.expectEqualSlices(u8, &cfg.ipv6_addr.?, &ip6.hdr.src);
@@ -482,6 +489,7 @@ test "integration: engine writeNextTx serializes ipv6 udp frame with destination
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
     const udp = try zlink.udp.parse(&udp_buf);
     try testing.expectEqual(@as(zlink.Port, 5353), udp.hdr.src_port);
@@ -551,6 +559,7 @@ test "integration: engine handles unsupported l3 protocol" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const payload = "test";
@@ -595,6 +604,7 @@ test "integration: engine handles unsupported l4 protocol" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const payload = "test";
@@ -861,6 +871,119 @@ test "integration: tcp three-way handshake" {
     try testing.expectEqual(server_conn, ack_ev.conn);
 }
 
+test "integration: tcp state machine basic transitions" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer client.deinit();
+
+    // Server: LISTEN
+    const listener = try server.listen(80);
+    if (server.sessions.findTcpListenerByLocalPortFamily(80, .ipv4)) |session| {
+        try testing.expectEqual(zlink.TcpState.listen, session.tcp_state);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    // Client: SYN_SENT
+    const conn = try client.connect(0xC0A80101, 80);
+    if (client.sessions.getByConnHandle(conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.syn_sent, session.tcp_state);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    var client_tx: [1518]u8 = undefined;
+    const syn_frame_len = try client.writeNextTx(&client_tx);
+
+    // Server recv SYN -> sends SYN-ACK
+    try ingestOne(&server, client_tx[0..syn_frame_len]);
+
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+
+    // Server: SYN_RECEIVED (Implicitly after accept in this simplified model, or handled via SYN cookie)
+    const server_conn = try server.accept(listener);
+    if (server.sessions.getByConnHandle(server_conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.syn_received, session.tcp_state);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    var server_tx: [1518]u8 = undefined;
+    const syn_ack_frame_len = try server.writeNextTx(&server_tx);
+
+    // Client recv SYN-ACK -> ESTABLISHED
+    try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
+    if (client.sessions.getByConnHandle(conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.established, session.tcp_state);
+    }
+
+    const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
+
+    const ack_frame_len = try client.writeNextTx(&client_tx);
+
+    // Server recv ACK -> ESTABLISHED
+    try ingestOne(&server, client_tx[0..ack_frame_len]);
+    if (server.sessions.getByConnHandle(server_conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.established, session.tcp_state);
+    }
+
+    const ack_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.connected, ack_ev.typ);
+
+    // --- CLOSING PHASE ---
+
+    // Client initiates close -> FIN_WAIT_1
+    try client.close(conn);
+    if (client.sessions.getByConnHandle(conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.fin_wait_1, session.tcp_state);
+    }
+
+    const fin_frame_len = try client.writeNextTx(&client_tx);
+
+    // Server recv FIN -> CLOSE_WAIT
+    try ingestOne(&server, client_tx[0..fin_frame_len]);
+    if (server.sessions.getByConnHandle(server_conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.close_wait, session.tcp_state);
+    }
+    const close_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.closed, close_ev.typ);
+
+    // Server sends ACK for FIN -> Client enters FIN_WAIT_2
+    const fin_ack_len = try server.writeNextTx(&server_tx);
+    try ingestOne(&client, server_tx[0..fin_ack_len]);
+    if (client.sessions.getByConnHandle(conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.fin_wait_2, session.tcp_state);
+    }
+
+    // Server calls close -> LAST_ACK
+    try server.close(server_conn);
+    if (server.sessions.getByConnHandle(server_conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.last_ack, session.tcp_state);
+    }
+    const srv_fin_len = try server.writeNextTx(&server_tx);
+
+    // Client recv FIN -> TIME_WAIT
+    try ingestOne(&client, server_tx[0..srv_fin_len]);
+    if (client.sessions.getByConnHandle(conn)) |session| {
+        try testing.expectEqual(zlink.TcpState.time_wait, session.tcp_state);
+    }
+    const cli_close_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.closed, cli_close_ev.typ);
+
+    // Client sends ACK for FIN
+    const last_ack_len = try client.writeNextTx(&client_tx);
+
+    // Server recv ACK -> CLOSED
+    try ingestOne(&server, client_tx[0..last_ack_len]);
+    try testing.expectEqual(null, server.sessions.getByConnHandle(server_conn)); // Handle is invalidated and cleaned up
+}
+
 test "integration: tcp connection close" {
     const testing = std.testing;
 
@@ -961,6 +1084,7 @@ test "boundary: udp payload_len near MTU" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, large_payload[0..1400]);
@@ -1081,6 +1205,7 @@ test "error: unsupported protocol" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
@@ -1241,7 +1366,7 @@ test "integration: engine ingestBatch handles multiple frames correctly" {
         );
         storage[i] = frame;
 
-        bufs[i] = try engine.pool.alloc(0);
+        bufs[i] = try engine.pool.alloc(0, 0);
         try zlink.buffer.copyFrom(bufs[i], storage[i][0 .. 14 + 20 + 8 + payload.len]);
         bufs[i].data_off = 0;
         bufs[i].data_len = @intCast(14 + 20 + 8 + payload.len);
@@ -1284,6 +1409,7 @@ fn makeIpv4TcpFrameLarge(
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, payload);

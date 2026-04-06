@@ -42,7 +42,7 @@ const zlink = @import("zlink");
 
 fn ingestOne(engine: *zlink.Engine, frame: []const u8) !void {
     if (frame.len == 0) return error.Invalid;
-    const pkt = try engine.pool.alloc(0);
+    const pkt = try engine.pool.alloc(0, @intCast(frame.len));
     errdefer engine.pool.free(pkt);
     pkt.data_off = 128;
     if (frame.len > pkt.buf_len - pkt.data_off) return error.Invalid;
@@ -167,6 +167,7 @@ test "perf: ethernet frame parse" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const Ctx = struct { buf: *zlink.buffer.Buffer };
@@ -221,6 +222,7 @@ test "perf: ipv4 header parse" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const Ctx = struct { buf: *zlink.buffer.Buffer };
@@ -259,6 +261,7 @@ test "perf: tcp write+parse roundtrip" {
                 .l3_len = 0,
                 .l4_len = 0,
                 .seq = 0,
+                .tx_time_ns = 0,
             };
             const offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK);
             zlink.tcp.write(&buf, .{
@@ -405,6 +408,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
             .l3_len = 0,
             .l4_len = 0,
             .seq = 0,
+            .tx_time_ns = 0,
         };
 
         try zlink.buffer.copyFrom(&buf, &payload);

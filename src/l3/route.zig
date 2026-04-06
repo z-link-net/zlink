@@ -31,11 +31,11 @@ pub const RouteTable = struct {
         rt.dir24 = try allocator.alloc(u32, 1 << 24);
         @memset(rt.dir24, 0); // 0 means drop / no route
 
-        rt.dir8 = std.ArrayList(u32).init(allocator);
-        rt.entries = std.ArrayList(RouteEntry).init(allocator);
+        rt.dir8 = try std.ArrayList(u32).initCapacity(allocator, 0);
+        rt.entries = try std.ArrayList(RouteEntry).initCapacity(allocator, 0);
 
         // 索引 0 保留为空路由
-        try rt.entries.append(RouteEntry{
+        try rt.entries.append(allocator, RouteEntry{
             .prefix = 0,
             .mask_len = 0,
             .gateway = 0,
@@ -48,8 +48,8 @@ pub const RouteTable = struct {
 
     pub fn deinit(self: *RouteTable) void {
         self.allocator.free(self.dir24);
-        self.dir8.deinit();
-        self.entries.deinit();
+        self.dir8.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -57,7 +57,7 @@ pub const RouteTable = struct {
         if (mask_len > 32) return error.InvalidMask;
 
         const entry_idx = @as(u32, @intCast(self.entries.items.len));
-        try self.entries.append(.{
+        try self.entries.append(self.allocator, .{
             .prefix = prefix,
             .mask_len = mask_len,
             .gateway = gateway,
@@ -137,7 +137,7 @@ pub const RouteTable = struct {
                 // 需要分配一个新的 dir8 块
                 const old_idx = val;
                 dir8_base = @as(u32, @intCast(self.dir8.items.len));
-                try self.dir8.appendNTimes(old_idx, 256);
+                try self.dir8.appendNTimes(self.allocator, old_idx, 256);
                 // 发布新的 dir8 块指针
                 @atomicStore(u32, &self.dir24[idx24], 0x8000_0000 | dir8_base, .release);
             } else {

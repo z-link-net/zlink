@@ -310,9 +310,9 @@ pub fn hashKey(key: PcbKey) u32 {
     hasher.update(@import("std").mem.asBytes(&key.remote_ip));
     hasher.update(@import("std").mem.asBytes(&key.remote_port));
 
-    const result = hasher.final();
-    const result_bytes = @import("std").mem.asBytes(&result);
-    return @import("std").mem.readInt(u32, result_bytes[0..4], .little);
+    var result: [16]u8 = undefined;
+    hasher.final(&result);
+    return @import("std").mem.readInt(u32, result[0..4], .little);
 }
 
 /// 比较两个会话键是否相等

@@ -123,7 +123,7 @@ test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
         .last_ack = 1000,
     };
 
-    const pkt = try pool.alloc(0);
+    const pkt = try pool.alloc(0, 0);
     pkt.seq = 1000;
     pkt.data_len = 60;
     buffer_mod.setTcpPayloadLenFlag(pkt, 4);
@@ -176,19 +176,19 @@ test "rtx sack fast retransmit" {
     };
 
     // 包 1: 1000~1010 (丢失)
-    const pkt1 = try pool.alloc(0);
+    const pkt1 = try pool.alloc(0, 0);
     pkt1.data_len = 10;
     buffer_mod.setTcpPayloadLenFlag(pkt1, 10);
     enqueueRtx(&session, pkt1, 1000, &pool, 0);
 
     // 包 2: 1010~1020 (已SACK)
-    const pkt2 = try pool.alloc(0);
+    const pkt2 = try pool.alloc(0, 0);
     pkt2.data_len = 10;
     buffer_mod.setTcpPayloadLenFlag(pkt2, 10);
     enqueueRtx(&session, pkt2, 1010, &pool, 0);
 
     // 包 3: 1020~1030 (丢失)
-    const pkt3 = try pool.alloc(0);
+    const pkt3 = try pool.alloc(0, 0);
     pkt3.data_len = 10;
     buffer_mod.setTcpPayloadLenFlag(pkt3, 10);
     enqueueRtx(&session, pkt3, 1020, &pool, 0);
@@ -217,7 +217,7 @@ test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
         .last_ack = 1000,
     };
 
-    const pkt = try pool.alloc(0);
+    const pkt = try pool.alloc(0, 0);
     pkt.data_len = 128;
     pkt.ol_flags = buffer_mod.OL_TX_CSUM;
     buffer_mod.setTcpPayloadLenFlag(pkt, 20);

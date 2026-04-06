@@ -9,6 +9,7 @@ zlink is a lightweight network protocol stack providing L2-L4 layer protocol pro
 ## Parameter Tuning Guide
 
 - Parameter layering and export boundaries: [tuning_en.md](file:///root/zlink/docs/tuning_en.md)
+- Runtime boundaries and resource limits: [limits_en.md](file:///root/zlink/docs/limits_en.md)
 - Architecture details: [architecture_en.md](file:///root/zlink/docs/architecture_en.md)
 - Usage guide: [guide_en.md](file:///root/zlink/docs/guide_en.md)
 

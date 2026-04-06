@@ -27,6 +27,7 @@ const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 const ipv4 = @import("../l3/ipv4.zig");
 const ipv6 = @import("../l3/ipv6.zig");
+const checksum_mod = @import("../l4/checksum.zig");
 
 /// TCP头最小长度
 /// TCP header minimum length
@@ -125,7 +126,7 @@ fn parseOptions(view: *TcpView) void {
 
         switch (kind) {
             OPT_MSS => {
-                if (len == 4) view.mss = std.mem.readInt(u16, opts[i + 2 .. i + 4], .big);
+                if (len == 4) view.mss = (@as(u16, opts[i + 2]) << 8) | @as(u16, opts[i + 3]);
             },
             OPT_WSCALE => {
                 if (len == 3) view.wscale = opts[i + 2];
@@ -139,15 +140,15 @@ fn parseOptions(view: *TcpView) void {
                 var b: u8 = 0;
                 while (b < parse_blocks) : (b += 1) {
                     const offset = i + 2 + (b * 8);
-                    view.sack_blocks[b].left = std.mem.readInt(u32, opts[offset .. offset + 4], .big);
-                    view.sack_blocks[b].right = std.mem.readInt(u32, opts[offset + 4 .. offset + 8], .big);
+                    view.sack_blocks[b].left = (@as(u32, opts[offset]) << 24) | (@as(u32, opts[offset + 1]) << 16) | (@as(u32, opts[offset + 2]) << 8) | @as(u32, opts[offset + 3]);
+                    view.sack_blocks[b].right = (@as(u32, opts[offset + 4]) << 24) | (@as(u32, opts[offset + 5]) << 16) | (@as(u32, opts[offset + 6]) << 8) | @as(u32, opts[offset + 7]);
                 }
                 view.sack_blocks_len = parse_blocks;
             },
             OPT_TIMESTAMP => {
                 if (len == 10) {
-                    view.tsval = std.mem.readInt(u32, opts[i + 2 .. i + 6], .big);
-                    view.tsecr = std.mem.readInt(u32, opts[i + 6 .. i + 10], .big);
+                    view.tsval = (@as(u32, opts[i + 2]) << 24) | (@as(u32, opts[i + 3]) << 16) | (@as(u32, opts[i + 4]) << 8) | @as(u32, opts[i + 5]);
+                    view.tsecr = (@as(u32, opts[i + 6]) << 24) | (@as(u32, opts[i + 7]) << 16) | (@as(u32, opts[i + 8]) << 8) | @as(u32, opts[i + 9]);
                 }
             },
             else => {}, // ignore
@@ -270,67 +271,19 @@ pub fn buildOffsetFlags(data_offset_words: u8, tcp_flags: u8) u16 {
 /// 折叠校验和
 /// Fold checksum to 16 bits
 fn foldChecksum(sum: u32) u16 {
-    var s = sum;
-    while (s >> 16 != 0) {
-        s = (s & 0xFFFF) + (s >> 16);
-    }
-    return @truncate(s);
+    return checksum_mod.fold(sum);
 }
 
 /// 计算IPv4伪首部校验和
 /// Calculate IPv4 pseudo header checksum
 pub fn checksumIpv4(src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, length: u16, payload: []const u8) u16 {
-    var sum: u32 = 0;
-
-    sum += @as(u32, (src_ip >> 16) & 0xFFFF);
-    sum += @as(u32, src_ip & 0xFFFF);
-    sum += @as(u32, (dst_ip >> 16) & 0xFFFF);
-    sum += @as(u32, dst_ip & 0xFFFF);
-    sum += @as(u32, @intFromEnum(core.Proto.tcp));
-    sum += @as(u32, length);
-
-    sum = foldChecksum(sum);
-
-    var i: usize = 0;
-    while (i + 1 < payload.len) : (i += 2) {
-        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
-    }
-    if (payload.len % 2 == 1) {
-        sum += @as(u32, payload[payload.len - 1]) << 8;
-    }
-
-    return foldChecksum(sum);
+    return checksum_mod.checksumIpv4(@intFromEnum(core.Proto.tcp), src_ip, dst_ip, length, payload);
 }
 
 /// 计算IPv6伪首部校验和
 /// Calculate IPv6 pseudo header checksum
 pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, payload: []const u8) u16 {
-    var sum: u32 = 0;
-
-    var i: usize = 0;
-    while (i + 1 < src_ip.len) : (i += 2) {
-        sum += @as(u32, src_ip[i]) << 8 | @as(u32, src_ip[i + 1]);
-    }
-
-    i = 0;
-    while (i + 1 < dst_ip.len) : (i += 2) {
-        sum += @as(u32, dst_ip[i]) << 8 | @as(u32, dst_ip[i + 1]);
-    }
-
-    sum += @as(u32, ipv6.IPV6_NEXT_TCP);
-    sum += @as(u32, length);
-
-    sum = foldChecksum(sum);
-
-    i = 0;
-    while (i + 1 < payload.len) : (i += 2) {
-        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
-    }
-    if (payload.len % 2 == 1) {
-        sum += @as(u32, payload[payload.len - 1]) << 8;
-    }
-
-    return foldChecksum(sum);
+    return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_TCP, src_ip, dst_ip, length, payload);
 }
 
 test "tcp parse and write" {

@@ -755,9 +755,9 @@ pub const SessionTable = struct {
         hasher.update(@import("std").mem.asBytes(&local_ip));
         hasher.update(@import("std").mem.asBytes(&local_port));
 
-        const result = hasher.final();
-        const result_bytes = @import("std").mem.asBytes(&result);
-        const hash_u32 = @import("std").mem.readInt(u32, result_bytes[0..4], .little);
+        var result: [16]u8 = undefined;
+        hasher.final(&result);
+        const hash_u32 = @import("std").mem.readInt(u32, result[0..4], .little);
         return hash_u32 % TABLE_SIZE;
     }
 

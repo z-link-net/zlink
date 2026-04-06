@@ -35,7 +35,7 @@ export fn LLVMFuzzerTestOneInput(data: [*]const u8, size: usize) c_int {
         engine.advance(tick_counter) catch {};
 
         // 使用 engine_instance 自带的 pool 分配 packetBuf
-        if (engine.pool.alloc(0)) |pkt| {
+        if (engine.pool.alloc(0, 0)) |pkt| {
             defer engine.pool.free(pkt);
 
             zlink.buffer.copyFrom(pkt, data[0..size]) catch return 0;

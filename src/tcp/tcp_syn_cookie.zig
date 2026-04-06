@@ -28,9 +28,9 @@ pub const SynCookie = struct {
         hasher.update(std.mem.asBytes(&dst_port));
         hasher.update(std.mem.asBytes(&slot));
 
-        const hash_result = hasher.final();
-        const result_bytes = std.mem.asBytes(&hash_result);
-        return std.mem.readInt(u32, result_bytes[0..4], .little);
+        var hash_result: [16]u8 = undefined;
+        hasher.final(&hash_result);
+        return std.mem.readInt(u32, hash_result[0..4], .little);
     }
 
     /// 验证 ACK_NUM - 1 是否是合法的 SYN Cookie

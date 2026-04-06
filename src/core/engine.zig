@@ -431,6 +431,7 @@ pub const Engine = struct {
                                 .l4_proto = .tcp,
                             });
                             session.tcp_state = .closed;
+                            session.in_use = false;
                         }
                     }
                 },
@@ -452,6 +453,62 @@ pub const Engine = struct {
                             }, session.connHandle());
                             // 重启 persist 定时器
                             _ = self.timer.schedule(now_ns + 1_000_000_000, .{ .tcp_persist = pcb_id }) catch {};
+                        }
+                    }
+                },
+                .tcp_keepalive => |pcb_id| {
+                    if (self.sessions.getByPcbId(pcb_id)) |session| {
+                        if (session.tcp_state == .established and session.tcp_ctrl.keepalive_enabled) {
+                            if (now_ns - session.last_rx_ns >= @as(u64, session.tcp_ctrl.keepalive_idle_ms) * 1_000_000) {
+                                if (session.tcp_ctrl.keepalive_probe_count >= session.tcp_ctrl.keepalive_probes) {
+                                    // 连续探测失败，断开连接
+                                    try self.pushEvent(.{
+                                        .typ = .closed,
+                                        .conn = session.connHandle(),
+                                        .l3_proto = self.sessionL3Proto(session),
+                                        .l4_proto = .tcp,
+                                    });
+                                    session.tcp_state = .closed;
+                                    session.in_use = false;
+                                } else {
+                                    // 发送保活探测包 (发送一个序列号为 snd_una - 1 的 ACK 包)
+                                    const l3_proto = self.sessionL3Proto(session);
+
+                                    var probe_buf = self.pool.alloc(0, 0) catch return types.Error.NoMem;
+                                    probe_buf.data_off = 128;
+
+                                    try tcp_mod.write(probe_buf, .{
+                                        .src_port = session.key.local_port,
+                                        .dst_port = session.key.remote_port,
+                                        .seq_num = session.tcp_ctrl.snd_una -% 1,
+                                        .ack_num = session.tcp_ctrl.rcv_nxt,
+                                        .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
+                                        .window = @intCast(session.tcp_ctrl.rcv_wnd),
+                                        .checksum = 0,
+                                        .urgent_ptr = 0,
+                                    });
+                                    if (l3_proto == .ipv4) {
+                                        try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(session.key.remote_ip, session.key.local_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
+                                        try @import("../l2/ethernet.zig").buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV4);
+                                    } else {
+                                        // IPv6 keepalive probe construction
+                                        try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(session.remote_ip6, self.cfg.ipv6_addr, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
+                                        try @import("../l2/ethernet.zig").buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV6);
+                                    }
+                                    if (!self.tx_ring.push(probe_buf)) {
+                                        self.pool.free(probe_buf);
+                                    }
+
+                                    session.tcp_ctrl.keepalive_probe_count += 1;
+                                    // 调度下一次探测
+                                    _ = self.timer.schedule(now_ns + @as(u64, session.tcp_ctrl.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
+                                }
+                            } else {
+                                // 连接活跃，重置探测计数并重新调度 idle 定时器
+                                session.tcp_ctrl.keepalive_probe_count = 0;
+                                const next_deadline = session.last_rx_ns + @as(u64, session.tcp_ctrl.keepalive_idle_ms) * 1_000_000;
+                                _ = self.timer.schedule(next_deadline, .{ .tcp_keepalive = pcb_id }) catch {};
+                            }
                         }
                     }
                 },
@@ -1066,6 +1123,27 @@ pub const Engine = struct {
         var delivered: u32 = 0;
 
         const tcp = try tcp_mod.parse(buf);
+        const family: session_types.AddressFamily = switch (l3_proto) {
+            .ipv4, .arp => .ipv4,
+            .ipv6 => .ipv6,
+        };
+
+        if (result.matched_conn == null and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
+            // TCP tw_reuse logic: If a connection matches but it's in TIME_WAIT, we might be able to reuse it
+            // This is a simplification for SYN processing. Proper TIME_WAIT reuse requires verifying timestamps.
+            // For now, if we receive a SYN and there's no matching active connection, we let it hit the listener.
+
+            if (self.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, family)) |listener_session| {
+                const tcp_syn_cookie = @import("../tcp/tcp_syn_cookie.zig");
+                const cookie = tcp_syn_cookie.SynCookie.init();
+                const isn = cookie.generate(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, listener_session.connHandle().slot);
+
+                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, isn, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK, tcp.seq_num + 1) catch {};
+            } else {
+                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_RST | tcp_mod.TCP_FLAG_ACK, tcp.seq_num + 1) catch {};
+            }
+            return;
+        }
 
         // 1. SYN 防御 (SYN Cookie)
         if (result.event_type == .accept_ready) {
@@ -1123,6 +1201,8 @@ pub const Engine = struct {
                         return;
                     } else if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
                         if (self.sessions.getByConnHandle(conn)) |session| {
+                            session.tcp_state = .established;
+                            session.last_rx_ns = self.last_now_ns;
                             session.tcp_ctrl.rcv_nxt = tcp.seq_num;
                             session.tcp_ctrl.dst_mac = peer_mac;
                             // 记录对方通告的窗口缩放选项
@@ -1150,6 +1230,12 @@ pub const Engine = struct {
         if (result.matched_conn) |conn| {
             if (self.sessions.getByConnHandle(conn)) |session| {
                 session.tcp_ctrl.dst_mac = peer_mac;
+                session.last_rx_ns = self.last_now_ns;
+
+                if (session.tcp_state == .syn_sent and result.event_type == .connected) {
+                    session.tcp_state = .established;
+                }
+
                 if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
                     const tcp_rtx = @import("../tcp/tcp_rtx.zig");
                     const prev_snd_una = session.tcp_ctrl.snd_una;

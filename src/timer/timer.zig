@@ -27,6 +27,8 @@ pub const Event = union(enum) {
     tcp_close_timeout: session.PcbId,
     /// TCP零窗口探测 (Persist Timer)
     tcp_persist: session.PcbId,
+    /// TCP空闲保活 (Keepalive Timer)
+    tcp_keepalive: session.PcbId,
     /// ARP超时事件
     arp_timeout: core.Ipv4Addr,
     /// 自定义事件

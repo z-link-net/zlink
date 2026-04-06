@@ -45,8 +45,10 @@ pub const TableConfig = struct {
 /// 协议计时配置
 /// Protocol timer configuration
 pub const TimerConfig = struct {
-    /// TCP 最大段生存时间(MSL)
+    /// TCP 最大段生存时间(MSL)，TIME_WAIT = 2MSL
     tcp_msl_ms: u32 = 30000,
+    /// 是否开启 TIME_WAIT 端口快速复用 (类似于 Linux tcp_tw_reuse)
+    tcp_tw_reuse: bool = true,
     /// TCP 初始超时时间(毫秒)
     tcp_init_rto_ms: u32 = 200,
     /// ARP 缓存过期时间(毫秒)

@@ -67,6 +67,13 @@ pub const TcpSession = struct {
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     recv_sack_blocks_len: u8 = 0,
 
+    // Keepalive 相关
+    keepalive_enabled: bool = false,
+    keepalive_idle_ms: u32 = 7200000, // 默认 2 小时
+    keepalive_intvl_ms: u32 = 75000,  // 默认 75 秒
+    keepalive_probes: u8 = 9,         // 默认 9 次
+    keepalive_probe_count: u8 = 0,
+
     // Fast Path 路由缓存
     dst_mac: [6]u8 = [_]u8{0} ** 6,
 };

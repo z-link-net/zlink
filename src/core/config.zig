@@ -45,8 +45,6 @@ pub const TableConfig = struct {
 pub const TimerConfig = struct {
     /// TCP 最大段生存时间(MSL)
     tcp_msl_ms: u32 = 30000,
-    /// TCP 最大重传次数
-    tcp_max_retrans: u8 = 5,
     /// TCP 初始超时时间(毫秒)
     tcp_init_rto_ms: u32 = 200,
     /// ARP 缓存过期时间(毫秒)
@@ -68,10 +66,26 @@ pub const Config = struct {
     tables: TableConfig = .{},
     /// 协议计时配置
     timers: TimerConfig = .{},
+    /// 拥塞控制与 TCP 选项
+    tcp: TcpConfig = .{},
     /// 启用统计信息收集
     enable_stats: bool = true,
     /// 启用调试模式
     debug_mode: bool = false,
+};
+
+/// TCP 相关协议参数配置
+pub const TcpConfig = struct {
+    /// 初始拥塞窗口大小 (MSS倍数)
+    init_cwnd_segments: u32 = 10,
+    /// 接收窗口缩放因子 (Window Scaling)
+    rcv_wscale: u8 = 7,
+    /// 是否开启 SACK 支持
+    enable_sack: bool = true,
+    /// 开启 Nagle 算法 (禁用则等价于 TCP_NODELAY)
+    enable_nagle: bool = false,
+    /// TCP 最大重传次数
+    max_retrans: u8 = 5,
 };
 
 /// 默认配置
@@ -89,6 +103,7 @@ pub fn defaultConfig() Config {
         .memory = .{},
         .tables = .{},
         .timers = .{},
+        .tcp = .{},
         .enable_stats = true,
         .debug_mode = false,
     };

@@ -35,7 +35,8 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) vo
 
         while (curr_opt) |curr| {
             const next = curr.next;
-            const payload_len: u32 = if ((curr.ol_flags & 0xFFFF) != 0) @intCast(curr.ol_flags & 0xFFFF) else curr.data_len;
+            const flagged_len = buffer_mod.getTcpPayloadLenFlag(curr);
+            const payload_len: u32 = if (flagged_len != 0) flagged_len else curr.data_len;
             if (curr.seq + payload_len <= ack) {
                 // 摘除节点
                 if (prev_opt) |prev| {
@@ -95,7 +96,7 @@ test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
     const pkt = try pool.alloc(0);
     pkt.seq = 1000;
     pkt.data_len = 60;
-    pkt.ol_flags = 4;
+    buffer_mod.setTcpPayloadLenFlag(pkt, 4);
     enqueueRtx(&session, pkt, 1000, &pool);
 
     try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
@@ -121,4 +122,28 @@ test "rtx dup ack counter saturates without overflow panic" {
 
     try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
     try testing.expectEqual(std.math.maxInt(u8), session.dup_ack_cnt);
+}
+
+test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{
+        .snd_una = 1000,
+        .snd_nxt = 1000,
+        .last_ack = 1000,
+    };
+
+    const pkt = try pool.alloc(0);
+    pkt.data_len = 128;
+    pkt.ol_flags = buffer_mod.OL_TX_CSUM;
+    buffer_mod.setTcpPayloadLenFlag(pkt, 20);
+    enqueueRtx(&session, pkt, 1000, &pool);
+
+    ackRtx(&session, 1020, &pool);
+
+    try testing.expect(session.rtx_list == null);
+    try testing.expect((pkt.ol_flags & buffer_mod.OL_TX_CSUM) != 0);
+    pool.free(pkt);
 }

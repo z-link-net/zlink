@@ -5,10 +5,8 @@ const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 
 const pool_mod = @import("../mem/pool.zig");
 
-const MAX_OOO_BYTES_PER_CONN: u32 = 1 * 1024 * 1024; // 1MB 硬限
-
-pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool) void {
-    if (session.ooo_bytes + pkt.data_len > MAX_OOO_BYTES_PER_CONN) {
+pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, max_ooo_bytes: u32) void {
+    if (session.ooo_bytes + pkt.data_len > max_ooo_bytes) {
         pool.free(pkt); // 丢弃，防止 OOO 攻击
         return;
     }
@@ -72,4 +70,20 @@ pub fn deliverOoo(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing)
         delivered += head.data_len;
     }
     return delivered;
+}
+
+test "ooo insert drops packet when max_ooo_bytes is reached" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{};
+    session.ooo_bytes = 1000;
+
+    const pkt = try pool.alloc(0);
+    pkt.data_len = 100;
+    insertOoo(&session, pkt, 10, &pool, 1024);
+
+    try testing.expectEqual(@as(u32, 1000), session.ooo_bytes);
+    try testing.expect(session.ooo_list == null);
 }

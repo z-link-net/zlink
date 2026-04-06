@@ -12,7 +12,7 @@ export fn LLVMFuzzerInitialize(argc: *c_int, argv: ***u8) c_int {
     const allocator = fuzzer_allocator_state.allocator();
 
     // 分配并初始化全局的 engine
-    engine_instance = zlink.Engine.init(allocator, zlink.defaultConfig()) catch return -1;
+    engine_instance = zlink.Engine.initWithCc(allocator, zlink.defaultConfig(), zlink.traits.noop()) catch return -1;
     return 0;
 }
 

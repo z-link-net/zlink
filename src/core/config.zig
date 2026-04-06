@@ -30,6 +30,8 @@ pub const TableConfig = struct {
     max_listeners: u32 = 1024,
     /// 最大挂起发送项数量
     max_pending_tx: u32 = 4096,
+    /// 单连接最大乱序缓冲字节数
+    max_ooo_bytes: u32 = 1 * 1024 * 1024,
     /// 最大 ARP 缓存条目数
     max_arp_entries: u32 = 1024,
     /// 最大 IPv6 邻居缓存条目数
@@ -102,6 +104,8 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.tables.max_udp_sessions == 0) return types.Error.Invalid;
     if (cfg.tables.max_listeners == 0) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
+    if (cfg.tables.max_pending_tx == 0) return types.Error.Invalid;
+    if (cfg.tables.max_ooo_bytes == 0) return types.Error.Invalid;
     if (cfg.iface.mtu < 64 or cfg.iface.mtu > 9000) return types.Error.Invalid;
 }
 
@@ -134,6 +138,14 @@ test "config validation" {
 
     cfg = defaultConfig();
     cfg.memory.prealloc_buffers = cfg.memory.max_buffers + 1;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_pending_tx = 0;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_ooo_bytes = 0;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 }
 

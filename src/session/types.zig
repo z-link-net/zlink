@@ -175,6 +175,7 @@ pub const Event = struct {
 pub const TxFrameMeta = struct {
     frame_len: u16,
     payload_len: u16,
+    tx_ol_flags: u64 = 0,
     l3_proto: EventL3Proto,
     l4_proto: ?EventL4Proto = null,
     src_port: core.Port = 0,

@@ -20,7 +20,7 @@
 /// - 以下名称及其语义已冻结，禁止重命名或修改基本借用生命周期契约：
 ///   `Engine`, `PacketView`, `ConnHandle`, `ListenerHandle`, `Event`, `Deadline`
 /// - Engine 的核心方法签名保持稳定：
-///   `init(allocator, cfg)`, `deinit()`, `ingestFrame(frame)`, `advance(now)`, `pollEvent()`
+///   `init(allocator, cfg)`, `deinit()`, `ingestBatch(frames, now)`, `advance(now)`, `pollEvent()`
 ///
 /// [STABLE] 稳定接口
 /// - Engine 的接收与推进路径参数与返回值签名保持稳定
@@ -39,12 +39,14 @@
 ///
 /// ═══════════════════════════════════════════════════════════
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const config_mod = @import("config.zig");
 const handles = @import("handles.zig");
 const event_mod = @import("event.zig");
 const deadline_mod = @import("deadline.zig");
 const timer_mod = @import("../timer/timer.zig");
+const traits_mod = @import("traits.zig");
 const session_table_mod = @import("../session/table.zig");
 const session_types = @import("../session/types.zig");
 const deliver_mod = @import("../session/deliver.zig");
@@ -79,7 +81,7 @@ pub const Timer = timer_mod.Timer;
 ///
 /// 所有权说明：
 /// - `data` 由调用方拥有
-/// - Engine 只在 `ingestFrame()` 调用期间读取
+/// - Engine 只在 `ingestBatch()` 调用期间读取
 /// - 调用返回后，Engine 不得继续持有该切片
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 
@@ -90,6 +92,7 @@ pub const PacketView = struct {
 };
 
 const MAX_PENDING_EVENTS = 64;
+const DEFAULT_RING_CAPACITY: u32 = 1024;
 
 /// 协议核心引擎
 /// Protocol core engine
@@ -103,6 +106,7 @@ pub const Engine = struct {
     cfg: Config,
     sessions: SessionTable,
     timer: Timer,
+    cc: traits_mod.CongestionControl,
     conn_rx_queues: []deliver_mod.ConnRxQueue,
     rx_rings: []?*spsc_ring_mod.SpscRing,
     partial_rx: []PartialRxState,
@@ -120,6 +124,11 @@ pub const Engine = struct {
     /// 初始化协议引擎
     /// Initialize protocol engine
     pub fn init(allocator: std.mem.Allocator, cfg: Config) types.Error!Engine {
+        if (!builtin.is_test) @compileError("Engine.init requires CongestionControl injection in non-test builds. Use Engine.initWithCc().");
+        return initWithCc(allocator, cfg, traits_mod.noop());
+    }
+
+    pub fn initWithCc(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl) types.Error!Engine {
         try config_mod.validate(&cfg);
         var sessions = try SessionTable.init(allocator);
         errdefer sessions.deinit();
@@ -141,7 +150,7 @@ pub const Engine = struct {
         errdefer allocator.free(partial_rx);
         @memset(partial_rx, .{ .pkt = null, .offset = 0 });
 
-        var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, 1024);
+        var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, ringCapacity(cfg));
         errdefer tx_ring.deinit(allocator);
 
         var pool = try pool_mod.Pool.init(allocator, 0);
@@ -152,6 +161,7 @@ pub const Engine = struct {
             .cfg = cfg,
             .sessions = sessions,
             .timer = timer,
+            .cc = cc,
             .conn_rx_queues = conn_rx_queues,
             .rx_rings = rx_rings,
             .partial_rx = partial_rx,
@@ -173,6 +183,9 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         for (self.partial_rx, 0..) |_, slot| {
             self.clearPartialRxSlot(slot);
+        }
+        for (self.sessions.sessions) |*session| {
+            if (session.in_use and session.key.proto == .tcp) self.releaseSessionTcpBuffers(session);
         }
         self.drainRing(&self.tx_ring);
         for (self.rx_rings) |ring_opt| {
@@ -198,38 +211,6 @@ pub const Engine = struct {
     // MARK: - RX 路径（接收 / 帧解析 / 会话分发）
     // 实现逻辑在 engine_rx.zig；本节仅为薄包装 + 事件推送
     // ═══════════════════════════════════════════════════════════════════════════
-
-    /// 输入一帧数据（借用语义）
-    /// Ingest one frame (borrowed semantics)
-    ///
-    /// 所有权说明：
-    /// - `frame` 为 borrowed input
-    /// - Engine 不跨调用持有 RX frame 内存
-    pub fn ingestFrame(self: *Engine, frame: PacketView) types.Error!void {
-        if (frame.data.len == 0) {
-            self.stats.rx_dropped_invalid_frame += 1;
-            return types.Error.Invalid;
-        }
-
-        var pkt = self.pool.alloc(0) catch {
-            self.stats.rx_dropped_invalid_frame += 1;
-            return types.Error.NoMem;
-        };
-
-        pkt.data_off = 128; // set headroom for RX
-
-        if (frame.data.len > pkt.buf_len - pkt.data_off) {
-            self.pool.free(pkt);
-            self.stats.rx_dropped_invalid_frame += 1;
-            return types.Error.Invalid;
-        }
-
-        @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.data.len], frame.data);
-        pkt.data_len = @as(u16, @intCast(frame.data.len));
-
-        self.advance(self.last_now_ns) catch {};
-        try self.processFrame(pkt);
-    }
 
     /// 批量输入多帧数据 (批处理语义)
     /// Ingest multiple frames in batch
@@ -268,7 +249,10 @@ pub const Engine = struct {
                 l2_buf.data_off += ip4.payload_offset;
                 l2_buf.data_len = ip4.payload_len;
                 switch (ip4.hdr.proto) {
-                    @intFromEnum(types.Proto.udp) => return self.handleUdpRx(.ipv4, l2_buf),
+                    @intFromEnum(types.Proto.udp) => {
+                        try self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst);
+                        return self.handleUdpRx(.ipv4, l2_buf);
+                    },
                     @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf),
                     else => {
                         try self.pushEvent(.{
@@ -286,7 +270,10 @@ pub const Engine = struct {
                 l2_buf.data_off += ip6.payload_offset;
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
-                    ipv6_mod.IPV6_NEXT_UDP => return self.handleUdpRx(.ipv6, l2_buf),
+                    ipv6_mod.IPV6_NEXT_UDP => {
+                        try self.validateUdpChecksumIpv6(l2_buf, ip6.hdr.src, ip6.hdr.dst);
+                        return self.handleUdpRx(.ipv6, l2_buf);
+                    },
                     ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf),
                     ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Rx(l2_buf),
                     else => {
@@ -317,6 +304,40 @@ pub const Engine = struct {
                 return types.Error.NotSupported;
             },
         }
+    }
+
+    fn validateUdpChecksumIpv4(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr) types.Error!void {
+        if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
+        const udp = try udp_mod.parse(l4_buf);
+        if (udp.hdr.checksum == 0) return;
+        const payload = l4_buf.buf_addr[l4_buf.data_off + udp.payload_offset .. l4_buf.data_off + udp.payload_offset + udp.payload_len];
+        const expected = udp_mod.checksumIpv4(src_ip, dst_ip, udp.hdr.length, payload);
+        if (expected == udp.hdr.checksum) return;
+        self.stats.rx_dropped_checksum_fail += 1;
+        try self.pushEvent(.{
+            .typ = .err,
+            .l3_proto = .ipv4,
+            .l4_proto = .udp,
+            .err = types.Error.Invalid,
+        });
+        return types.Error.Invalid;
+    }
+
+    fn validateUdpChecksumIpv6(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
+        if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
+        const udp = try udp_mod.parse(l4_buf);
+        if (udp.hdr.checksum == 0) return;
+        const payload = l4_buf.buf_addr[l4_buf.data_off + udp.payload_offset .. l4_buf.data_off + udp.payload_offset + udp.payload_len];
+        const expected = udp_mod.checksumIpv6(src_ip, dst_ip, udp.hdr.length, payload);
+        if (expected == udp.hdr.checksum) return;
+        self.stats.rx_dropped_checksum_fail += 1;
+        try self.pushEvent(.{
+            .typ = .err,
+            .l3_proto = .ipv6,
+            .l4_proto = .udp,
+            .err = types.Error.Invalid,
+        });
+        return types.Error.Invalid;
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -385,18 +406,21 @@ pub const Engine = struct {
     /// 创建UDP连接句柄
     /// Create a UDP connection handle
     pub fn openUdp(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        if (self.countActiveUdpSessions() >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
         return self.sessions.createUdpHandle(local_port);
     }
 
     /// 创建IPv6 UDP连接句柄
     /// Create an IPv6 UDP connection handle
     pub fn openUdp6(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        if (self.countActiveUdpSessions() >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
         return self.sessions.createUdpHandleV6(local_port);
     }
 
     /// 创建监听器
     /// Create a listener
     pub fn listen(self: *Engine, local_port: types.Port) types.Error!ListenerHandle {
+        if (self.countActiveListeners() >= self.cfg.tables.max_listeners) return types.Error.NoMem;
         const listener = try self.sessions.createTcpListenerHandle(local_port);
         return listener;
     }
@@ -404,14 +428,35 @@ pub const Engine = struct {
     /// 创建IPv6监听器
     /// Create an IPv6 listener
     pub fn listen6(self: *Engine, local_port: types.Port) types.Error!ListenerHandle {
+        if (self.countActiveListeners() >= self.cfg.tables.max_listeners) return types.Error.NoMem;
         const listener = try self.sessions.createTcpListenerHandleV6(local_port);
         return listener;
+    }
+
+    pub fn createAcceptedTcp(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        if (self.countActiveTcpConnections() >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
+        return self.sessions.createAcceptedTcpHandle(local_port);
+    }
+
+    pub fn setTcpRecvNext(self: *Engine, conn: ConnHandle, rcv_nxt: u32) types.Error!void {
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+        if (session.key.proto != .tcp) return types.Error.NotSupported;
+        session.tcp_ctrl.rcv_nxt = rcv_nxt;
+    }
+
+    pub fn countActiveNonListenerSessions(self: *const Engine) u32 {
+        var count: u32 = 0;
+        for (self.sessions.sessions) |session| {
+            if (session.in_use and session.state != .listening) count += 1;
+        }
+        return count;
     }
 
     /// 接受连接
     /// Accept a pending connection
     pub fn accept(self: *Engine, listener: ListenerHandle) types.Error!ConnHandle {
         const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
+        if (self.countActiveTcpConnections() >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
         const conn = switch (session.addr_family) {
             .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port),
             .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port),
@@ -422,6 +467,7 @@ pub const Engine = struct {
     /// 发起连接
     /// Create an outgoing connection
     pub fn connect(self: *Engine, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle {
+        if (self.countActiveTcpConnections() >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
         const conn = try self.sessions.connectTcpHandle(remote_ip, remote_port);
         const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
@@ -503,6 +549,10 @@ pub const Engine = struct {
             .udp => 8,
             .icmpv6 => unreachable,
         };
+        if (l4_proto == .tcp) {
+            const allowed = self.cc.cwnd(self.cc.ctx);
+            if (data.len > allowed) return types.Error.WouldBlock;
+        }
         const tcp_flags: u8 = if (l4_proto == .tcp)
             (if (session.state == .connecting) tcp_mod.TCP_FLAG_SYN else tcp_mod.TCP_FLAG_ACK)
         else
@@ -611,46 +661,29 @@ pub const Engine = struct {
         return data.len;
     }
 
-    /// 接收应用数据
-    /// Receive application data
-    pub fn recv(self: *Engine, conn: ConnHandle, out: []u8) types.Error!usize {
-        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-
-        if (session.key.proto == .tcp) {
-            if (self.tryRecvPartial(conn, out)) |n| return n;
-        }
+    /// 接收应用报文（零拷贝 PacketBuf 语义）
+    /// Receive one PacketBuf for application consumption
+    pub fn recvPacket(self: *Engine, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
+        _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
         if (self.rx_rings[conn.slot]) |ring| {
-            if (ring.pop()) |pkt| {
-                if (session.key.proto == .tcp) {
-                    const copied = self.copyTcpPayload(pkt, out);
-                    if (@as(usize, copied) < pkt.data_len) {
-                        self.partial_rx[conn.slot] = .{
-                            .pkt = pkt,
-                            .offset = @intCast(copied),
-                        };
-                    } else {
-                        self.pool.free(pkt);
-                    }
-                    return copied;
-                }
-
-                defer self.pool.free(pkt);
-                if (pkt.data_len > out.len) {
-                    @memcpy(out[0..out.len], pkt.buf_addr[pkt.data_off .. pkt.data_off + out.len]);
-                    return out.len;
-                }
-                @memcpy(out[0..pkt.data_len], pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
-                return pkt.data_len;
-            }
+            if (ring.pop()) |pkt| return pkt;
         }
 
-        const peeked = deliver_mod.peekFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
-        if (peeked.data.len > out.len) return types.Error.NoMem;
         const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
         defer self.allocator.free(entry.data);
-        @memcpy(out[0..entry.data.len], entry.data);
-        return entry.data.len;
+
+        const pkt = self.pool.alloc(0) catch return types.Error.NoMem;
+        errdefer self.pool.free(pkt);
+        pkt.data_off = 128;
+        if (entry.data.len > pkt.buf_len - pkt.data_off) return types.Error.NoMem;
+        @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + entry.data.len], entry.data);
+        pkt.data_len = @intCast(entry.data.len);
+        return pkt;
+    }
+
+    pub fn releaseRxPacket(self: *Engine, pkt: *buffer_mod.PacketBuf) void {
+        self.pool.free(pkt);
     }
 
     /// 关闭连接
@@ -675,6 +708,7 @@ pub const Engine = struct {
         }, null);
 
         self.clearPartialRxSlot(conn.slot);
+        if (l4_proto == .tcp) self.releaseSessionTcpBuffers(session);
         self.sessions.close(session.socket_id);
         if (self.rx_rings[conn.slot]) |ring| self.drainRing(ring);
         deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
@@ -704,6 +738,7 @@ pub const Engine = struct {
         }, null);
 
         self.clearPartialRxSlot(conn.slot);
+        if (l4_proto == .tcp) self.releaseSessionTcpBuffers(session);
         self.sessions.close(session.socket_id);
         if (self.rx_rings[conn.slot]) |ring| self.drainRing(ring);
         deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
@@ -857,7 +892,9 @@ pub const Engine = struct {
                 const cookie = tcp_syn_cookie.SynCookie.init();
                 if (cookie.verify(tcp.ack_num, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns)) {
                     // Valid ACK! Allocate session
-                    if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
+                    if (self.countActiveTcpConnections() >= self.cfg.tables.max_tcp_conn) {
+                        self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_RST | tcp_mod.TCP_FLAG_ACK) catch {};
+                    } else if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
                         if (self.sessions.getByConnHandle(conn)) |session| {
                             session.tcp_ctrl.rcv_nxt = tcp.seq_num;
                             session.tcp_ctrl.dst_mac = peer_mac;
@@ -880,7 +917,9 @@ pub const Engine = struct {
                 session.tcp_ctrl.dst_mac = peer_mac;
                 if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
                     const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+                    const prev_snd_una = session.tcp_ctrl.snd_una;
                     if (tcp_rtx.maybeFastRetransmit(&session.tcp_ctrl, tcp.ack_num, &self.pool)) |rtx_pkt| {
+                        self.cc.on_loss(self.cc.ctx);
                         self.pool.ref(rtx_pkt);
                         if (!self.tx_ring.push(rtx_pkt)) {
                             self.pool.free(rtx_pkt);
@@ -889,13 +928,16 @@ pub const Engine = struct {
                             self.stats.tx_frames += 1;
                         }
                     }
+                    if (tcp.ack_num > prev_snd_una) {
+                        self.cc.on_ack(self.cc.ctx, 0, tcp.ack_num - prev_snd_una);
+                    }
                 }
 
                 if (result.payload_len > 0) {
                     buf.data_off += tcp.payload_offset;
                     buf.data_len = tcp.payload_len;
                     const tcp_ooo = @import("../tcp/tcp_ooo.zig");
-                    tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool);
+                    tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool, self.cfg.tables.max_ooo_bytes);
                     free_buf = false;
                     const ring = try self.ensureRxRing(conn.slot);
                     delivered = tcp_ooo.deliverOoo(&session.tcp_ctrl, ring);
@@ -936,7 +978,7 @@ pub const Engine = struct {
     // MARK: - 事件队列
 
     fn pushEvent(self: *Engine, ev: Event) types.Error!void {
-        if (self.pending_event_count >= MAX_PENDING_EVENTS) return types.Error.NoMem;
+        if (self.pending_event_count >= eventCapacity(self.cfg)) return types.Error.NoMem;
         const tail = (self.pending_event_head + self.pending_event_count) % MAX_PENDING_EVENTS;
         self.pending_events[tail] = ev;
         self.pending_event_count += 1;
@@ -946,9 +988,69 @@ pub const Engine = struct {
         if (self.rx_rings[slot]) |ring| return ring;
         const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch return types.Error.NoMem;
         errdefer self.allocator.destroy(ring_ptr);
-        ring_ptr.* = try spsc_ring_mod.SpscRing.init(self.allocator, 1024);
+        ring_ptr.* = try spsc_ring_mod.SpscRing.init(self.allocator, ringCapacity(self.cfg));
         self.rx_rings[slot] = ring_ptr;
         return ring_ptr;
+    }
+
+    fn countActiveUdpSessions(self: *const Engine) u32 {
+        var count: u32 = 0;
+        for (self.sessions.sessions) |session| {
+            if (session.in_use and session.key.proto == .udp) count += 1;
+        }
+        return count;
+    }
+
+    fn countActiveTcpConnections(self: *const Engine) u32 {
+        var count: u32 = 0;
+        for (self.sessions.sessions) |session| {
+            if (session.in_use and session.key.proto == .tcp and session.state != .listening) count += 1;
+        }
+        return count;
+    }
+
+    fn countActiveListeners(self: *const Engine) u32 {
+        var count: u32 = 0;
+        for (self.sessions.sessions) |session| {
+            if (session.in_use and session.state == .listening) count += 1;
+        }
+        return count;
+    }
+
+    fn enqueueTcpControlPacket(
+        self: *Engine,
+        l3_proto: EventL3Proto,
+        src_port: types.Port,
+        dst_port: types.Port,
+        src_ip: u32,
+        dst_ip: u32,
+        peer_mac: types.MacAddr,
+        ack_num: u32,
+        flags: u8,
+    ) types.Error!void {
+        var ctrl = self.pool.alloc(0) catch return types.Error.NoMem;
+        errdefer self.pool.free(ctrl);
+        ctrl.data_off = 128;
+        ctrl.data_len = 0;
+        try tcp_mod.write(ctrl, .{
+            .src_port = src_port,
+            .dst_port = dst_port,
+            .seq_num = 0,
+            .ack_num = ack_num + 1,
+            .data_offset_flags = tcp_mod.buildOffsetFlags(5, flags),
+            .window = 65535,
+            .checksum = 0,
+            .urgent_ptr = 0,
+        });
+        switch (l3_proto) {
+            .ipv4 => try ipv4_mod.write(ctrl, ipv4_mod.buildHeader(dst_ip, src_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE)),
+            .ipv6, .arp => return types.Error.NotSupported,
+        }
+        try ethernet.buildFrame(ctrl, peer_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4);
+        if (!self.tx_ring.push(ctrl)) {
+            self.pool.free(ctrl);
+            self.stats.tx_dropped_queue_full += 1;
+        }
     }
 
     fn tryRecvPartial(self: *Engine, conn: ConnHandle, out: []u8) ?usize {
@@ -987,6 +1089,20 @@ pub const Engine = struct {
 
     fn drainRing(self: *Engine, ring: *spsc_ring_mod.SpscRing) void {
         while (ring.pop()) |pkt| {
+            self.pool.free(pkt);
+        }
+    }
+
+    fn releaseSessionTcpBuffers(self: *Engine, session: *session_table_mod.Session) void {
+        self.releasePacketList(&session.tcp_ctrl.rtx_list);
+        self.releasePacketList(&session.tcp_ctrl.ooo_list);
+        session.tcp_ctrl.ooo_bytes = 0;
+    }
+
+    fn releasePacketList(self: *Engine, head: *?*buffer_mod.PacketBuf) void {
+        while (head.*) |pkt| {
+            head.* = pkt.next;
+            pkt.next = null;
             self.pool.free(pkt);
         }
     }
@@ -1047,7 +1163,7 @@ pub const Engine = struct {
                 if (meta.l4_proto == .tcp and meta.payload_len > 0) {
                     if (self.sessions.getByConnHandle(conn_handle)) |session| {
                         const tcp_rtx = @import("../tcp/tcp_rtx.zig");
-                        buf.ol_flags = @as(u64, meta.payload_len);
+                        buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
                         tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool);
                         session.tcp_ctrl.snd_nxt +%= meta.payload_len;
                     }
@@ -1075,6 +1191,45 @@ pub const Engine = struct {
         return rx_impl.subBuffer(buf, offset, len);
     }
 };
+
+fn eventCapacity(cfg: Config) usize {
+    const configured: usize = @intCast(cfg.tables.max_events);
+    return if (configured < MAX_PENDING_EVENTS) configured else MAX_PENDING_EVENTS;
+}
+
+fn ringCapacity(cfg: Config) u32 {
+    const v: u32 = cfg.tables.max_pending_tx;
+    if (v == 0) return DEFAULT_RING_CAPACITY;
+    if (std.math.isPowerOfTwo(v)) return v;
+    var p: u32 = 1;
+    while (p < v) : (p <<= 1) {}
+    return p;
+}
+
+fn ingestOneForTest(engine: *Engine, frame: []const u8) types.Error!void {
+    if (frame.len == 0) return types.Error.Invalid;
+    var pkt = engine.pool.alloc(0) catch return types.Error.NoMem;
+    pkt.data_off = 128;
+    if (frame.len > pkt.buf_len - pkt.data_off) {
+        engine.pool.free(pkt);
+        return types.Error.Invalid;
+    }
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame);
+    pkt.data_len = @as(u16, @intCast(frame.len));
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], engine.last_now_ns);
+}
+
+fn drainTxForTest(engine: *Engine) void {
+    var out: [64]*buffer_mod.PacketBuf = undefined;
+    while (true) {
+        const n = engine.flushTx(out[0..]);
+        if (n == 0) break;
+        var i: usize = 0;
+        while (i < n) : (i += 1) engine.pool.free(out[i]);
+    }
+}
+
 test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
     const testing = std.testing;
 
@@ -1093,7 +1248,7 @@ test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
@@ -1123,7 +1278,7 @@ test "engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
     frame[58] = 0x00;
     frame[59] = 0x08;
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
@@ -1148,7 +1303,7 @@ test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
     frame[54] = 128;
     frame[55] = 0;
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
@@ -1200,12 +1355,83 @@ test "engine ingestFrame can attach udp handle on matching local port" {
         'd',  'n',  's',  '!',
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
     try testing.expect(ev.conn != null);
     try testing.expectEqual(conn.slot, ev.conn.?.slot);
+}
+
+test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x12, 0x34,
+        'd',  'n',  's',  '!',
+    };
+
+    var pkt = try engine.pool.alloc(0);
+    pkt.data_off = 128;
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
+    pkt.data_len = frame.len;
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], 0);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.err, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
+    try testing.expectEqual(types.Error.Invalid, ev.err.?);
+    try testing.expectEqual(@as(u64, 1), engine.getStats().rx_dropped_checksum_fail);
+}
+
+test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x12, 0x34,
+        'd',  'n',  's',  '!',
+    };
+
+    var pkt = try engine.pool.alloc(0);
+    pkt.data_off = 128;
+    pkt.ol_flags = buffer_mod.OL_RX_CSUM_OK;
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
+    pkt.data_len = frame.len;
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], 0);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
+    try testing.expectEqual(@as(u64, 0), engine.getStats().rx_dropped_checksum_fail);
 }
 
 test "engine ingestFrame can attach tcp listener on matching local port" {
@@ -1229,7 +1455,7 @@ test "engine ingestFrame can attach tcp listener on matching local port" {
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);
@@ -1260,7 +1486,7 @@ test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.connected, ev.typ);
@@ -1292,7 +1518,7 @@ test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
         'h',  'e',  'l',  'l',  'o',
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
@@ -1324,7 +1550,7 @@ test "engine ingestFrame can classify tcp ack for an existing connection" {
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.connected, ev.typ);
@@ -1355,7 +1581,7 @@ test "engine ingestFrame can classify tcp fin for an existing connection" {
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.closed, ev.typ);
@@ -1386,7 +1612,7 @@ test "engine ingestFrame can classify tcp rst for an existing connection" {
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.reset, ev.typ);
@@ -1420,7 +1646,7 @@ test "engine ingestFrame can attach ipv6 tcp listener on matching local port" {
     frame[66] = 0x50;
     frame[67] = 0x02;
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);
@@ -1441,7 +1667,7 @@ test "engine ingestFrame accepts minimal ARP ethernet frame" {
         0x08, 0x06, 0x00, 0x01, 0x08, 0x00,
     };
 
-    try engine.ingestFrame(.{ .buf_addr = &frame });
+    try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
@@ -1610,6 +1836,44 @@ test "engine send creates pending tx metadata and send_ready event" {
     try testing.expectEqual(@as(u32, 7), ev.writable_bytes);
 }
 
+test "engine send enforces injected cwnd limit on tcp payload" {
+    const testing = std.testing;
+
+    const Ctx = struct {
+        limit: u32,
+    };
+    var ctx = Ctx{ .limit = 1 };
+    const cc = traits_mod.CongestionControl{
+        .ctx = &ctx,
+        .on_ack = struct {
+            fn f(p: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
+                _ = p;
+                _ = rtt_ns;
+                _ = bytes_acked;
+            }
+        }.f,
+        .on_loss = struct {
+            fn f(p: *anyopaque) void {
+                _ = p;
+            }
+        }.f,
+        .cwnd = struct {
+            fn f(p: *anyopaque) u32 {
+                const c: *Ctx = @ptrCast(@alignCast(p));
+                return c.limit;
+            }
+        }.f,
+    };
+
+    var engine = try Engine.initWithCc(testing.allocator, config_mod.defaultConfig(), cc);
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    try testing.expectError(types.Error.WouldBlock, engine.send(conn, "ab"));
+}
+
 test "engine send can produce udp tx metadata" {
     const testing = std.testing;
 
@@ -1685,7 +1949,7 @@ test "engine send can produce ipv6 tcp tx metadata when ipv6 is configured" {
     try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, meta.tcp_flags);
 }
 
-test "engine recv reads from connection delivery queue" {
+test "engine recvPacket reads from connection delivery queue" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1696,11 +1960,10 @@ test "engine recv reads from connection delivery queue" {
 
     try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "hello");
 
-    var out: [16]u8 = undefined;
-    const n = try engine.recv(conn, out[0..]);
-
-    try testing.expectEqual(@as(usize, 5), n);
-    try testing.expectEqualSlices(u8, "hello", out[0..5]);
+    const pkt = try engine.recvPacket(conn);
+    defer engine.releaseRxPacket(pkt);
+    try testing.expectEqual(@as(u16, 5), pkt.data_len);
+    try testing.expectEqualSlices(u8, "hello", pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
 }
 
 test "engine close clears connection delivery queue and emits event" {
@@ -1772,7 +2035,7 @@ test "engine ingestFrame rejects empty frames" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    try testing.expectError(types.Error.Invalid, engine.ingestFrame(.{ .buf_addr = "" }));
+    try testing.expectError(types.Error.Invalid, ingestOneForTest(&engine, ""));
     try testing.expect(engine.pollEvent() == null);
 }
 
@@ -1953,4 +2216,170 @@ test "engine nextDeadline defaults to null" {
     defer engine.deinit();
 
     try testing.expect(engine.nextDeadline() == null);
+}
+
+test "engine core boundary has no platform-specific type leakage" {
+    const testing = std.testing;
+    const forbidden = [_][]const u8{
+        "epoll_event",
+        "xdp_desc",
+        "rte_mbuf",
+        "io_uring",
+        "sockaddr",
+        "netlink",
+        "ifreq",
+    };
+    const core_files = [_][]const u8{
+        @embedFile("config.zig"),
+        @embedFile("deadline.zig"),
+        @embedFile("engine.zig"),
+        @embedFile("engine_rx.zig"),
+        @embedFile("engine_time.zig"),
+        @embedFile("engine_tx.zig"),
+        @embedFile("event.zig"),
+        @embedFile("handles.zig"),
+        @embedFile("resource.zig"),
+        @embedFile("traits.zig"),
+        @embedFile("types.zig"),
+        @embedFile("validation.zig"),
+    };
+    for (core_files) |content| {
+        for (forbidden) |needle| {
+            try testing.expect(std.mem.indexOf(u8, content, needle) == null);
+        }
+    }
+}
+
+test "engine enforces udp session hard limit" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_udp_sessions = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+    try testing.expectError(types.Error.NoMem, engine.openUdp(5354));
+}
+
+test "engine enforces tcp connection hard limit" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_tcp_conn = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    try testing.expectError(types.Error.NoMem, engine.connect(0xC0A80103, 443));
+}
+
+test "engine enforces listener hard limit" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_listeners = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.listen(8080);
+    _ = engine.pollEvent();
+    try testing.expectError(types.Error.NoMem, engine.listen(8081));
+}
+
+test "engine enforces configured event queue capacity" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_events = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    try engine.pushEvent(.{ .typ = .connected });
+    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .recv_ready }));
+}
+
+test "engine tx ring applies backpressure when configured depth is full" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_pending_tx = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    _ = try engine.sendTo(conn, 0xC0A80102, 53, "a");
+    _ = engine.pollEvent();
+    _ = try engine.sendTo(conn, 0xC0A80102, 53, "b");
+    _ = engine.pollEvent();
+
+    try testing.expectEqual(@as(u64, 1), engine.getStats().tx_dropped_queue_full);
+}
+
+test "engine abort releases tcp rtx and ooo buffers" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const baseline = engine.pool.available();
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const rtx_pkt = try engine.pool.alloc(0);
+    rtx_pkt.data_len = 32;
+    rtx_pkt.next = null;
+    session.tcp_ctrl.rtx_list = rtx_pkt;
+
+    const ooo_pkt = try engine.pool.alloc(0);
+    ooo_pkt.data_len = 48;
+    ooo_pkt.next = null;
+    session.tcp_ctrl.ooo_list = ooo_pkt;
+    session.tcp_ctrl.ooo_bytes = 48;
+
+    try engine.abort(conn);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    try testing.expectEqual(baseline, engine.pool.available());
+}
+
+test "engine close drains rx ring buffers and pool usage returns" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const baseline = engine.pool.available();
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x00, 0x00,
+        'd',  'n',  's',  '!',
+    };
+    try ingestOneForTest(&engine, frame[0..]);
+    _ = engine.pollEvent();
+
+    try engine.close(conn);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    try testing.expectEqual(baseline, engine.pool.available());
 }

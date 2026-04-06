@@ -9,6 +9,7 @@ pub const engine = @import("core/engine.zig");
 pub const handles = @import("core/handles.zig");
 pub const event = @import("core/event.zig");
 pub const deadline = @import("core/deadline.zig");
+pub const traits = @import("core/traits.zig");
 
 pub const Engine = engine.Engine;
 pub const PacketView = engine.PacketView;
@@ -21,6 +22,7 @@ pub const EventL4Proto = event.EventL4Proto;
 pub const TxFrameMeta = event.TxFrameMeta;
 pub const Stats = event.Stats;
 pub const Deadline = deadline.Deadline;
+pub const CongestionControl = traits.CongestionControl;
 
 /// ═══════════════════════════════════════════════════════════
 /// 配置边界 (STABLE)

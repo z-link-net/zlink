@@ -40,6 +40,26 @@
 const std = @import("std");
 const zlink = @import("zlink");
 
+fn ingestOne(engine: *zlink.Engine, frame: []const u8) !void {
+    if (frame.len == 0) return error.Invalid;
+    const pkt = try engine.pool.alloc(0);
+    errdefer engine.pool.free(pkt);
+    pkt.data_off = 128;
+    if (frame.len > pkt.buf_len - pkt.data_off) return error.Invalid;
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame);
+    pkt.data_len = @intCast(frame.len);
+    var arr = [_]*zlink.buffer.PacketBuf{pkt};
+    engine.ingestBatch(arr[0..], 0);
+}
+
+fn recvInto(engine: *zlink.Engine, conn: zlink.ConnHandle, out: []u8) !usize {
+    const pkt = try engine.recvPacket(conn);
+    defer engine.releaseRxPacket(pkt);
+    const n = @min(out.len, pkt.data_len);
+    @memcpy(out[0..n], pkt.buf_addr[pkt.data_off .. pkt.data_off + n]);
+    return n;
+}
+
 /// 性能计时器（使用 std.os.linux.clock_gettime 避免版本兼容问题）
 const PerfTimer = struct {
     start_ns: u64,
@@ -352,9 +372,8 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     defer server.deinit();
 
     _ = try server.listen(8080);
-    const conn = try server.sessions.createAcceptedTcpHandle(8080);
-    var session = server.sessions.getByConnHandle(conn).?;
-    session.tcp_ctrl.rcv_nxt = 1000;
+    const conn = try server.createAcceptedTcp(8080);
+    try server.setTcpRecvNext(conn, 1000);
 
     // Pre-allocate a large chunk of payload to avoid overhead
     var payload: [1400]u8 = [_]u8{'X'} ** 1400;
@@ -400,31 +419,30 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
             .urgent_ptr = 0,
         });
         try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
-            0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.tcp),
+            0xC0A80101,
+            0xC0A80102,
+            @intFromEnum(zlink.Proto.tcp),
             zlink.tcp.TCP_HDR_MIN_SIZE + @as(u16, @intCast(payload.len)),
         ));
-        try zlink.ethernet.buildFrame(&buf, 
-            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, 
-            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, 
-            zlink.ethernet.ETHER_TYPE_IPV4);
+        try zlink.ethernet.buildFrame(&buf, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, zlink.ethernet.ETHER_TYPE_IPV4);
 
         var final_frame: [1500]u8 = undefined;
         const frame_slice = zlink.buffer.sliceConst(&buf);
         @memcpy(final_frame[0..frame_slice.len], frame_slice);
-        
+
         // Ingest into engine
-        try server.ingestFrame(.{ .data = final_frame[0..frame_slice.len] });
+        try ingestOne(&server, final_frame[0..frame_slice.len]);
 
         // App consumes the data to prevent SPSC Ring full
         _ = server.pollEvent(); // Clear recv_ready event
         while (true) {
-            const n = server.recv(conn, out_buf[0..]) catch |err| {
+            const n = recvInto(&server, conn, out_buf[0..]) catch |err| {
                 if (err == error.WouldBlock) break;
                 return err;
             };
             _ = n;
         }
-        
+
         seq += payload.len;
     }
 

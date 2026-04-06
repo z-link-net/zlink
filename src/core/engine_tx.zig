@@ -50,7 +50,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
         .buf_len = @intCast(out.len),
         .owner_core = 0,
         .refcnt = 1,
-        .ol_flags = 0,
+        .ol_flags = meta.tx_ol_flags,
         .next = null,
         .l2_len = 0,
         .l3_len = 0,
@@ -70,7 +70,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     const l4_len: u16 = switch (meta.l4_proto orelse return types.Error.NotSupported) {
         .udp => blk: {
             const udp_len = udp_mod.UDP_HDR_SIZE + meta.payload_len;
-            const checksum: u16 = switch (meta.l3_proto) {
+            const checksum: u16 = if ((meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0) 0 else switch (meta.l3_proto) {
                 .ipv4 => blk2: {
                     const pseudo_payload = buffer_mod.sliceConst(&buf);
                     break :blk2 udp_mod.checksumIpv4(
@@ -155,4 +155,141 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     std.mem.copyForwards(u8, out[0..frame_data.len], frame_data);
 
     return buf.data_len;
+}
+
+test "serializeTx udp computes software checksum without TX_CSUM flag" {
+    const testing = std.testing;
+
+    var out: [1500]u8 = undefined;
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0a000001;
+    cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
+
+    const payload = "abc";
+    const meta = TxFrameMeta{
+        .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + udp_mod.UDP_HDR_SIZE + payload.len,
+        .payload_len = payload.len,
+        .l3_proto = .ipv4,
+        .l4_proto = .udp,
+        .src_port = 1000,
+        .dst_port = 2000,
+        .dst_ip = 0x0a000002,
+    };
+
+    const written = try serializeTx(out[0..], meta, payload, cfg);
+    var l2 = buffer_mod.Buffer{
+        .buf_addr = &out,
+        .data_off = 0,
+        .data_len = @intCast(written),
+        .buf_len = out.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const eth = try ethernet.parse(&l2);
+    var l3 = buffer_mod.Buffer{
+        .buf_addr = l2.buf_addr,
+        .data_off = l2.data_off + eth.payload_offset,
+        .data_len = eth.payload_len,
+        .buf_len = l2.buf_len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const ip4 = try ipv4_mod.parse(&l3);
+    var l4 = buffer_mod.Buffer{
+        .buf_addr = l3.buf_addr,
+        .data_off = l3.data_off + ip4.payload_offset,
+        .data_len = ip4.payload_len,
+        .buf_len = l3.buf_len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const udp = try udp_mod.parse(&l4);
+    try testing.expect(udp.hdr.checksum != 0);
+}
+
+test "serializeTx udp skips software checksum with TX_CSUM flag" {
+    const testing = std.testing;
+
+    var out: [1500]u8 = undefined;
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0a000001;
+    cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
+
+    const payload = "abc";
+    const meta = TxFrameMeta{
+        .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + udp_mod.UDP_HDR_SIZE + payload.len,
+        .payload_len = payload.len,
+        .tx_ol_flags = buffer_mod.OL_TX_CSUM,
+        .l3_proto = .ipv4,
+        .l4_proto = .udp,
+        .src_port = 1000,
+        .dst_port = 2000,
+        .dst_ip = 0x0a000002,
+    };
+
+    const written = try serializeTx(out[0..], meta, payload, cfg);
+    var l2 = buffer_mod.Buffer{
+        .buf_addr = &out,
+        .data_off = 0,
+        .data_len = @intCast(written),
+        .buf_len = out.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const eth = try ethernet.parse(&l2);
+    var l3 = buffer_mod.Buffer{
+        .buf_addr = l2.buf_addr,
+        .data_off = l2.data_off + eth.payload_offset,
+        .data_len = eth.payload_len,
+        .buf_len = l2.buf_len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const ip4 = try ipv4_mod.parse(&l3);
+    var l4 = buffer_mod.Buffer{
+        .buf_addr = l3.buf_addr,
+        .data_off = l3.data_off + ip4.payload_offset,
+        .data_len = ip4.payload_len,
+        .buf_len = l3.buf_len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const udp = try udp_mod.parse(&l4);
+    try testing.expectEqual(@as(u16, 0), udp.hdr.checksum);
 }

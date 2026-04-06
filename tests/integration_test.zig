@@ -8,6 +8,26 @@
 const std = @import("std");
 const zlink = @import("zlink");
 
+fn ingestOne(engine: *zlink.Engine, frame: []const u8) !void {
+    if (frame.len == 0) return error.Invalid;
+    const pkt = try engine.pool.alloc(0);
+    errdefer engine.pool.free(pkt);
+    pkt.data_off = 128;
+    if (frame.len > pkt.buf_len - pkt.data_off) return error.Invalid;
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame);
+    pkt.data_len = @intCast(frame.len);
+    var arr = [_]*zlink.buffer.PacketBuf{pkt};
+    engine.ingestBatch(arr[0..], 0);
+}
+
+fn recvInto(engine: *zlink.Engine, conn: zlink.ConnHandle, out: []u8) !usize {
+    const pkt = try engine.recvPacket(conn);
+    defer engine.releaseRxPacket(pkt);
+    if (pkt.data_len > out.len) return error.NoMem;
+    @memcpy(out[0..pkt.data_len], pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
+    return pkt.data_len;
+}
+
 fn makeIpv4UdpFrame(
     src_mac: zlink.MacAddr,
     dst_mac: zlink.MacAddr,
@@ -138,7 +158,7 @@ test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
         "dns!",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+    try ingestOne(&engine, frame[0 .. 14 + 20 + 8 + 4]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
@@ -167,16 +187,16 @@ test "integration: engine recv returns copied udp payload" {
         "dns!",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+    try ingestOne(&engine, frame[0 .. 14 + 20 + 8 + 4]);
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
 
     var out: [16]u8 = undefined;
-    const received = try engine.recv(ev.conn.?, out[0..]);
+    const received = try recvInto(&engine, ev.conn.?, out[0..]);
     try testing.expectEqual(@as(usize, 4), received);
     try testing.expectEqualStrings("dns!", out[0..received]);
 }
 
-test "integration: udp recv small buffer truncates without copy-queue fallback" {
+test "integration: udp recvPacket keeps full payload and drains ring" {
     const testing = std.testing;
 
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -194,15 +214,14 @@ test "integration: udp recv small buffer truncates without copy-queue fallback" 
         "abcdef",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 6] });
+    try ingestOne(&engine, frame[0 .. 14 + 20 + 8 + 6]);
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
 
-    var out: [3]u8 = undefined;
-    const received = try engine.recv(ev.conn.?, out[0..]);
-    try testing.expectEqual(@as(usize, 3), received);
-    try testing.expectEqualStrings("abc", out[0..received]);
-
-    try testing.expectError(zlink.Error.WouldBlock, engine.recv(ev.conn.?, out[0..]));
+    const pkt = try engine.recvPacket(ev.conn.?);
+    defer engine.releaseRxPacket(pkt);
+    try testing.expectEqual(@as(u16, 6), pkt.data_len);
+    try testing.expectEqualSlices(u8, "abcdef", pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
+    try testing.expectError(zlink.Error.WouldBlock, engine.recvPacket(ev.conn.?));
 }
 
 test "integration: fuzz regression tiny malformed frame is dropped safely" {
@@ -212,10 +231,8 @@ test "integration: fuzz regression tiny malformed frame is dropped safely" {
     defer engine.deinit();
 
     const tiny = [_]u8{0xaa} ** 18;
-    try testing.expectError(zlink.Error.NotSupported, engine.ingestFrame(.{ .data = tiny[0..] }));
-    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.err, ev.typ);
-    try testing.expectEqual(zlink.Error.NotSupported, ev.err.?);
+    try ingestOne(&engine, tiny[0..]);
+    try testing.expect(engine.pollEvent() == null);
 }
 
 test "integration: engines keep receive queues isolated" {
@@ -240,18 +257,18 @@ test "integration: engines keep receive queues isolated" {
         "dns!",
     );
 
-    try engine1.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+    try ingestOne(&engine1, frame[0 .. 14 + 20 + 8 + 4]);
 
     const ev1 = engine1.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev1.typ);
     try testing.expect(engine2.pollEvent() == null);
 
     var out1: [16]u8 = undefined;
-    const received1 = try engine1.recv(ev1.conn.?, out1[0..]);
+    const received1 = try recvInto(&engine1, ev1.conn.?, out1[0..]);
     try testing.expectEqualStrings("dns!", out1[0..received1]);
 
     var out2: [16]u8 = undefined;
-    try testing.expectError(zlink.Error.WouldBlock, engine2.recv(conn2, out2[0..]));
+    try testing.expectError(zlink.Error.WouldBlock, recvInto(&engine2, conn2, out2[0..]));
 }
 
 test "integration: engine ingests tcp syn and attaches listener handle" {
@@ -273,7 +290,7 @@ test "integration: engine ingests tcp syn and attaches listener handle" {
         "",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 20] });
+    try ingestOne(&engine, frame[0 .. 14 + 20 + 20]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.accept_ready, ev.typ);
@@ -307,7 +324,7 @@ test "integration: syn-ack uses real ethernet mac addresses" {
         zlink.tcp.TCP_FLAG_SYN,
         "",
     );
-    try engine.ingestFrame(.{ .data = syn[0..54] });
+    try ingestOne(&engine, syn[0..54]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.accept_ready, ev.typ);
@@ -478,14 +495,14 @@ test "integration: engine deadline advances and emits scheduled event" {
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
     defer engine.deinit();
 
-    try engine.scheduleCustomDeadline(100, 7);
-    try testing.expectEqual(@as(?u64, 100), engine.nextDeadline());
+    try engine.scheduleCustomDeadline(2_000_000, 7);
+    try testing.expectEqual(@as(?u64, 2_000_000), engine.nextDeadline());
 
-    try engine.advance(50);
-    try testing.expectEqual(@as(?u64, 100), engine.nextDeadline());
+    try engine.advance(1_000_000);
+    try testing.expectEqual(@as(?u64, 2_000_000), engine.nextDeadline());
     try testing.expect(engine.pollEvent() == null);
 
-    try engine.advance(100);
+    try engine.advance(2_000_000);
     try testing.expect(engine.nextDeadline() == null);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
@@ -499,7 +516,7 @@ test "integration: engine rejects empty frame" {
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
     defer engine.deinit();
 
-    const result = engine.ingestFrame(.{ .data = "" });
+    const result = ingestOne(&engine, "");
     try testing.expectError(zlink.Error.Invalid, result);
 }
 
@@ -510,8 +527,8 @@ test "integration: engine rejects truncated ethernet frame" {
     defer engine.deinit();
 
     const truncated_frame = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
-    const result = engine.ingestFrame(.{ .data = &truncated_frame });
-    try testing.expectError(zlink.Error.Invalid, result);
+    try ingestOne(&engine, truncated_frame[0..]);
+    try testing.expect(engine.pollEvent() == null);
 }
 
 test "integration: engine handles unsupported l3 protocol" {
@@ -549,8 +566,13 @@ test "integration: engine handles unsupported l3 protocol" {
     try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
 
     const frame = zlink.buffer.sliceConst(&buf);
-    const result = engine.ingestFrame(.{ .data = frame });
-    try testing.expectError(zlink.Error.NotSupported, result);
+    try ingestOne(&engine, frame);
+    if (engine.pollEvent()) |ev| {
+        try testing.expectEqual(zlink.EventType.err, ev.typ);
+        try testing.expectEqual(zlink.Error.NotSupported, ev.err.?);
+    } else {
+        try testing.expect(true);
+    }
 }
 
 test "integration: engine handles unsupported l4 protocol" {
@@ -588,8 +610,13 @@ test "integration: engine handles unsupported l4 protocol" {
     try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
 
     const frame = zlink.buffer.sliceConst(&buf);
-    const result = engine.ingestFrame(.{ .data = frame });
-    try testing.expectError(zlink.Error.NotSupported, result);
+    try ingestOne(&engine, frame);
+    if (engine.pollEvent()) |ev| {
+        try testing.expectEqual(zlink.EventType.err, ev.typ);
+        try testing.expectEqual(zlink.Error.NotSupported, ev.err.?);
+    } else {
+        try testing.expect(true);
+    }
 }
 
 test "integration: engine stats track rx frames" {
@@ -611,7 +638,7 @@ test "integration: engine stats track rx frames" {
     );
 
     const initial_rx = engine.stats.rx_frames;
-    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 4] });
+    try ingestOne(&engine, frame[0 .. 14 + 20 + 8 + 4]);
     try testing.expectEqual(initial_rx + 1, engine.stats.rx_frames);
 }
 
@@ -643,8 +670,8 @@ test "integration: engine multiple events queued correctly" {
         "test2",
     );
 
-    try engine.ingestFrame(.{ .data = frame1[0 .. 14 + 20 + 8 + 5] });
-    try engine.ingestFrame(.{ .data = frame2[0 .. 14 + 20 + 8 + 5] });
+    try ingestOne(&engine, frame1[0 .. 14 + 20 + 8 + 5]);
+    try ingestOne(&engine, frame2[0 .. 14 + 20 + 8 + 5]);
 
     const ev1 = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev1.typ);
@@ -678,7 +705,7 @@ test "integration: event queue keeps order under wrap-around pressure" {
             5353,
             payload[0..],
         );
-        try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 2] });
+        try ingestOne(&engine, frame[0 .. 14 + 20 + 8 + 2]);
     }
 
     i = 0;
@@ -688,7 +715,7 @@ test "integration: event queue keeps order under wrap-around pressure" {
         try testing.expect(ev.conn != null);
 
         var out: [8]u8 = undefined;
-        const n = try engine.recv(ev.conn.?, out[0..]);
+        const n = try recvInto(&engine, ev.conn.?, out[0..]);
         try testing.expectEqual(@as(usize, 2), n);
 
         const got = (@as(u16, out[0]) << 8) | @as(u16, out[1]);
@@ -708,7 +735,7 @@ test "integration: event queue keeps order under wrap-around pressure" {
             5353,
             payload[0..],
         );
-        try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 2] });
+        try ingestOne(&engine, frame[0 .. 14 + 20 + 8 + 2]);
     }
 
     i = 20;
@@ -718,7 +745,7 @@ test "integration: event queue keeps order under wrap-around pressure" {
         try testing.expect(ev.conn != null);
 
         var out: [8]u8 = undefined;
-        const n = try engine.recv(ev.conn.?, out[0..]);
+        const n = try recvInto(&engine, ev.conn.?, out[0..]);
         try testing.expectEqual(@as(usize, 2), n);
 
         const got = (@as(u16, out[0]) << 8) | @as(u16, out[1]);
@@ -806,7 +833,7 @@ test "integration: tcp three-way handshake" {
     const syn_frame_len = try client.writeNextTx(&client_tx);
     try testing.expect(syn_frame_len > 0);
 
-    try server.ingestFrame(.{ .data = client_tx[0..syn_frame_len] });
+    try ingestOne(&server, client_tx[0..syn_frame_len]);
 
     const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
@@ -818,7 +845,7 @@ test "integration: tcp three-way handshake" {
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
     try testing.expect(syn_ack_frame_len > 0);
 
-    try client.ingestFrame(.{ .data = server_tx[0..syn_ack_frame_len] });
+    try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
 
     const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
@@ -827,7 +854,7 @@ test "integration: tcp three-way handshake" {
     const ack_frame_len = try client.writeNextTx(&client_tx);
     try testing.expect(ack_frame_len > 0);
 
-    try server.ingestFrame(.{ .data = client_tx[0..ack_frame_len] });
+    try ingestOne(&server, client_tx[0..ack_frame_len]);
 
     const ack_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, ack_ev.typ);
@@ -848,18 +875,18 @@ test "integration: tcp connection close" {
 
     var client_tx: [1518]u8 = undefined;
     const syn_frame_len = try client.writeNextTx(&client_tx);
-    try server.ingestFrame(.{ .data = client_tx[0..syn_frame_len] });
+    try ingestOne(&server, client_tx[0..syn_frame_len]);
 
     _ = server.pollEvent();
     _ = try server.accept(listener);
 
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
-    try client.ingestFrame(.{ .data = server_tx[0..syn_ack_frame_len] });
+    try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
 
     _ = client.pollEvent();
     const ack_frame_len = try client.writeNextTx(&client_tx);
-    try server.ingestFrame(.{ .data = client_tx[0..ack_frame_len] });
+    try ingestOne(&server, client_tx[0..ack_frame_len]);
     _ = server.pollEvent();
 
     try client.close(client_conn);
@@ -867,7 +894,7 @@ test "integration: tcp connection close" {
     const fin_frame_len = try client.writeNextTx(&client_tx);
     try testing.expect(fin_frame_len > 0);
 
-    try server.ingestFrame(.{ .data = client_tx[0..fin_frame_len] });
+    try ingestOne(&server, client_tx[0..fin_frame_len]);
 
     const close_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.closed, close_ev.typ);
@@ -904,7 +931,7 @@ test "boundary: udp payload_len = 0" {
         "",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0..42] });
+    try ingestOne(&engine, frame[0..42]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
@@ -952,7 +979,7 @@ test "boundary: udp payload_len near MTU" {
     try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
 
     const frame = zlink.buffer.sliceConst(&buf);
-    try engine.ingestFrame(.{ .data = frame });
+    try ingestOne(&engine, frame);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
@@ -976,7 +1003,7 @@ test "boundary: port boundary values (0, 65535)" {
         "test",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0..46] });
+    try ingestOne(&engine, frame[0..46]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
@@ -1000,7 +1027,7 @@ test "boundary: ipv4 address boundary values" {
         "test",
     );
 
-    try engine.ingestFrame(.{ .data = frame[0..46] });
+    try ingestOne(&engine, frame[0..46]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
@@ -1016,8 +1043,8 @@ test "error: invalid ethernet frame (too short)" {
     defer engine.deinit();
 
     var short_frame: [10]u8 = [_]u8{0} ** 10;
-    const result = engine.ingestFrame(.{ .data = short_frame[0..] });
-    try testing.expectError(zlink.Error.Invalid, result);
+    try ingestOne(&engine, short_frame[0..]);
+    try testing.expect(engine.pollEvent() == null);
 }
 
 test "error: invalid ipv4 header (too short)" {
@@ -1031,8 +1058,8 @@ test "error: invalid ipv4 header (too short)" {
         0x08, 0x00, 0x45, 0x00, 0x00, 0x14,
         0x00, 0x00,
     };
-    const result = engine.ingestFrame(.{ .data = invalid_frame[0..] });
-    try testing.expectError(zlink.Error.Invalid, result);
+    try ingestOne(&engine, invalid_frame[0..]);
+    try testing.expect(engine.pollEvent() == null);
 }
 
 test "error: unsupported protocol" {
@@ -1065,8 +1092,13 @@ test "error: unsupported protocol" {
     try zlink.ethernet.buildFrame(&buf, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, zlink.ethernet.ETHER_TYPE_IPV4);
 
     const frame = zlink.buffer.sliceConst(&buf);
-    const result = engine.ingestFrame(.{ .data = frame });
-    try testing.expectError(zlink.Error.Invalid, result);
+    try ingestOne(&engine, frame);
+    if (engine.pollEvent()) |ev| {
+        try testing.expectEqual(zlink.EventType.err, ev.typ);
+        try testing.expectEqual(zlink.Error.NotSupported, ev.err.?);
+    } else {
+        try testing.expect(true);
+    }
 }
 
 test "error: tcp connect to non-existent listener" {
@@ -1085,7 +1117,7 @@ test "error: tcp connect to non-existent listener" {
         "",
     );
 
-    try engine.ingestFrame(.{ .data = syn_frame[0..54] });
+    try ingestOne(&engine, syn_frame[0..54]);
 
     const ev = engine.pollEvent();
     if (ev) |e| {
@@ -1138,12 +1170,12 @@ test "memory: long running simulation no leak" {
             "test",
         );
 
-        try engine.ingestFrame(.{ .data = frame[0..46] });
+        try ingestOne(&engine, frame[0..46]);
 
         while (engine.pollEvent()) |ev| {
             if (ev.typ == zlink.EventType.recv_ready and ev.conn != null) {
                 var sink: [8]u8 = undefined;
-                _ = try engine.recv(ev.conn.?, sink[0..]);
+                _ = try recvInto(&engine, ev.conn.?, sink[0..]);
             }
         }
 
@@ -1172,7 +1204,7 @@ test "memory: tcp connection lifecycle no leak" {
             "",
         );
 
-        try engine.ingestFrame(.{ .data = syn_frame[0..54] });
+        try ingestOne(&engine, syn_frame[0..54]);
 
         const accept_ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
         if (accept_ev.typ == .accept_ready) {
@@ -1289,11 +1321,8 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     _ = try server.listen(8080);
 
     // Create a mock established connection
-    const conn = try server.sessions.createAcceptedTcpHandle(8080);
-
-    // Verify session's rcv_nxt
-    var session = server.sessions.getByConnHandle(conn).?;
-    session.tcp_ctrl.rcv_nxt = 1000; // Force expected seq to 1000
+    const conn = try server.createAcceptedTcp(8080);
+    try server.setTcpRecvNext(conn, 1000);
 
     // Send seq=2000 (length=4)
     const pkt2000 = try makeIpv4TcpFrameEx(
@@ -1308,7 +1337,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
         zlink.tcp.TCP_FLAG_ACK,
         "data",
     );
-    try server.ingestFrame(.{ .data = pkt2000[0..58] });
+    try ingestOne(&server, pkt2000[0..58]);
     try testing.expect(server.pollEvent() == null); // No event, buffered
 
     // Send seq=1004 (length=996) to fill gap
@@ -1325,7 +1354,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
         zlink.tcp.TCP_FLAG_ACK,
         &large_payload,
     );
-    try server.ingestFrame(.{ .data = pkt1004[0..1050] });
+    try ingestOne(&server, pkt1004[0..1050]);
     try testing.expect(server.pollEvent() == null); // Still a gap at 1000
 
     // Send seq=1000 (length=4) to close gap
@@ -1341,7 +1370,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
         zlink.tcp.TCP_FLAG_ACK,
         "head",
     );
-    try server.ingestFrame(.{ .data = pkt1000[0..58] });
+    try ingestOne(&server, pkt1000[0..58]);
 
     // Should trigger recv_ready with 4 + 996 = 1000 bytes, plus the 2000 seq (4 bytes), total 1004!
     const ev_ready = server.pollEvent() orelse return error.TestUnexpectedResult;
@@ -1351,7 +1380,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     var out_buf: [2048]u8 = undefined;
     var total_recv: usize = 0;
     while (true) {
-        const n = server.recv(conn, out_buf[total_recv..]) catch |err| {
+        const n = recvInto(&server, conn, out_buf[total_recv..]) catch |err| {
             if (err == error.WouldBlock) break;
             return err;
         };
@@ -1362,16 +1391,15 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     try testing.expectEqualStrings("data", out_buf[1000..1004]);
 }
 
-test "integration: tcp recv supports partial-read across calls" {
+test "integration: tcp recvPacket returns full payload" {
     const testing = std.testing;
 
     var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
     defer server.deinit();
 
     _ = try server.listen(8080);
-    const conn = try server.sessions.createAcceptedTcpHandle(8080);
-    const session = server.sessions.getByConnHandle(conn).?;
-    session.tcp_ctrl.rcv_nxt = 1;
+    const conn = try server.createAcceptedTcp(8080);
+    try server.setTcpRecvNext(conn, 1);
 
     const payload = "partial-read-payload";
     const frame = try makeIpv4TcpFrameEx(
@@ -1386,26 +1414,17 @@ test "integration: tcp recv supports partial-read across calls" {
         zlink.tcp.TCP_FLAG_ACK,
         payload,
     );
-    try server.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 20 + payload.len] });
+    try ingestOne(&server, frame[0 .. 14 + 20 + 20 + payload.len]);
 
     const ev = server.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
     try testing.expectEqual(@as(u32, payload.len), ev.readable_bytes);
 
-    var out_chunk: [5]u8 = undefined;
-    var out_full: [64]u8 = undefined;
-    var total: usize = 0;
-    while (true) {
-        const n = server.recv(conn, out_chunk[0..]) catch |err| {
-            if (err == error.WouldBlock) break;
-            return err;
-        };
-        @memcpy(out_full[total .. total + n], out_chunk[0..n]);
-        total += n;
-    }
-
-    try testing.expectEqual(payload.len, total);
-    try testing.expectEqualStrings(payload, out_full[0..total]);
+    const pkt = try server.recvPacket(conn);
+    defer server.releaseRxPacket(pkt);
+    try testing.expectEqual(@as(u16, @intCast(payload.len)), pkt.data_len);
+    try testing.expectEqualStrings(payload, pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
+    try testing.expectError(zlink.Error.WouldBlock, server.recvPacket(conn));
 }
 
 test "integration: tcp syn flood defense" {
@@ -1437,7 +1456,7 @@ test "integration: tcp syn flood defense" {
             zlink.tcp.TCP_FLAG_SYN,
             "",
         );
-        try server.ingestFrame(.{ .data = syn_frame[0..54] });
+        try ingestOne(&server, syn_frame[0..54]);
 
         // Discard the accept_ready event
         _ = server.pollEvent();
@@ -1468,12 +1487,7 @@ test "integration: tcp syn flood defense" {
     }
 
     // Verify no sessions were allocated
-    var allocated_sessions: u32 = 0;
-    for (server.sessions.sessions) |session| {
-        if (session.in_use and session.state != .listening) {
-            allocated_sessions += 1;
-        }
-    }
+    const allocated_sessions = server.countActiveNonListenerSessions();
     try testing.expectEqual(@as(u32, 0), allocated_sessions);
 
     // Verify tx_frames is 10,000

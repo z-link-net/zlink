@@ -40,6 +40,13 @@ pub const PacketBuf = struct {
     }
 };
 
+pub const OL_RX_CSUM_OK: u64 = 1 << 0;
+pub const OL_TX_CSUM: u64 = 1 << 1;
+pub const OL_TX_TSO: u64 = 1 << 2;
+
+pub const OL_META_TCP_PAYLOAD_LEN_SHIFT: u6 = 16;
+pub const OL_META_TCP_PAYLOAD_LEN_MASK: u64 = @as(u64, 0xFFFF) << OL_META_TCP_PAYLOAD_LEN_SHIFT;
+
 // 兼容别名
 pub const Buffer = PacketBuf;
 
@@ -89,6 +96,15 @@ pub fn append(buf: *Buffer, data: []const u8) core.Error!void {
 pub fn clear(buf: *Buffer) void {
     buf.data_off = buf.buf_len;
     buf.data_len = 0;
+}
+
+pub fn setTcpPayloadLenFlag(buf: *Buffer, payload_len: u16) void {
+    buf.ol_flags &= ~OL_META_TCP_PAYLOAD_LEN_MASK;
+    buf.ol_flags |= (@as(u64, payload_len) << OL_META_TCP_PAYLOAD_LEN_SHIFT);
+}
+
+pub fn getTcpPayloadLenFlag(buf: *const Buffer) u16 {
+    return @intCast((buf.ol_flags & OL_META_TCP_PAYLOAD_LEN_MASK) >> OL_META_TCP_PAYLOAD_LEN_SHIFT);
 }
 
 /// 复制数据到缓冲区
@@ -185,4 +201,32 @@ test "buffer copy and slice" {
     try copyFrom(&buf, "test data");
     try testing.expectEqual(@as(u16, 9), buf.data_len);
     try testing.expectEqualSlices(u8, "test data", slice(&buf));
+}
+
+test "buffer ol_flags keeps offload and tcp payload metadata separated" {
+    const testing = @import("std").testing;
+
+    var data: [64]u8 = undefined;
+    var buf = Buffer{
+        .buf_addr = &data,
+        .data_off = 64,
+        .data_len = 0,
+        .buf_len = 64,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+
+    buf.ol_flags = OL_RX_CSUM_OK | OL_TX_CSUM | OL_TX_TSO;
+    setTcpPayloadLenFlag(&buf, 1460);
+
+    try testing.expectEqual(@as(u16, 1460), getTcpPayloadLenFlag(&buf));
+    try testing.expect((buf.ol_flags & OL_RX_CSUM_OK) != 0);
+    try testing.expect((buf.ol_flags & OL_TX_CSUM) != 0);
+    try testing.expect((buf.ol_flags & OL_TX_TSO) != 0);
 }

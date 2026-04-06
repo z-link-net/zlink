@@ -485,7 +485,7 @@ pub const SessionTable = struct {
         session.addr_family = .ipv4;
         session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .established;
-        session.tcp_state = .established;
+        session.tcp_state = .syn_received;
         session.tcp_ctrl = .{};
         session.in_use = true;
 

@@ -1218,6 +1218,24 @@ pub const Engine = struct {
                     session.tcp_state = .established;
                 }
 
+                if (session.tcp_state == .syn_received and (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+                    session.tcp_state = .established;
+                }
+
+                if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0) {
+                    if (session.tcp_state == .established) {
+                        session.tcp_state = .close_wait;
+                    } else if (session.tcp_state == .fin_wait_1) {
+                        if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+                            session.tcp_state = .time_wait;
+                        } else {
+                            session.tcp_state = .closing;
+                        }
+                    } else if (session.tcp_state == .fin_wait_2) {
+                        session.tcp_state = .time_wait;
+                    }
+                }
+
                 if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
                     const tcp_rtx = @import("../tcp/tcp_rtx.zig");
                     const prev_snd_una = session.tcp_ctrl.snd_una;

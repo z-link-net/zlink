@@ -62,6 +62,13 @@ pub const buffer = @import("mem/buffer.zig");
 pub const timer = @import("timer/timer.zig");
 
 /// ═══════════════════════════════════════════════════════════
+/// 会话类型 (STABLE)
+/// Session types
+/// ═══════════════════════════════════════════════════════════
+pub const session_types = @import("session/types.zig");
+pub const TcpState = @import("tcp/state.zig").State;
+
+/// ═══════════════════════════════════════════════════════════
 /// 验证模块 (STABLE)
 /// 输入验证功能
 /// ═══════════════════════════════════════════════════════════

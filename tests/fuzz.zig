@@ -14,13 +14,14 @@ export fn LLVMFuzzerInitialize(argc: *c_int, argv: ***u8) c_int {
 
     // 分配并初始化全局的 engine
     engine_instance = zlink.Engine.init(allocator, zlink.defaultConfig()) catch return -1;
-    
+
     // 初始化一些基础状态以增加覆盖率
     if (engine_instance) |engine| {
         _ = engine.listen(80) catch {};
+        _ = engine.connect(0xC0A80102, 443) catch {}; // SYN_SENT 状态
         _ = engine.openUdp(53) catch {};
     }
-    
+
     return 0;
 }
 
@@ -64,6 +65,10 @@ export fn LLVMFuzzerTestOneInput(data: [*]const u8, size: usize) c_int {
                 2 => {
                     const conn = zlink.ConnHandle{ .slot = data[15] % 1024, .generation = 1 };
                     engine.abort(conn) catch {};
+                },
+                3 => {
+                    const conn = zlink.ConnHandle{ .slot = data[15] % 1024, .generation = 1 };
+                    _ = engine.send(conn, data[16..size]) catch {};
                 },
                 else => {},
             }

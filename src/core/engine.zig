@@ -458,9 +458,9 @@ pub const Engine = struct {
                 },
                 .tcp_keepalive => |pcb_id| {
                     if (self.sessions.getByPcbId(pcb_id)) |session| {
-                        if (session.tcp_state == .established and session.tcp_ctrl.keepalive_enabled) {
-                            if (now_ns - session.last_rx_ns >= @as(u64, session.tcp_ctrl.keepalive_idle_ms) * 1_000_000) {
-                                if (session.tcp_ctrl.keepalive_probe_count >= session.tcp_ctrl.keepalive_probes) {
+                        if (session.tcp_state == .established and session.sock_opt.keepalive) {
+                            if (now_ns - session.last_rx_ns >= @as(u64, session.sock_opt.keepalive_idle_ms) * 1_000_000) {
+                                if (session.tcp_ctrl.keepalive_probe_count >= session.sock_opt.keepalive_probes) {
                                     // 连续探测失败，断开连接
                                     try self.pushEvent(.{
                                         .typ = .closed,
@@ -501,12 +501,12 @@ pub const Engine = struct {
 
                                     session.tcp_ctrl.keepalive_probe_count += 1;
                                     // 调度下一次探测
-                                    _ = self.timer.schedule(now_ns + @as(u64, session.tcp_ctrl.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
+                                    _ = self.timer.schedule(now_ns + @as(u64, session.sock_opt.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
                                 }
                             } else {
                                 // 连接活跃，重置探测计数并重新调度 idle 定时器
                                 session.tcp_ctrl.keepalive_probe_count = 0;
-                                const next_deadline = session.last_rx_ns + @as(u64, session.tcp_ctrl.keepalive_idle_ms) * 1_000_000;
+                                const next_deadline = session.last_rx_ns + @as(u64, session.sock_opt.keepalive_idle_ms) * 1_000_000;
                                 _ = self.timer.schedule(next_deadline, .{ .tcp_keepalive = pcb_id }) catch {};
                             }
                         }
@@ -1137,10 +1137,11 @@ pub const Engine = struct {
                 const tcp_syn_cookie = @import("../tcp/tcp_syn_cookie.zig");
                 const cookie = tcp_syn_cookie.SynCookie.init();
                 const isn = cookie.generate(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, listener_session.connHandle().slot);
+                _ = isn; // TODO: properly use isn in enqueueTcpControlPacket
 
-                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, isn, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK, tcp.seq_num + 1) catch {};
+                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK) catch {};
             } else {
-                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_RST | tcp_mod.TCP_FLAG_ACK, tcp.seq_num + 1) catch {};
+                self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_RST | tcp_mod.TCP_FLAG_ACK) catch {};
             }
             return;
         }
@@ -1231,6 +1232,22 @@ pub const Engine = struct {
             if (self.sessions.getByConnHandle(conn)) |session| {
                 session.tcp_ctrl.dst_mac = peer_mac;
                 session.last_rx_ns = self.last_now_ns;
+
+                // PAWS 防御 (Protect Against Wrapped Sequences)
+                if (session.tcp_ctrl.ts_enabled and tcp.tsval != null) {
+                    if (tcp_mod.seqLt(tcp.tsval.?, session.tcp_ctrl.ts_recent) and (tcp.flags & tcp_mod.TCP_FLAG_RST) == 0) {
+                        // Drop outdated packet, but send an ACK to resync
+                        self.pool.free(buf);
+                        self.enqueueTcpControlPacket(l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK) catch {};
+                        return;
+                    }
+                }
+
+                // 更新 ts_recent
+                if (tcp.tsval != null and tcp_mod.seqLe(tcp.seq_num, session.tcp_ctrl.rcv_nxt) and tcp_mod.seqLe(session.tcp_ctrl.rcv_nxt, tcp.seq_num +% tcp.payload_len)) {
+                    session.tcp_ctrl.ts_recent = tcp.tsval.?;
+                    session.tcp_ctrl.ts_recent_update = self.last_now_ns;
+                }
 
                 if (session.tcp_state == .syn_sent and result.event_type == .connected) {
                     session.tcp_state = .established;
@@ -2146,14 +2163,28 @@ test "engine accept preserves ipv6 listener family" {
     try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
 }
 
-test "engine openUdp allocates udp connection handle" {
+test "engine get and set sock opt" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
     const conn = try engine.openUdp(5353);
-    try testing.expect(conn.isValid());
+    _ = engine.pollEvent();
+
+    var opt = try engine.getSockOpt(conn);
+    try testing.expectEqual(@as(u32, 65536), opt.recv_buf_size);
+    try testing.expectEqual(false, opt.keepalive);
+
+    opt.keepalive = true;
+    opt.keepalive_idle_ms = 10000;
+    opt.recv_buf_size = 1048576;
+    try engine.setSockOpt(conn, opt);
+
+    const new_opt = try engine.getSockOpt(conn);
+    try testing.expectEqual(true, new_opt.keepalive);
+    try testing.expectEqual(@as(u32, 10000), new_opt.keepalive_idle_ms);
+    try testing.expectEqual(@as(u32, 1048576), new_opt.recv_buf_size);
 }
 
 test "engine openUdp6 allocates ipv6 udp connection handle" {

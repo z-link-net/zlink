@@ -67,12 +67,13 @@ pub const TcpSession = struct {
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     recv_sack_blocks_len: u8 = 0,
 
-    // Keepalive 相关
-    keepalive_enabled: bool = false,
-    keepalive_idle_ms: u32 = 7200000, // 默认 2 小时
-    keepalive_intvl_ms: u32 = 75000,  // 默认 75 秒
-    keepalive_probes: u8 = 9,         // 默认 9 次
+    // Keepalive 内部状态
     keepalive_probe_count: u8 = 0,
+
+    // TCP Timestamp 相关 (PAWS 和精确 RTT)
+    ts_enabled: bool = false,
+    ts_recent: u32 = 0,
+    ts_recent_update: u64 = 0,
 
     // Fast Path 路由缓存
     dst_mac: [6]u8 = [_]u8{0} ** 6,
@@ -103,6 +104,10 @@ pub const Session = struct {
     tcp_ctrl: TcpSession = .{},
     /// 是否在使用
     in_use: bool,
+    /// 用户配置的套接字选项
+    sock_opt: types.SockOpt = .{},
+    /// 最后收到合法包的纳秒时间戳 (用于 keepalive 等超时计算)
+    last_rx_ns: u64 = 0,
     /// 下一个条目 (精确 5-tuple 哈希冲突链)
     next: ?u32,
     /// 下一个监听器条目 (泛型 3-tuple 哈希冲突链)

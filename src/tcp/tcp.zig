@@ -84,6 +84,8 @@ pub const TcpView = struct {
     sack_permitted: bool = false,
     sack_blocks: [4]SackBlock = [_]SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     sack_blocks_len: u8 = 0,
+    tsval: ?u32 = null,
+    tsecr: ?u32 = null,
 };
 
 /// 选项类型常量
@@ -94,6 +96,16 @@ pub const OPT_WSCALE: u8 = 3;
 pub const OPT_SACK_PERM: u8 = 4;
 pub const OPT_SACK: u8 = 5;
 pub const OPT_TIMESTAMP: u8 = 8;
+
+/// 判断序列号 a 是否在序列号 b 之前 (考虑到 32 位绕回)
+pub inline fn seqLt(a: u32, b: u32) bool {
+    return (a -% b) & 0x8000_0000 != 0;
+}
+
+/// 判断序列号 a 是否在序列号 b 之前或相等
+pub inline fn seqLe(a: u32, b: u32) bool {
+    return a == b or seqLt(a, b);
+}
 
 /// 解析TCP选项
 fn parseOptions(view: *TcpView) void {
@@ -131,6 +143,12 @@ fn parseOptions(view: *TcpView) void {
                     view.sack_blocks[b].right = std.mem.readInt(u32, opts[offset + 4 .. offset + 8], .big);
                 }
                 view.sack_blocks_len = parse_blocks;
+            },
+            OPT_TIMESTAMP => {
+                if (len == 10) {
+                    view.tsval = std.mem.readInt(u32, opts[i + 2 .. i + 6], .big);
+                    view.tsecr = std.mem.readInt(u32, opts[i + 6 .. i + 10], .big);
+                }
             },
             else => {}, // ignore
         }

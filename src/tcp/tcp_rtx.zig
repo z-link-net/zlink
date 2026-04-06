@@ -71,9 +71,9 @@ fn isSacked(session: *table_mod.TcpSession, seq: u32, len: u32) bool {
     var i: usize = 0;
     while (i < session.recv_sack_blocks_len) : (i += 1) {
         const block = session.recv_sack_blocks[i];
-        // 简化版判断：如果该报文完全被某个 SACK 块包含，则认为已 SACK。
-        // 注意：实际生产级需考虑 seq 溢出环绕，这里采用 32 位无符号减法判定
-        if (seq -% block.left <= block.right -% block.left and (seq +% len) -% block.left <= block.right -% block.left) {
+        // U1-1: 处理 32 位序列号绕回，使用 tcp_mod.seqLe 判断
+        const tcp_mod = @import("tcp.zig");
+        if (tcp_mod.seqLe(block.left, seq) and tcp_mod.seqLe(seq +% len, block.right)) {
             return true;
         }
     }

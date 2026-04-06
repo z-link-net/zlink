@@ -283,6 +283,14 @@ pub const SockOpt = struct {
     reuse_addr: bool = false,
     /// 是否启用SO_REUSEPORT
     reuse_port: bool = false,
+    /// Keepalive 选项：是否开启保活探测
+    keepalive: bool = false,
+    /// Keepalive 选项：空闲触发时间(毫秒)
+    keepalive_idle_ms: u32 = 7200000, // 默认 2 小时
+    /// Keepalive 选项：探测间隔(毫秒)
+    keepalive_intvl_ms: u32 = 75000, // 默认 75 秒
+    /// Keepalive 选项：最大探测次数
+    keepalive_probes: u8 = 9, // 默认 9 次
 };
 
 /// 计算会话键的哈希值

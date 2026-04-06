@@ -61,31 +61,52 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
         }
     } else if (ack == session.last_ack) {
         session.dup_ack_cnt +|= 1;
-        // 如果收到连续 3 个相同的 ACK，触发快速重传
-        if (session.dup_ack_cnt == 3) _ = fastRetransmit(session, pool);
     }
 
     return rtt_ns;
 }
 
-/// 快速重传 rtx_list 头部的第一个报文
-fn fastRetransmit(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*buffer_mod.PacketBuf {
-    _ = pool;
-    if (session.rtx_list) |head| {
-        return head;
+fn isSacked(session: *table_mod.TcpSession, seq: u32, len: u32) bool {
+    if (session.recv_sack_blocks_len == 0) return false;
+    var i: usize = 0;
+    while (i < session.recv_sack_blocks_len) : (i += 1) {
+        const block = session.recv_sack_blocks[i];
+        // 简化版判断：如果该报文完全被某个 SACK 块包含，则认为已 SACK。
+        // 注意：实际生产级需考虑 seq 溢出环绕，这里采用 32 位无符号减法判定
+        if (seq -% block.left <= block.right -% block.left and (seq +% len) -% block.left <= block.right -% block.left) {
+            return true;
+        }
     }
-    return null;
+    return false;
 }
 
+/// 根据 DupACK 或 SACK 信息，决定是否需要快速重传
 pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, now_ns: u64) ?*buffer_mod.PacketBuf {
-    if (ack > session.snd_una) {
-        _ = ackRtx(session, ack, pool, now_ns);
-        return null;
+    _ = ack;
+    _ = now_ns;
+
+    // SACK 恢复机制：如果允许 SACK 并且收到了 SACK 块，遍历 rtx_list，
+    // 找到第一个未被 SACK 的报文进行重传。
+    if (session.sack_permitted and session.recv_sack_blocks_len > 0) {
+        var curr_opt = session.rtx_list;
+        while (curr_opt) |curr| {
+            const flagged_len = buffer_mod.getTcpPayloadLenFlag(curr);
+            const payload_len: u32 = if (flagged_len != 0) flagged_len else curr.data_len;
+            if (!isSacked(session, curr.seq, payload_len)) {
+                // 这个包未被 SACK 确认，且前面的包已经被 ACK，大概率是丢了
+                pool.ref(curr);
+                return curr;
+            }
+            curr_opt = curr.next;
+        }
     }
 
-    if (ack == session.last_ack) {
-        session.dup_ack_cnt +|= 1;
-        if (session.dup_ack_cnt == 3) return fastRetransmit(session, pool);
+    // 传统的 3 DupACK 快速重传
+    if (session.dup_ack_cnt == 3) {
+        if (session.rtx_list) |head| {
+            pool.ref(head);
+            return head;
+        }
     }
 
     return null;
@@ -106,13 +127,19 @@ test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
     pkt.seq = 1000;
     pkt.data_len = 60;
     buffer_mod.setTcpPayloadLenFlag(pkt, 4);
-    enqueueRtx(&session, pkt, 1000, &pool);
+    enqueueRtx(&session, pkt, 1000, &pool, 0);
 
-    try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
-    try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
-    const rtx_pkt = maybeFastRetransmit(&session, 1000, &pool);
+    _ = ackRtx(&session, 1000, &pool, 0);
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool, 0) == null);
+
+    _ = ackRtx(&session, 1000, &pool, 0);
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool, 0) == null);
+
+    _ = ackRtx(&session, 1000, &pool, 0);
+    const rtx_pkt = maybeFastRetransmit(&session, 1000, &pool, 0);
     try testing.expect(rtx_pkt != null);
     try testing.expectEqual(@as(u32, 1000), rtx_pkt.?.seq);
+    pool.free(rtx_pkt.?);
 
     session.rtx_list = null;
     pool.free(pkt);
@@ -129,8 +156,54 @@ test "rtx dup ack counter saturates without overflow panic" {
         .dup_ack_cnt = std.math.maxInt(u8),
     };
 
-    try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
+    _ = ackRtx(&session, 1000, &pool, 0);
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool, 0) == null);
     try testing.expectEqual(std.math.maxInt(u8), session.dup_ack_cnt);
+}
+
+test "rtx sack fast retransmit" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{
+        .snd_una = 1000,
+        .snd_nxt = 1040,
+        .last_ack = 1000,
+        .sack_permitted = true,
+        .recv_sack_blocks_len = 1,
+        .recv_sack_blocks = [_]@import("tcp.zig").SackBlock{.{ .left = 1010, .right = 1020 }} ** 4,
+    };
+
+    // 包 1: 1000~1010 (丢失)
+    const pkt1 = try pool.alloc(0);
+    pkt1.data_len = 10;
+    buffer_mod.setTcpPayloadLenFlag(pkt1, 10);
+    enqueueRtx(&session, pkt1, 1000, &pool, 0);
+
+    // 包 2: 1010~1020 (已SACK)
+    const pkt2 = try pool.alloc(0);
+    pkt2.data_len = 10;
+    buffer_mod.setTcpPayloadLenFlag(pkt2, 10);
+    enqueueRtx(&session, pkt2, 1010, &pool, 0);
+
+    // 包 3: 1020~1030 (丢失)
+    const pkt3 = try pool.alloc(0);
+    pkt3.data_len = 10;
+    buffer_mod.setTcpPayloadLenFlag(pkt3, 10);
+    enqueueRtx(&session, pkt3, 1020, &pool, 0);
+
+    // 此时收到带有 SACK 的包，判断重传，应返回 pkt1，因为它没有被 SACK 覆盖
+    const rtx_pkt = maybeFastRetransmit(&session, 1000, &pool, 0);
+    try testing.expect(rtx_pkt != null);
+    try testing.expectEqual(@as(u32, 1000), rtx_pkt.?.seq);
+    pool.free(rtx_pkt.?);
+
+    // 清理
+    session.rtx_list = null;
+    pool.free(pkt1);
+    pool.free(pkt2);
+    pool.free(pkt3);
 }
 
 test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
@@ -148,9 +221,9 @@ test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
     pkt.data_len = 128;
     pkt.ol_flags = buffer_mod.OL_TX_CSUM;
     buffer_mod.setTcpPayloadLenFlag(pkt, 20);
-    enqueueRtx(&session, pkt, 1000, &pool);
+    enqueueRtx(&session, pkt, 1000, &pool, 0);
 
-    ackRtx(&session, 1020, &pool);
+    _ = ackRtx(&session, 1020, &pool, 0);
 
     try testing.expect(session.rtx_list == null);
     try testing.expect((pkt.ol_flags & buffer_mod.OL_TX_CSUM) != 0);

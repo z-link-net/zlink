@@ -288,21 +288,23 @@ pub const SockOpt = struct {
 /// 计算会话键的哈希值
 /// Calculate hash value for session key
 pub fn hashKey(key: PcbKey) u32 {
-    var h: u32 = 0;
+    const SipHash = @import("std").crypto.auth.siphash.SipHash128(1, 3);
+    // 这里使用一个硬编码或随机生成的全局种子。
+    // 在真正的工业级网络栈中，这应该是在初始化时生成的随机安全种子，以防御哈希冲突DoS。
+    // 为了简单且不改变 API 签名，我们在此硬编码一个固定种子 (也可以从外部传入)。
+    const seed: [16]u8 = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
+    var hasher = SipHash.init(&seed);
 
-    h ^= @as(u32, @intFromEnum(key.proto));
-    h ^= key.local_ip;
-    h ^= @as(u32, key.local_port);
-    h ^= key.remote_ip;
-    h ^= @as(u32, key.remote_port);
+    const proto_u8 = @as(u8, @intFromEnum(key.proto));
+    hasher.update(&[_]u8{proto_u8});
+    hasher.update(@import("std").mem.asBytes(&key.local_ip));
+    hasher.update(@import("std").mem.asBytes(&key.local_port));
+    hasher.update(@import("std").mem.asBytes(&key.remote_ip));
+    hasher.update(@import("std").mem.asBytes(&key.remote_port));
 
-    h ^= h >> 16;
-    h *%= 0x85ebca6b;
-    h ^= h >> 13;
-    h *%= 0xc2b2ae35;
-    h ^= h >> 16;
-
-    return h;
+    const result = hasher.final();
+    const result_bytes = @import("std").mem.asBytes(&result);
+    return @import("std").mem.readInt(u32, result_bytes[0..4], .little);
 }
 
 /// 比较两个会话键是否相等

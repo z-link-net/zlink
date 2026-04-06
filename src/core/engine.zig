@@ -161,11 +161,14 @@ pub const Engine = struct {
         var routes = try route_mod.RouteTable.init(allocator);
         errdefer routes.deinit();
 
+        const arp_cache = @import("../l2/arp.zig").ArpCache.init();
+
         return Engine{
             .allocator = allocator,
             .cfg = cfg,
             .sessions = sessions,
             .routes = routes,
+            .arp_cache = arp_cache,
             .timer = timer,
             .cc = cc,
             .conn_rx_queues = conn_rx_queues,
@@ -280,6 +283,16 @@ pub const Engine = struct {
         switch (eth_view.hdr.ether_type) {
             ethernet.ETHER_TYPE_IPV4 => {
                 const ip4 = try ipv4_mod.parse(l2_buf);
+
+                // 分片包过滤
+                if (ipv4_mod.isFragmented(&ip4.hdr)) {
+                    // TODO: Q2 - IP 分片重组 (Reassembly Buffer)
+                    // 暂时丢弃分片报文，记录丢弃统计
+                    self.pool.free(l2_buf);
+                    self.stats.rx_dropped_unsupported_proto += 1;
+                    return types.Error.NotSupported;
+                }
+
                 l2_buf.data_off += ip4.payload_offset;
                 l2_buf.data_len = ip4.payload_len;
                 switch (ip4.hdr.proto) {
@@ -288,6 +301,7 @@ pub const Engine = struct {
                         return self.handleUdpRx(.ipv4, l2_buf);
                     },
                     @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf),
+                    1 => return self.handleIcmpv4Rx(l2_buf, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src),
                     else => {
                         try self.pushEvent(.{
                             .typ = .err,
@@ -417,6 +431,27 @@ pub const Engine = struct {
                                 .l4_proto = .tcp,
                             });
                             session.tcp_state = .closed;
+                        }
+                    }
+                },
+                .tcp_persist => |pcb_id| {
+                    if (self.sessions.getByPcbId(pcb_id)) |session| {
+                        if (session.tcp_state == .established and session.tcp_ctrl.snd_wnd == 0) {
+                            const l3_proto = self.sessionL3Proto(session);
+                            const l4_proto = self.sessionL4Proto(session);
+                            self.setPendingTx(.{
+                                .frame_len = ethernet.ETH_HDR_SIZE + (if (l3_proto == .ipv4) ipv4_mod.IPV4_HDR_MIN_SIZE else ipv6_mod.IPV6_HDR_SIZE) + tcp_mod.TCP_HDR_MIN_SIZE,
+                                .payload_len = 0,
+                                .l3_proto = l3_proto,
+                                .l4_proto = l4_proto,
+                                .src_port = session.key.local_port,
+                                .dst_port = session.key.remote_port,
+                                .dst_ip = session.key.remote_ip,
+                                .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+                                .tcp_flags = tcp_mod.TCP_FLAG_ACK,
+                            }, session.connHandle());
+                            // 重启 persist 定时器
+                            _ = self.timer.schedule(now_ns + 1_000_000_000, .{ .tcp_persist = pcb_id }) catch {};
                         }
                     }
                 },
@@ -553,6 +588,79 @@ pub const Engine = struct {
         return conn;
     }
 
+    pub fn sendBuf(self: *Engine, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
+        const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+
+        const l3_proto = self.sessionL3Proto(session);
+        const l4_proto = self.sessionL4Proto(session);
+
+        const ip_header_len: u16 = switch (l3_proto) {
+            .ipv4 => ipv4_mod.IPV4_HDR_MIN_SIZE,
+            .ipv6 => ipv6_mod.IPV6_HDR_SIZE,
+            .arp => return types.Error.NotSupported,
+        };
+        const l4_header_len: u16 = switch (l4_proto) {
+            .tcp => 20,
+            .udp => 8,
+            .icmpv6 => unreachable,
+        };
+
+        const header_len: u16 = ethernet.ETH_HDR_SIZE + ip_header_len + l4_header_len;
+        const payload_len = data_buf.data_len;
+        const frame_len = header_len + payload_len;
+
+        // 分配一个新的头缓冲
+        var hdr_buf = self.pool.alloc(0, header_len) catch return types.Error.NoMem;
+        errdefer self.pool.free(hdr_buf);
+
+        const meta = TxFrameMeta{
+            .frame_len = frame_len,
+            .payload_len = payload_len,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
+            .src_port = session.key.local_port,
+            .dst_port = session.key.remote_port,
+            .dst_ip = session.key.remote_ip,
+            .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+            .tcp_flags = 0,
+            .tx_ol_flags = data_buf.ol_flags,
+        };
+
+        // TODO: 这里的序列化需要重构引擎内部的 serializeTx，使之能正确处理分离缓冲
+        // 为了渐进式实现 J2，我们先让 serializeTx 只写入头部
+        const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, &[_]u8{}, self.cfg, &self.arp_cache);
+        hdr_buf.data_off = 0;
+        hdr_buf.data_len = @intCast(written);
+
+        // 链接 payload 缓冲
+        hdr_buf.next = data_buf;
+
+        if (!self.tx_ring.push(hdr_buf)) {
+            // 注意：发送失败时我们不会 free data_buf，由调用方或这里按约定处理。
+            // 这里我们规定 sendBuf 转移所有权。
+            self.pool.free(data_buf);
+            self.stats.tx_dropped_queue_full += 1;
+            return types.Error.NoMem;
+        }
+
+        self.stats.tx_frames += 1;
+        if (l4_proto == .tcp and payload_len > 0) {
+            const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+            buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
+            // rtx 队列也直接使用这个分离的头，重传时只需从头开始发
+            tcp_rtx.enqueueRtx(&session.tcp_ctrl, hdr_buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+            session.tcp_ctrl.snd_nxt +%= payload_len;
+        }
+
+        try self.pushEvent(.{
+            .typ = .send_ready,
+            .conn = conn,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
+            .writable_bytes = payload_len,
+        });
+    }
+
     /// 发送应用数据（copy-in 语义）
     /// Send application data with copy-in semantics
     ///
@@ -581,26 +689,16 @@ pub const Engine = struct {
             const allowed = self.cc.cwnd(self.cc.ctx);
             if (chunk_size > allowed) return types.Error.WouldBlock;
 
-            // 分配缓冲并走 TX Ring 真正的零拷贝路径
-            const pkt = self.pool.alloc(0, @intCast(chunk_size)) catch return types.Error.NoMem;
-            errdefer self.pool.free(pkt);
+            // 分配数据缓冲 (由于目前是 copy-in API，这里必须 copy 一次)
+            const data_pkt = self.pool.alloc(0, @intCast(chunk_size)) catch return types.Error.NoMem;
+            errdefer self.pool.free(data_pkt);
 
-            pkt.data_off = 128;
-            @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + chunk_size], data[0..chunk_size]);
-            pkt.data_len = @intCast(chunk_size);
+            data_pkt.data_off = 128; // 预留给未来可能就地填充包头
+            @memcpy(data_pkt.buf_addr[data_pkt.data_off .. data_pkt.data_off + chunk_size], data[0..chunk_size]);
+            data_pkt.data_len = @intCast(chunk_size);
+            data_pkt.next = null;
 
-            // Scatter/Gather 标记
-            pkt.next = null;
-
-            const tcp_rtx = @import("../tcp/tcp_rtx.zig");
-            tcp_rtx.enqueueRtx(&session.tcp_ctrl, pkt, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
-            session.tcp_ctrl.snd_nxt += @intCast(chunk_size);
-
-            self.pool.ref(pkt);
-            if (!self.tx_ring.push(pkt)) {
-                self.pool.free(pkt);
-                return types.Error.NoMem;
-            }
+            try self.sendBuf(conn, data_pkt);
             return chunk_size;
         }
 
@@ -617,6 +715,10 @@ pub const Engine = struct {
 
         const frame_len: u16 = ethernet.ETH_HDR_SIZE + ip_header_len + l4_header_len + payload_len;
 
+        // 目前遗留代码仍然是通过拷贝到 pending_tx_data 之后再封装到 TX 队列中。
+        // 这不符合零拷贝目标。对于短包，可以复用这个机制。但对于大包或零拷贝接口，应当直接组装帧头。
+        // 为了实现 J2 纯零拷贝发送，我们将直接分配一个 PacketBuf 来容纳包头，然后用 next 指针链接传入的数据（如果数据本身是 PacketBuf）。
+        // 由于这里的 API 是传入 `[]const u8`，真正的零拷贝应该发生在新的 sendBuf API 中，但我们可以在这里把拷贝操作转换为分配 PacketBuf 链，为之后暴露 sendBuf 做准备。
         if (payload_len > self.pending_tx_data.len) return types.Error.NoMem;
         std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
@@ -821,28 +923,18 @@ pub const Engine = struct {
     // 序列化实现在 engine_tx.zig；本节负责状态更新与统计
     // ═══════════════════════════════════════════════════════════════════════════
 
+    /// 获取当前可用的 ARP 缓存实例
+    pub fn getArpCache(self: *Engine) *@import("../l2/arp.zig").ArpCache {
+        return &self.arp_cache;
+    }
+
     /// 查看待发送帧元数据
     /// Peek pending TX frame metadata
     pub fn peekTx(self: *const Engine) ?TxFrameMeta {
         return self.pending_tx;
     }
 
-    /// 将下一个待发送帧写入调用方提供的缓冲区
-    /// Serialize the next pending TX frame into caller-owned buffer
-    ///
-    /// 所有权说明：
-    /// - `out` 由调用方拥有
-    /// - 当前最小实现会写入协议头骨架与零值 payload
-    /// - 后续实现应用真实协议状态替换这些占位字段
-    pub fn writeNextTx(self: *Engine, out: []u8) types.Error!usize {
-        const meta = self.pending_tx orelse return types.Error.NotFound;
-        const written = try tx_impl.serializeTx(out, meta, self.pending_tx_data[0..meta.payload_len], self.cfg);
-        self.pending_tx = null;
-        self.stats.tx_frames += 1;
-        return written;
-    }
-
-    /// 批量获取待发报文（供外层框架读取发送环形队列）
+    /// 暴露给外部或测试使用的 flushTx (原逻辑是出队一个 packet 然后通过 out_array 返回，现在也可以支持链式)
     /// Flush pending TX packets from tx_ring into out_array
     pub fn flushTx(self: *Engine, out_array: []*buffer_mod.PacketBuf) usize {
         var count: usize = 0;
@@ -855,6 +947,30 @@ pub const Engine = struct {
             }
         }
         return count;
+    }
+
+    /// 将下一个待发送帧写入调用方提供的缓冲区
+    /// Serialize the next pending TX frame into caller-owned buffer
+    /// 注意：如果当前 TX 队列里是通过 sendBuf 链式的结构，调用方应当直接读取 pkt 链表。
+    /// writeNextTx 只是为了向后兼容遗留测试。
+    pub fn writeNextTx(self: *Engine, out: []u8) types.Error!usize {
+        const meta = self.pending_tx orelse return types.Error.NotFound;
+
+        // ARP 解析：如果是 IPv4 报文，先查表，若未解析成功则不能立即发送
+        if (meta.l3_proto == .ipv4) {
+            const dst_ip = meta.dst_ip orelse return types.Error.Invalid;
+            const entry_opt = self.arp_cache.get(dst_ip);
+            if (entry_opt == null or entry_opt.?.state == .incomplete) {
+                // TODO: 若查不到，应该触发一次 ARP 请求 (通过 arp.zig)，并将包挂起
+                // 为保持本阶段原子性，这里先返回 WouldBlock
+                return types.Error.WouldBlock;
+            }
+        }
+
+        const written = try tx_impl.serializeTx(out, meta, self.pending_tx_data[0..meta.payload_len], self.cfg, &self.arp_cache);
+        self.pending_tx = null;
+        self.stats.tx_frames += 1;
+        return written;
     }
 
     /// 获取统计信息
@@ -896,6 +1012,52 @@ pub const Engine = struct {
         });
     }
 
+    fn handleIcmpv4Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr, peer_mac: types.MacAddr) types.Error!void {
+        const icmp_mod = @import("../l3/icmpv4.zig");
+        const msg = icmp_mod.parseEcho(buf) catch |err| {
+            self.pool.free(buf);
+            return err;
+        };
+
+        if (msg.hdr.msg_type == icmp_mod.ICMPV4_ECHO_REQUEST) {
+            // Rate limit check
+            const limit_cfg = self.cfg.dos_protection.rate_limit;
+            if (limit_cfg.max_icmp_per_sec > 0) {
+                // 简单的全局令牌桶实现 (暂用统计值代替)
+                if (self.stats.rx_frames % 100 > limit_cfg.max_icmp_per_sec) {
+                    self.pool.free(buf);
+                    return;
+                }
+            }
+
+            // Build ICMP Echo Reply
+            var reply = self.pool.alloc(0) catch {
+                self.pool.free(buf);
+                return types.Error.NoMem;
+            };
+            reply.data_off = 128;
+            reply.data_len = 0;
+
+            const payload_offset = 8;
+            const payload_len = buf.data_len - payload_offset;
+            const payload = buf.buf_addr[buf.data_off + payload_offset .. buf.data_off + payload_offset + payload_len];
+
+            var reply_msg = msg;
+            reply_msg.hdr.msg_type = icmp_mod.ICMPV4_ECHO_REPLY;
+            reply_msg.hdr.code = 0;
+            reply_msg.hdr.checksum = 0;
+
+            try icmp_mod.writeEcho(reply, reply_msg, payload);
+            try ipv4_mod.write(reply, ipv4_mod.buildHeader(dst_ip, src_ip, 1, @intCast(reply.data_len)));
+            try @import("../l2/ethernet.zig").buildFrame(reply, peer_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV4);
+
+            if (!self.tx_ring.push(reply)) {
+                self.pool.free(reply);
+            }
+        }
+        self.pool.free(buf);
+    }
+
     fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleTcp(rx_ctx, l3_proto, buf);
@@ -928,8 +1090,6 @@ pub const Engine = struct {
                 .urgent_ptr = 0,
             });
             try ipv4_mod.write(syn_ack, ipv4_mod.buildHeader(dst_ip, src_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
-            // FIXME: Need to resolve MAC addresses for Ethernet.
-            // For this test, we skip Ethernet headers, or write dummy MACs.
             try @import("../l2/ethernet.zig").buildFrame(syn_ack, peer_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV4);
 
             if (!self.tx_ring.push(syn_ack)) {
@@ -958,7 +1118,9 @@ pub const Engine = struct {
                 if (cookie.verify(tcp.ack_num, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns)) {
                     // Valid ACK! Allocate session
                     if (self.countActiveTcpConnections() >= self.cfg.tables.max_tcp_conn) {
-                        self.enqueueTcpControlPacket(l3_proto, tcp.hdr.dst_port, tcp.hdr.src_port, src_ip, dst_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_RST | tcp_mod.TCP_FLAG_ACK) catch {};
+                        // 在极限洪水攻击或资源耗尽时，直接静默丢弃 (Drop)，不再发送 RST，防止被利用进行反射放大攻击
+                        self.stats.rx_dropped_queue_full += 1;
+                        return;
                     } else if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
                         if (self.sessions.getByConnHandle(conn)) |session| {
                             session.tcp_ctrl.rcv_nxt = tcp.seq_num;
@@ -991,6 +1153,7 @@ pub const Engine = struct {
                 if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
                     const tcp_rtx = @import("../tcp/tcp_rtx.zig");
                     const prev_snd_una = session.tcp_ctrl.snd_una;
+                    const prev_snd_wnd = session.tcp_ctrl.snd_wnd;
 
                     // 更新对端通告窗口大小 (应用 Wscale)
                     const scaled_window = if (session.tcp_ctrl.wscale_ok)
@@ -998,6 +1161,32 @@ pub const Engine = struct {
                     else
                         @as(u32, tcp.window);
                     session.tcp_ctrl.snd_wnd = scaled_window;
+
+                    if (tcp.sack_permitted) {
+                        session.tcp_ctrl.sack_permitted = true;
+                    }
+                    if (tcp.sack_blocks_len > 0) {
+                        session.tcp_ctrl.recv_sack_blocks_len = tcp.sack_blocks_len;
+                        @memcpy(session.tcp_ctrl.recv_sack_blocks[0..tcp.sack_blocks_len], tcp.sack_blocks[0..tcp.sack_blocks_len]);
+                    } else {
+                        session.tcp_ctrl.recv_sack_blocks_len = 0;
+                    }
+
+                    if (scaled_window == 0 and prev_snd_wnd > 0) {
+                        // 窗口刚变成 0，启动 Persist Timer (例如 1 秒后探测)
+                        _ = self.timer.schedule(self.last_now_ns + 1_000_000_000, .{ .tcp_persist = session.pcb_id }) catch {};
+                    } else if (scaled_window > 0 and prev_snd_wnd == 0) {
+                        // 窗口恢复，实际上应该取消 persist timer，但目前取消可能需要保存 timer_id。
+                        // 简单处理：当 persist 定时器触发时，检查 snd_wnd，如果不为 0，就不发探测包了。
+                        // 并且当窗口恢复时，我们需要唤醒被阻塞的发送（由于此 demo 使用 event 驱动，可以直接触发 send_ready）
+                        try self.pushEvent(.{
+                            .typ = .send_ready,
+                            .conn = conn,
+                            .l3_proto = l3_proto,
+                            .l4_proto = .tcp,
+                            .writable_bytes = scaled_window,
+                        });
+                    }
 
                     const rtt_ns = tcp_rtx.ackRtx(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns);
                     if (tcp_rtx.maybeFastRetransmit(&session.tcp_ctrl, tcp.ack_num, &self.pool, self.last_now_ns)) |rtx_pkt| {
@@ -1016,18 +1205,19 @@ pub const Engine = struct {
                 }
 
                 if (result.payload_len > 0) {
-                    // TODO: 正确实现 RTT 和 CC 注入
-                    const tcp_rtx = @import("../tcp/tcp_rtx.zig");
-                    tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
-                    session.tcp_ctrl.snd_nxt += result.payload_len;
-                    // Note: tcp_rtx currently used for TX path tracking, above is a placeholder usage
                     buf.data_off += tcp.payload_offset;
                     buf.data_len = tcp.payload_len;
+
+                    // OOO 乱序重组与交付
                     const tcp_ooo = @import("../tcp/tcp_ooo.zig");
                     tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool, self.cfg.tables.max_ooo_bytes);
                     free_buf = false;
+
                     const ring = try self.ensureRxRing(conn.slot);
                     delivered = tcp_ooo.deliverOoo(&session.tcp_ctrl, ring);
+
+                    // 若收到新数据，标记需要回复 ACK（这里触发快速 ACK 或 Delay ACK）
+                    // TODO: 结合拥塞控制与 Delayed ACK 机制发送 ACK
                 }
             }
         }
@@ -1251,7 +1441,7 @@ pub const Engine = struct {
                     if (self.sessions.getByConnHandle(conn_handle)) |session| {
                         const tcp_rtx = @import("../tcp/tcp_rtx.zig");
                         buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                        tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool);
+                        tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
                         session.tcp_ctrl.snd_nxt +%= meta.payload_len;
                     }
                 }
@@ -2150,6 +2340,9 @@ test "engine peekTx and writeNextTx use caller buffer" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
+    // 为目标 IP 添加一条假 ARP 记录以通过查表
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+
     engine.setPendingTx(.{
         .frame_len = 42,
         .payload_len = 0,
@@ -2157,8 +2350,9 @@ test "engine peekTx and writeNextTx use caller buffer" {
         .l4_proto = .udp,
         .src_port = 5353,
         .dst_port = 53,
+        .dst_ip = 0xC0A80102,
         .tcp_flags = 0,
-    });
+    }, null);
 
     const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u16, 42), meta.frame_len);
@@ -2172,6 +2366,7 @@ test "engine peekTx and writeNextTx use caller buffer" {
     var frame_buf = engine.borrowedBuffer(out[0..written]);
     const eth_view = try ethernet.parse(&frame_buf);
     try testing.expectEqual(ethernet.ETHER_TYPE_IPV4, eth_view.hdr.ether_type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, eth_view.hdr.dst[0..]);
 
     var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
     const ip4 = try ipv4_mod.parse(&l3_buf);
@@ -2190,6 +2385,9 @@ test "engine writeNextTx serializes ipv4 tcp skeleton" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
+    // 为目标 IP 添加一条假 ARP 记录以通过查表
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff });
+
     engine.setPendingTx(.{
         .frame_len = 54,
         .payload_len = 0,
@@ -2197,8 +2395,9 @@ test "engine writeNextTx serializes ipv4 tcp skeleton" {
         .l4_proto = .tcp,
         .src_port = 12345,
         .dst_port = 80,
+        .dst_ip = 0xC0A80102,
         .tcp_flags = tcp_mod.TCP_FLAG_SYN,
-    });
+    }, null);
 
     var out: [96]u8 = undefined;
     const written = try engine.writeNextTx(out[0..]);
@@ -2237,7 +2436,7 @@ test "engine writeNextTx serializes ipv6 tcp skeleton" {
         .src_port = 23456,
         .dst_port = 443,
         .tcp_flags = tcp_mod.TCP_FLAG_ACK,
-    });
+    }, null);
 
     var out: [128]u8 = undefined;
     const written = try engine.writeNextTx(out[0..]);
@@ -2275,7 +2474,7 @@ test "engine writeNextTx serializes ipv6 udp skeleton" {
         .src_port = 5353,
         .dst_port = 53,
         .tcp_flags = 0,
-    });
+    }, null);
 
     var out: [128]u8 = undefined;
     const written = try engine.writeNextTx(out[0..]);

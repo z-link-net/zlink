@@ -21,10 +21,7 @@ pub const SynCookie = struct {
 
     /// 生成 SYN Cookie ISN
     pub fn generate(self: *const SynCookie, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, slot: u32) u32 {
-        // ...
-        // 考虑到这里只需要一个简单的 hash 即可，我们用 Fnv1a
-        var hasher = std.hash.Fnv1a_64.init();
-        hasher.update(&self.secret_key);
+        var hasher = SipHash.init(&self.secret_key);
         hasher.update(std.mem.asBytes(&src_ip));
         hasher.update(std.mem.asBytes(&dst_ip));
         hasher.update(std.mem.asBytes(&src_port));
@@ -32,8 +29,8 @@ pub const SynCookie = struct {
         hasher.update(std.mem.asBytes(&slot));
 
         const hash_result = hasher.final();
-        // 取低 32 位作为 ISN
-        return @as(u32, @truncate(hash_result));
+        const result_bytes = std.mem.asBytes(&hash_result);
+        return std.mem.readInt(u32, result_bytes[0..4], .little);
     }
 
     /// 验证 ACK_NUM - 1 是否是合法的 SYN Cookie

@@ -13,6 +13,7 @@ const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
 const tcp_state = @import("../tcp/state.zig");
+const tcp_mod = @import("../tcp/tcp.zig");
 
 /// 会话表配置
 /// Session table configuration
@@ -60,6 +61,11 @@ pub const TcpSession = struct {
     srtt: u32 = 0,
     rttvar: u32 = 0,
     rto: u64 = 0,
+
+    // SACK 相关
+    sack_permitted: bool = false,
+    recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
+    recv_sack_blocks_len: u8 = 0,
 
     // Fast Path 路由缓存
     dst_mac: [6]u8 = [_]u8{0} ** 6,
@@ -703,25 +709,26 @@ pub const SessionTable = struct {
     /// 返回: 哈希值
     fn hashKey(self: *const SessionTable, key: types.PcbKey) u32 {
         _ = self;
-        var h: u32 = 0;
-        h ^= @as(u32, @intFromEnum(key.proto));
-        h ^= @as(u32, key.local_ip);
-        h ^= @as(u32, key.local_port);
-        h ^= key.remote_ip;
-        h ^= @as(u32, key.remote_port);
-        return h % TABLE_SIZE;
+        return types.hashKey(key) % TABLE_SIZE;
     }
-
     /// 计算监听器哈希值 (3-tuple)
     /// Calculate listener key hash
     /// 返回: 哈希值
     fn listenerHashKey(self: *const SessionTable, proto: core.Proto, local_ip: core.Ipv4Addr, local_port: core.Port) u32 {
         _ = self;
-        var h: u32 = 0;
-        h ^= @as(u32, @intFromEnum(proto));
-        h ^= @as(u32, local_ip);
-        h ^= @as(u32, local_port);
-        return h % TABLE_SIZE;
+        const SipHash = @import("std").crypto.auth.siphash.SipHash128(1, 3);
+        const seed: [16]u8 = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
+        var hasher = SipHash.init(&seed);
+        
+        const proto_u8 = @as(u8, @intFromEnum(proto));
+        hasher.update(&[_]u8{proto_u8});
+        hasher.update(@import("std").mem.asBytes(&local_ip));
+        hasher.update(@import("std").mem.asBytes(&local_port));
+        
+        const result = hasher.final();
+        const result_bytes = @import("std").mem.asBytes(&result);
+        const hash_u32 = @import("std").mem.readInt(u32, result_bytes[0..4], .little);
+        return hash_u32 % TABLE_SIZE;
     }
 
     /// 计算 Socket ID 哈希值

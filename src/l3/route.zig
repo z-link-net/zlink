@@ -56,6 +56,7 @@ pub const RouteTable = struct {
     pub fn addRoute(self: *RouteTable, prefix: core.Ipv4Addr, mask_len: u8, gateway: core.Ipv4Addr, iface_idx: u32, metric: u32) !void {
         if (mask_len > 32) return error.InvalidMask;
 
+        const entry_idx = @as(u32, @intCast(self.entries.items.len));
         try self.entries.append(.{
             .prefix = prefix,
             .mask_len = mask_len,
@@ -64,11 +65,102 @@ pub const RouteTable = struct {
             .metric = metric,
         });
 
-        // 重新构建路由表结构 (这里为了简单，每次添加都全量重建)
-        // 实际生产中可以通过 RCU 和增量更新来优化
-        try self.rebuild();
+        // 增量热更新 (RCU 风格)
+        // 避免了每次添加路由时对 16MB 的 dir24 数组进行全量 memset 和重新遍历
+        try self.incrementalUpdate(entry_idx);
     }
 
+    /// 增量更新路由表
+    fn incrementalUpdate(self: *RouteTable, entry_idx: u32) !void {
+        const entry = self.entries.items[entry_idx];
+
+        if (entry.mask_len == 0) {
+            // 默认路由
+            var idx24: u32 = 0;
+            while (idx24 < (1 << 24)) : (idx24 += 1) {
+                const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+
+                if ((val & 0x8000_0000) != 0) {
+                    const dir8_base = val & 0x7FFF_FFFF;
+                    var j: u32 = 0;
+                    while (j < 256) : (j += 1) {
+                        const old_idx = @atomicLoad(u32, &self.dir8.items[dir8_base + j], .acquire);
+                        const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
+                        if (entry.mask_len >= old_mask_len) {
+                            @atomicStore(u32, &self.dir8.items[dir8_base + j], entry_idx, .release);
+                        }
+                    }
+                } else {
+                    const old_idx = val;
+                    const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
+                    if (entry.mask_len >= old_mask_len) {
+                        @atomicStore(u32, &self.dir24[idx24], entry_idx, .release);
+                    }
+                }
+            }
+        } else if (entry.mask_len <= 24) {
+            const shift = 32 - entry.mask_len;
+            const base = entry.prefix >> @as(u5, @intCast(shift));
+            const count = @as(u32, 1) << @as(u5, @intCast(24 - entry.mask_len));
+
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                const idx24 = (base << @as(u5, @intCast(24 - entry.mask_len))) + i;
+                const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+
+                if ((val & 0x8000_0000) != 0) {
+                    // 已经被细化到 dir8，遍历 dir8 块进行增量覆盖
+                    const dir8_base = val & 0x7FFF_FFFF;
+                    var j: u32 = 0;
+                    while (j < 256) : (j += 1) {
+                        const old_idx = @atomicLoad(u32, &self.dir8.items[dir8_base + j], .acquire);
+                        const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
+                        if (entry.mask_len >= old_mask_len) {
+                            @atomicStore(u32, &self.dir8.items[dir8_base + j], entry_idx, .release);
+                        }
+                    }
+                } else {
+                    const old_idx = val;
+                    const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
+                    if (entry.mask_len >= old_mask_len) {
+                        @atomicStore(u32, &self.dir24[idx24], entry_idx, .release);
+                    }
+                }
+            }
+        } else {
+            // mask_len > 24
+            const idx24 = entry.prefix >> 8;
+            var dir8_base: u32 = 0;
+            const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+
+            if ((val & 0x8000_0000) == 0) {
+                // 需要分配一个新的 dir8 块
+                const old_idx = val;
+                dir8_base = @as(u32, @intCast(self.dir8.items.len));
+                try self.dir8.appendNTimes(old_idx, 256);
+                // 发布新的 dir8 块指针
+                @atomicStore(u32, &self.dir24[idx24], 0x8000_0000 | dir8_base, .release);
+            } else {
+                dir8_base = val & 0x7FFF_FFFF;
+            }
+
+            const shift = 32 - entry.mask_len;
+            const base = (entry.prefix & 0xFF) >> @as(u5, @intCast(shift));
+            const count = @as(u32, 1) << @as(u5, @intCast(32 - entry.mask_len));
+
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                const idx8 = (base << @as(u5, @intCast(32 - entry.mask_len))) + i;
+                const old_idx = @atomicLoad(u32, &self.dir8.items[dir8_base + idx8], .acquire);
+                const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
+                if (entry.mask_len >= old_mask_len) {
+                    @atomicStore(u32, &self.dir8.items[dir8_base + idx8], entry_idx, .release);
+                }
+            }
+        }
+    }
+
+    /// 全量重建路由表结构 (保留用于垃圾回收或碎片整理)
     fn rebuild(self: *RouteTable) !void {
         @memset(self.dir24, 0);
         self.dir8.clearRetainingCapacity();
@@ -144,13 +236,13 @@ pub const RouteTable = struct {
     /// O(1) 最长前缀匹配
     pub fn lookup(self: *const RouteTable, ip: core.Ipv4Addr) ?*const RouteEntry {
         const idx24 = ip >> 8;
-        const val = self.dir24[idx24];
+        const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
 
         var entry_idx: u32 = 0;
         if ((val & 0x8000_0000) != 0) {
             const dir8_base = val & 0x7FFF_FFFF;
             const idx8 = ip & 0xFF;
-            entry_idx = self.dir8.items[dir8_base + idx8];
+            entry_idx = @atomicLoad(u32, &self.dir8.items[dir8_base + idx8], .acquire);
         } else {
             entry_idx = val;
         }

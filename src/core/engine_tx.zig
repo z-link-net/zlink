@@ -22,6 +22,7 @@ const ipv6_mod = @import("../l3/ipv6.zig");
 const udp_mod = @import("../udp/udp.zig");
 const tcp_mod = @import("../tcp/tcp.zig");
 const config_mod = @import("config.zig");
+const arp_mod = @import("../l2/arp.zig");
 
 pub const TxFrameMeta = event_mod.TxFrameMeta;
 pub const EventL3Proto = event_mod.EventL3Proto;
@@ -33,6 +34,7 @@ pub const EventL4Proto = event_mod.EventL4Proto;
 /// - `out`: 调用方提供的输出缓冲区，长度 >= meta.frame_len
 /// - `meta`: 帧描述元数据
 /// - `cfg`: 接口配置（本端 IP/MAC）
+/// - `arp_cache`: ARP 缓存指针，用于 L2 目标 MAC 地址解析
 ///
 /// 返回：写入的字节数（= meta.frame_len）
 ///
@@ -40,7 +42,7 @@ pub const EventL4Proto = event_mod.EventL4Proto;
 /// - 使用 prepend 风格缓冲区（head 从末尾开始）构建帧
 /// - 构建完毕后 copyForwards 到 out[0..]，保证调用方可用 out[0..written]
 /// - UDP 校验和已实现（IPv4/IPv6）
-pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: config_mod.Config) types.Error!usize {
+pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: config_mod.Config, arp_cache: *arp_mod.ArpCache) types.Error!usize {
     if (out.len < meta.frame_len) return types.Error.NoMem;
 
     var buf = buffer_mod.Buffer{
@@ -148,7 +150,23 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     };
 
     // L2 序列化
-    try ethernet.buildFrame(&buf, [_]u8{0} ** 6, cfg.iface.mac, ether_type);
+    var dst_mac: [6]u8 = [_]u8{0} ** 6;
+    if (meta.l3_proto == .ipv4) {
+        if (meta.dst_ip) |ip| {
+            if (arp_cache.get(ip)) |entry| {
+                if (entry.state == .reachable) {
+                    dst_mac = entry.mac;
+                }
+            }
+        }
+    }
+    // 默认回退 (如果需要更健壮，应该返回 WouldBlock 或丢弃，这里简单兜底)
+    if (std.mem.eql(u8, &dst_mac, &([_]u8{0} ** 6))) {
+        // 如果是广播地址或其他未命中，暂时写 dummy 避免崩溃
+        dst_mac = [_]u8{0} ** 6;
+    }
+
+    try ethernet.buildFrame(&buf, dst_mac, cfg.iface.mac, ether_type);
 
     // 将帧从 prepend 区移到 out[0..frame_len]
     const frame_data = buffer_mod.sliceConst(&buf);

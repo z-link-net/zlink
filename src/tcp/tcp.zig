@@ -62,6 +62,11 @@ pub const TcpHdr = packed struct {
 
 /// TCP解析结果
 /// TCP parse result
+pub const SackBlock = struct {
+    left: u32,
+    right: u32,
+};
+
 pub const TcpView = struct {
     hdr: TcpHdr,
     seq_num: u32,
@@ -77,6 +82,8 @@ pub const TcpView = struct {
     mss: ?u16 = null,
     wscale: ?u8 = null,
     sack_permitted: bool = false,
+    sack_blocks: [4]SackBlock = [_]SackBlock{.{ .left = 0, .right = 0 }} ** 4,
+    sack_blocks_len: u8 = 0,
 };
 
 /// 选项类型常量
@@ -113,6 +120,17 @@ fn parseOptions(view: *TcpView) void {
             },
             OPT_SACK_PERM => {
                 if (len == 2) view.sack_permitted = true;
+            },
+            OPT_SACK => {
+                const num_blocks = (len - 2) / 8;
+                const parse_blocks = @min(num_blocks, 4);
+                var b: u8 = 0;
+                while (b < parse_blocks) : (b += 1) {
+                    const offset = i + 2 + (b * 8);
+                    view.sack_blocks[b].left = std.mem.readInt(u32, opts[offset .. offset + 4], .big);
+                    view.sack_blocks[b].right = std.mem.readInt(u32, opts[offset + 4 .. offset + 8], .big);
+                }
+                view.sack_blocks_len = parse_blocks;
             },
             else => {}, // ignore
         }

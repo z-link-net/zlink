@@ -113,6 +113,18 @@ pub fn isFragmented(hdr: *const Ipv4Hdr) bool {
     return more_fragments or fragment_offset != 0;
 }
 
+/// 获取分片偏移量
+pub fn fragmentOffset(hdr: *const Ipv4Hdr) u16 {
+    const flags = std.mem.bigToNative(u16, hdr.flags_frag);
+    return (flags & 0x1FFF) * 8;
+}
+
+/// 获取更多分片标志
+pub fn moreFragments(hdr: *const Ipv4Hdr) bool {
+    const flags = std.mem.bigToNative(u16, hdr.flags_frag);
+    return (flags & 0x2000) != 0;
+}
+
 /// 解析IPv4头
 /// Parse IPv4 header from buffer
 ///

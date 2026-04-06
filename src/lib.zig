@@ -52,6 +52,7 @@ pub const ipv4 = @import("l3/ipv4.zig");
 pub const ipv6 = @import("l3/ipv6.zig");
 pub const icmpv6 = @import("l3/icmpv6.zig");
 pub const iface = @import("l3/iface.zig");
+pub const route = @import("l3/route.zig");
 
 pub const udp = @import("udp/udp.zig");
 pub const tcp = @import("tcp/tcp.zig");

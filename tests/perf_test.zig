@@ -135,13 +135,18 @@ test "perf: ethernet frame parse" {
     raw[13] = 0x00;
 
     var buf = zlink.buffer.Buffer{
-        .data = &raw,
-        .head = 0,
-        .len = 64,
-        .capacity = 64,
+        .buf_addr = &raw,
+        .data_off = 0,
+        .data_len = 64,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const Ctx = struct { buf: *zlink.buffer.Buffer };
@@ -184,13 +189,18 @@ test "perf: ipv4 header parse" {
     raw[19] = 0x02; // dst
 
     var buf = zlink.buffer.Buffer{
-        .data = &raw,
-        .head = 0,
-        .len = 64,
-        .capacity = 64,
+        .buf_addr = &raw,
+        .data_off = 0,
+        .data_len = 64,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const Ctx = struct { buf: *zlink.buffer.Buffer };
@@ -217,13 +227,18 @@ test "perf: tcp write+parse roundtrip" {
     const result = runProbe("TCP 头写入+解析往返", 500_000, ctx, struct {
         fn run(c: Ctx) void {
             var buf = zlink.buffer.Buffer{
-                .data = c.storage.ptr,
-                .head = @intCast(c.storage.len),
-                .len = 0,
-                .capacity = @intCast(c.storage.len),
+                .buf_addr = c.storage.ptr,
+                .data_off = @intCast(c.storage.len),
+                .data_len = 0,
+                .buf_len = @intCast(c.storage.len),
                 .owner_core = 0,
                 .refcnt = 1,
-                .flags = .{},
+                .ol_flags = 0,
+                .next = null,
+                .l2_len = 0,
+                .l3_len = 0,
+                .l4_len = 0,
+                .seq = 0,
             };
             const offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK);
             zlink.tcp.write(&buf, .{
@@ -329,4 +344,102 @@ test "perf: memcpy 64 bytes baseline" {
     const bytes_per_sec = result.ops_per_sec * size;
     std.debug.print("  bandwidth  : {d} MB/s\n", .{bytes_per_sec / 1_000_000});
     try std.testing.expect(result.iterations > 0);
+}
+
+test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
+    const testing = std.testing;
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    _ = try server.listen(8080);
+    const conn = try server.sessions.createAcceptedTcpHandle(8080);
+    var session = server.sessions.getByConnHandle(conn).?;
+    session.tcp_ctrl.rcv_nxt = 1000;
+
+    // Pre-allocate a large chunk of payload to avoid overhead
+    var payload: [1400]u8 = [_]u8{'X'} ** 1400;
+
+    const iterations = 100_000;
+    const total_bytes = iterations * payload.len;
+
+    // To prevent pool exhaustion, we must drain the SPSC ring.
+    // We can simulate an application reading from the ring continuously.
+    var out_buf: [2048]u8 = undefined;
+
+    const timer = PerfTimer.begin();
+
+    var seq: u32 = 1000;
+    var i: usize = 0;
+    while (i < iterations) : (i += 1) {
+        // Construct frame
+        var storage: [1500]u8 = [_]u8{0} ** 1500;
+        var buf = zlink.buffer.Buffer{
+            .buf_addr = storage[0..].ptr,
+            .data_off = @intCast(storage.len),
+            .data_len = 0,
+            .buf_len = @intCast(storage.len),
+            .owner_core = 0,
+            .refcnt = 1,
+            .ol_flags = 0,
+            .next = null,
+            .l2_len = 0,
+            .l3_len = 0,
+            .l4_len = 0,
+            .seq = 0,
+        };
+
+        try zlink.buffer.copyFrom(&buf, &payload);
+        try zlink.tcp.write(&buf, .{
+            .src_port = 12345,
+            .dst_port = 8080,
+            .seq_num = seq,
+            .ack_num = 1,
+            .data_offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK),
+            .window = 65535,
+            .checksum = 0,
+            .urgent_ptr = 0,
+        });
+        try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+            0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.tcp),
+            zlink.tcp.TCP_HDR_MIN_SIZE + @as(u16, @intCast(payload.len)),
+        ));
+        try zlink.ethernet.buildFrame(&buf, 
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, 
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, 
+            zlink.ethernet.ETHER_TYPE_IPV4);
+
+        var final_frame: [1500]u8 = undefined;
+        const frame_slice = zlink.buffer.sliceConst(&buf);
+        @memcpy(final_frame[0..frame_slice.len], frame_slice);
+        
+        // Ingest into engine
+        try server.ingestFrame(.{ .data = final_frame[0..frame_slice.len] });
+
+        // App consumes the data to prevent SPSC Ring full
+        _ = server.pollEvent(); // Clear recv_ready event
+        while (true) {
+            const n = server.recv(conn, out_buf[0..]) catch |err| {
+                if (err == error.WouldBlock) break;
+                return err;
+            };
+            _ = n;
+        }
+        
+        seq += payload.len;
+    }
+
+    const total_ns = timer.elapsedNs();
+    const avg_ns = total_ns / iterations;
+    const ops_per_sec = (iterations * std.time.ns_per_s) / total_ns;
+    const mb_per_sec = (total_bytes * std.time.ns_per_s) / (total_ns * 1024 * 1024);
+
+    std.debug.print(
+        \\[perf] TCP RX Throughput (Fast-Path + OOO + SPSC Ring)
+        \\  iterations : {d}
+        \\  total_ns   : {d} ns ({d} ms)
+        \\  avg_ns     : {d} ns/pkt
+        \\  throughput : {d} pkts/s
+        \\  bandwidth  : {d} MB/s
+        \\
+    , .{ iterations, total_ns, total_ns / std.time.ns_per_ms, avg_ns, ops_per_sec, mb_per_sec });
 }

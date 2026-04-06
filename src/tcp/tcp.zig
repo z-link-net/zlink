@@ -105,7 +105,7 @@ pub fn flags(hdr: *const TcpHdr) u8 {
 /// 逐字节读取，避免 @alignCast 对未对齐输入的 panic
 /// TcpView 中不包含 hdr 字段（没有安全引用）；所有信息通过 TcpView 的显式字段访问
 pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
-    if (buf.len < TCP_HDR_MIN_SIZE) return core.Error.Invalid;
+    if (buf.data_len < TCP_HDR_MIN_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
     if (data.len < TCP_HDR_MIN_SIZE) return core.Error.Invalid;
@@ -121,10 +121,10 @@ pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
 
     const offset_bytes = dataOffsetBytesNative(data_offset_flags_wire);
     if (offset_bytes < TCP_HDR_MIN_SIZE or offset_bytes > TCP_HDR_MAX_SIZE) return core.Error.Invalid;
-    if (buf.len < offset_bytes) return core.Error.Invalid;
+    if (buf.data_len < offset_bytes) return core.Error.Invalid;
 
     const tcp_flags = @as(u8, @truncate(data_offset_flags_wire)) & 0xFF;
-    const payload_len: u16 = if (buf.len > offset_bytes) buf.len - offset_bytes else 0;
+    const payload_len: u16 = if (buf.data_len > offset_bytes) buf.data_len - offset_bytes else 0;
 
     // hdr 存储本地字节序字段（parse 后突出的字段均为本地字节序）
     const hdr = TcpHdr{
@@ -248,13 +248,18 @@ test "tcp parse and write" {
 
     var data: [128]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 128,
-        .len = 0,
-        .capacity = 128,
+        .buf_addr = &data,
+        .data_off = 128,
+        .data_len = 0,
+        .buf_len = 128,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const test_payload = "hello";
@@ -273,7 +278,7 @@ test "tcp parse and write" {
     };
     try write(&buf, hdr);
 
-    try testing.expectEqual(TCP_HDR_MIN_SIZE + test_payload.len, buf.len);
+    try testing.expectEqual(TCP_HDR_MIN_SIZE + test_payload.len, buf.data_len);
 
     const view = try parse(&buf);
     try testing.expectEqual(@as(u16, 12345), std.mem.bigToNative(u16, view.hdr.src_port));

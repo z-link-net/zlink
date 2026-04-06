@@ -52,7 +52,7 @@ pub const EthView = struct {
 /// 解析以太网帧头
 /// Parse ethernet header from buffer
 pub fn parse(buf: *mem.Buffer) core.Error!EthView {
-    if (buf.len < ETH_HDR_SIZE) return core.Error.Invalid;
+    if (buf.data_len < ETH_HDR_SIZE) return core.Error.Invalid;
 
     const data = mem.sliceConst(buf);
 
@@ -70,7 +70,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!EthView {
             .ether_type = ether_type,
         },
         .payload_offset = ETH_HDR_SIZE,
-        .payload_len = buf.len - ETH_HDR_SIZE,
+        .payload_len = buf.data_len - ETH_HDR_SIZE,
     };
 }
 
@@ -127,13 +127,18 @@ test "ethernet parse and write" {
 
     var data: [64]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 64,
-        .len = 0,
-        .capacity = 64,
+        .buf_addr = &data,
+        .data_off = 64,
+        .data_len = 0,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const test_payload = "hello";
@@ -143,7 +148,7 @@ test "ethernet parse and write" {
     const src = core.MacAddr{ 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB };
 
     try buildFrame(&buf, dst, src, ETHER_TYPE_IPV4);
-    try testing.expectEqual(@as(u16, ETH_HDR_SIZE + test_payload.len), buf.len);
+    try testing.expectEqual(@as(u16, ETH_HDR_SIZE + test_payload.len), buf.data_len);
 
     const view = try parse(&buf);
     try testing.expectEqualSlices(u8, &dst, &view.hdr.dst);

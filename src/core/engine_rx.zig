@@ -43,27 +43,37 @@ pub const RxCtx = struct {
 
 /// 借用缓冲区（从外部 slice 创建不拥有的 Buffer 视图）
 pub fn borrowedBuffer(data: []const u8) buffer_mod.Buffer {
-    return .{
-        .data = @constCast(data.ptr),
-        .head = 0,
-        .len = @intCast(data.len),
-        .capacity = @intCast(data.len),
+    return buffer_mod.Buffer{
+        .buf_addr = @constCast(data.ptr),
+        .data_off = 0,
+        .data_len = @intCast(data.len),
+        .buf_len = @intCast(data.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 }
 
-/// 从父缓冲区截取子视图
+/// 从现有缓冲区创建子缓冲区视图
 pub fn subBuffer(buf: *const buffer_mod.Buffer, offset: u16, len: u16) buffer_mod.Buffer {
-    return .{
-        .data = buf.data,
-        .head = buf.head + offset,
-        .len = len,
-        .capacity = buf.capacity,
+    return buffer_mod.Buffer{
+        .buf_addr = buf.buf_addr,
+        .data_off = buf.data_off + offset,
+        .data_len = len,
+        .buf_len = buf.buf_len,
         .owner_core = buf.owner_core,
-        .refcnt = buf.refcnt,
-        .flags = buf.flags,
+        .refcnt = 1,
+        .ol_flags = buf.ol_flags,
+        .next = null,
+        .l2_len = buf.l2_len,
+        .l3_len = buf.l3_len,
+        .l4_len = buf.l4_len,
+        .seq = buf.seq,
     };
 }
 
@@ -215,5 +225,5 @@ pub fn handleIcmpv6(
     buf: *buffer_mod.Buffer,
 ) types.Error!Icmpv6MatchResult {
     _ = try icmpv6_mod.parse(buf);
-    return Icmpv6MatchResult{ .payload_len = @intCast(buf.len) };
+    return Icmpv6MatchResult{ .payload_len = @intCast(buf.data_len) };
 }

@@ -19,13 +19,18 @@ fn makeIpv4UdpFrame(
 ) ![128]u8 {
     var storage: [128]u8 = [_]u8{0} ** 128;
     var buf = zlink.buffer.Buffer{
-        .data = storage[0..].ptr,
-        .head = @intCast(storage.len),
-        .len = 0,
-        .capacity = @intCast(storage.len),
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, payload);
@@ -49,33 +54,40 @@ fn makeIpv4UdpFrame(
     return out;
 }
 
-fn makeIpv4TcpFrame(
+fn makeIpv4TcpFrameEx(
     src_mac: zlink.MacAddr,
     dst_mac: zlink.MacAddr,
     src_ip: zlink.Ipv4Addr,
     dst_ip: zlink.Ipv4Addr,
     src_port: zlink.Port,
     dst_port: zlink.Port,
+    seq: u32,
+    ack: u32,
     flags: u8,
     payload: []const u8,
 ) ![160]u8 {
     var storage: [160]u8 = [_]u8{0} ** 160;
     var buf = zlink.buffer.Buffer{
-        .data = storage[0..].ptr,
-        .head = @intCast(storage.len),
-        .len = 0,
-        .capacity = @intCast(storage.len),
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, payload);
     try zlink.tcp.write(&buf, .{
         .src_port = src_port,
         .dst_port = dst_port,
-        .seq_num = 1,
-        .ack_num = 2,
+        .seq_num = seq,
+        .ack_num = ack,
         .data_offset_flags = zlink.tcp.buildOffsetFlags(5, flags),
         .window = 65535,
         .checksum = 0,
@@ -93,6 +105,19 @@ fn makeIpv4TcpFrame(
     const frame = zlink.buffer.sliceConst(&buf);
     @memcpy(out[0..frame.len], frame);
     return out;
+}
+
+fn makeIpv4TcpFrame(
+    src_mac: zlink.MacAddr,
+    dst_mac: zlink.MacAddr,
+    src_ip: zlink.Ipv4Addr,
+    dst_ip: zlink.Ipv4Addr,
+    src_port: zlink.Port,
+    dst_port: zlink.Port,
+    flags: u8,
+    payload: []const u8,
+) ![160]u8 {
+    return makeIpv4TcpFrameEx(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, 1, 2, flags, payload);
 }
 
 test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
@@ -233,38 +258,53 @@ test "integration: engine writeNextTx serializes ipv4 udp frame skeleton" {
     const written = try engine.writeNextTx(out[0..]);
 
     var frame_buf = zlink.buffer.Buffer{
-        .data = out[0..written].ptr,
-        .head = 0,
-        .len = @intCast(written),
-        .capacity = @intCast(written),
+        .buf_addr = out[0..written].ptr,
+        .data_off = 0,
+        .data_len = @intCast(written),
+        .buf_len = @intCast(written),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const eth = try zlink.ethernet.parse(&frame_buf);
     try testing.expectEqual(zlink.ethernet.ETHER_TYPE_IPV4, eth.hdr.ether_type);
 
     var ip_buf = zlink.buffer.Buffer{
-        .data = out[eth.payload_offset..written].ptr,
-        .head = 0,
-        .len = eth.payload_len,
-        .capacity = eth.payload_len,
+        .buf_addr = out[eth.payload_offset..written].ptr,
+        .data_off = 0,
+        .data_len = eth.payload_len,
+        .buf_len = eth.payload_len,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
     const ip4 = try zlink.ipv4.parse(&ip_buf);
     try testing.expectEqual(@as(u8, @intFromEnum(zlink.Proto.udp)), ip4.hdr.proto);
 
     var udp_buf = zlink.buffer.Buffer{
-        .data = out[eth.payload_offset + ip4.payload_offset .. written].ptr,
-        .head = 0,
-        .len = ip4.payload_len,
-        .capacity = ip4.payload_len,
+        .buf_addr = out[eth.payload_offset + ip4.payload_offset .. written].ptr,
+        .data_off = 0,
+        .data_len = ip4.payload_len,
+        .buf_len = ip4.payload_len,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
     const udp = try zlink.udp.parse(&udp_buf);
     try testing.expectEqual(@as(zlink.Port, 5353), udp.hdr.src_port);
@@ -293,39 +333,54 @@ test "integration: engine writeNextTx serializes ipv6 udp frame with destination
     const written = try engine.writeNextTx(out[0..]);
 
     var frame_buf = zlink.buffer.Buffer{
-        .data = out[0..written].ptr,
-        .head = 0,
-        .len = @intCast(written),
-        .capacity = @intCast(written),
+        .buf_addr = out[0..written].ptr,
+        .data_off = 0,
+        .data_len = @intCast(written),
+        .buf_len = @intCast(written),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const eth = try zlink.ethernet.parse(&frame_buf);
     try testing.expectEqual(zlink.ethernet.ETHER_TYPE_IPV6, eth.hdr.ether_type);
 
     var ip_buf = zlink.buffer.Buffer{
-        .data = out[eth.payload_offset..written].ptr,
-        .head = 0,
-        .len = eth.payload_len,
-        .capacity = eth.payload_len,
+        .buf_addr = out[eth.payload_offset..written].ptr,
+        .data_off = 0,
+        .data_len = eth.payload_len,
+        .buf_len = eth.payload_len,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
     const ip6 = try zlink.ipv6.parse(&ip_buf);
     try testing.expectEqualSlices(u8, &cfg.ipv6_addr.?, &ip6.hdr.src);
     try testing.expectEqualSlices(u8, &dst_ip6, &ip6.hdr.dst);
 
     var udp_buf = zlink.buffer.Buffer{
-        .data = out[eth.payload_offset + ip6.payload_offset .. written].ptr,
-        .head = 0,
-        .len = ip6.payload_len,
-        .capacity = ip6.payload_len,
+        .buf_addr = out[eth.payload_offset + ip6.payload_offset .. written].ptr,
+        .data_off = 0,
+        .data_len = ip6.payload_len,
+        .buf_len = ip6.payload_len,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
     const udp = try zlink.udp.parse(&udp_buf);
     try testing.expectEqual(@as(zlink.Port, 5353), udp.hdr.src_port);
@@ -383,13 +438,18 @@ test "integration: engine handles unsupported l3 protocol" {
 
     var storage: [64]u8 = [_]u8{0} ** 64;
     var buf = zlink.buffer.Buffer{
-        .data = storage[0..].ptr,
-        .head = @intCast(storage.len),
-        .len = 0,
-        .capacity = @intCast(storage.len),
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const payload = "test";
@@ -417,13 +477,18 @@ test "integration: engine handles unsupported l4 protocol" {
 
     var storage: [64]u8 = [_]u8{0} ** 64;
     var buf = zlink.buffer.Buffer{
-        .data = storage[0..].ptr,
-        .head = @intCast(storage.len),
-        .len = 0,
-        .capacity = @intCast(storage.len),
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const payload = "test";
@@ -773,13 +838,18 @@ test "boundary: udp payload_len near MTU" {
     var large_payload: [1400]u8 = [_]u8{0xAB} ** 1400;
     var storage: [1600]u8 = [_]u8{0} ** 1600;
     var buf = zlink.buffer.Buffer{
-        .data = storage[0..].ptr,
-        .head = @intCast(storage.len),
-        .len = 0,
-        .capacity = @intCast(storage.len),
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try zlink.buffer.copyFrom(&buf, large_payload[0..1400]);
@@ -888,13 +958,18 @@ test "error: unsupported protocol" {
 
     var storage: [64]u8 = [_]u8{0} ** 64;
     var buf = zlink.buffer.Buffer{
-        .data = storage[0..].ptr,
-        .head = @intCast(storage.len),
-        .len = 0,
-        .capacity = @intCast(storage.len),
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
@@ -1025,4 +1100,252 @@ test "memory: tcp connection lifecycle no leak" {
         var tx_buf: [1500]u8 = undefined;
         _ = engine.writeNextTx(&tx_buf) catch {};
     }
+}
+
+test "integration: engine ingestBatch handles multiple frames correctly" {
+    const testing = std.testing;
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    var storage: [100][128]u8 = undefined;
+    var bufs: [100]*zlink.buffer.PacketBuf = undefined;
+
+    const payload = "batch_test";
+
+    // 构造 100 个 UDP 帧
+    for (0..100) |i| {
+        const frame = try makeIpv4UdpFrame(
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+            0xC0A80102,
+            0xC0A80101,
+            12345,
+            80,
+            payload,
+        );
+        storage[i] = frame;
+
+        bufs[i] = try engine.pool.alloc(0);
+        try zlink.buffer.copyFrom(bufs[i], storage[i][0 .. 14 + 20 + 8 + payload.len]);
+        bufs[i].data_off = 0;
+        bufs[i].data_len = @intCast(14 + 20 + 8 + payload.len);
+    }
+
+    engine.ingestBatch(bufs[0..], 1000);
+
+    const stats = engine.getStats();
+    try testing.expectEqual(@as(u64, 100), stats.rx_frames);
+
+    // 回收引用
+    for (0..100) |i| {
+        engine.pool.free(bufs[i]);
+    }
+}
+
+fn makeIpv4TcpFrameLarge(
+    src_mac: zlink.MacAddr,
+    dst_mac: zlink.MacAddr,
+    src_ip: zlink.Ipv4Addr,
+    dst_ip: zlink.Ipv4Addr,
+    src_port: zlink.Port,
+    dst_port: zlink.Port,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: []const u8,
+) ![1500]u8 {
+    var storage: [1500]u8 = [_]u8{0} ** 1500;
+    var buf = zlink.buffer.Buffer{
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+
+    try zlink.buffer.copyFrom(&buf, payload);
+    try zlink.tcp.write(&buf, .{
+        .src_port = src_port,
+        .dst_port = dst_port,
+        .seq_num = seq,
+        .ack_num = ack,
+        .data_offset_flags = zlink.tcp.buildOffsetFlags(5, flags),
+        .window = 65535,
+        .checksum = 0,
+        .urgent_ptr = 0,
+    });
+    try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+        src_ip,
+        dst_ip,
+        @intFromEnum(zlink.Proto.tcp),
+        zlink.tcp.TCP_HDR_MIN_SIZE + @as(u16, @intCast(payload.len)),
+    ));
+    try zlink.ethernet.buildFrame(&buf, dst_mac, src_mac, zlink.ethernet.ETHER_TYPE_IPV4);
+
+    var out: [1500]u8 = [_]u8{0} ** 1500;
+    const frame = zlink.buffer.sliceConst(&buf);
+    @memcpy(out[0..frame.len], frame);
+    return out;
+}
+
+test "integration: tcp ooo assembly and spsc ring delivery" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    // Server listens
+    _ = try server.listen(8080);
+
+    // Create a mock established connection
+    const conn = try server.sessions.createAcceptedTcpHandle(8080);
+
+    // Verify session's rcv_nxt
+    var session = server.sessions.getByConnHandle(conn).?;
+    session.tcp_ctrl.rcv_nxt = 1000; // Force expected seq to 1000
+
+    // Send seq=2000 (length=4)
+    const pkt2000 = try makeIpv4TcpFrameEx(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        8080,
+        2000,
+        1,
+        zlink.tcp.TCP_FLAG_ACK,
+        "data",
+    );
+    try server.ingestFrame(.{ .data = pkt2000[0..58] });
+    try testing.expect(server.pollEvent() == null); // No event, buffered
+
+    // Send seq=1004 (length=996) to fill gap
+    var large_payload: [996]u8 = [_]u8{'A'} ** 996;
+    const pkt1004 = try makeIpv4TcpFrameLarge(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        8080,
+        1004,
+        1,
+        zlink.tcp.TCP_FLAG_ACK,
+        &large_payload,
+    );
+    try server.ingestFrame(.{ .data = pkt1004[0..1050] });
+    try testing.expect(server.pollEvent() == null); // Still a gap at 1000
+
+    // Send seq=1000 (length=4) to close gap
+    const pkt1000 = try makeIpv4TcpFrameEx(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        8080,
+        1000,
+        1,
+        zlink.tcp.TCP_FLAG_ACK,
+        "head",
+    );
+    try server.ingestFrame(.{ .data = pkt1000[0..58] });
+
+    // Should trigger recv_ready with 4 + 996 = 1000 bytes, plus the 2000 seq (4 bytes), total 1004!
+    const ev_ready = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev_ready.typ);
+    try testing.expectEqual(@as(u32, 1004), ev_ready.readable_bytes);
+
+    var out_buf: [2048]u8 = undefined;
+    var total_recv: usize = 0;
+    while (true) {
+        const n = server.recv(conn, out_buf[total_recv..]) catch |err| {
+            if (err == error.WouldBlock) break;
+            return err;
+        };
+        total_recv += n;
+    }
+    try testing.expectEqual(@as(usize, 1004), total_recv);
+    try testing.expectEqualStrings("head", out_buf[0..4]);
+    try testing.expectEqualStrings("data", out_buf[1000..1004]);
+}
+
+test "integration: tcp syn flood defense" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    _ = try server.listen(8080);
+
+    var prng = std.Random.DefaultPrng.init(0);
+    const rng = prng.random();
+
+    // Send 10,000 SYNs from random IPs (100,000 takes too long in zig test -O Debug)
+    var i: u32 = 0;
+    while (i < 10000) : (i += 1) {
+        const src_ip = rng.int(u32);
+        const src_port = rng.intRangeAtMost(u16, 1024, 65535);
+
+        const syn_frame = try makeIpv4TcpFrameEx(
+            .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+            .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+            src_ip,
+            0xC0A80102,
+            src_port,
+            8080,
+            100,
+            0,
+            zlink.tcp.TCP_FLAG_SYN,
+            "",
+        );
+        try server.ingestFrame(.{ .data = syn_frame[0..54] });
+
+        // Discard the accept_ready event
+        _ = server.pollEvent();
+
+        // Drain tx_ring periodically so pool doesn't run out of memory
+        var tmp_tx: [1024]*zlink.buffer.PacketBuf = undefined;
+        const n = server.flushTx(&tmp_tx);
+
+        // Check one SYN-ACK packet on the last iteration
+        if (i == 9999 and n > 0) {
+            const syn_ack_pkt = tmp_tx[0];
+            const eth = try zlink.ethernet.parse(syn_ack_pkt);
+            syn_ack_pkt.data_off += eth.payload_offset;
+            syn_ack_pkt.data_len = eth.payload_len;
+
+            const ip4 = try zlink.ipv4.parse(syn_ack_pkt);
+            syn_ack_pkt.data_off += ip4.payload_offset;
+            syn_ack_pkt.data_len = ip4.payload_len;
+
+            const tcp = try zlink.tcp.parse(syn_ack_pkt);
+            try testing.expect((tcp.flags & zlink.tcp.TCP_FLAG_SYN) != 0);
+            try testing.expect((tcp.flags & zlink.tcp.TCP_FLAG_ACK) != 0);
+        }
+
+        for (tmp_tx[0..n]) |pkt| {
+            server.pool.free(pkt);
+        }
+    }
+
+    // Verify no sessions were allocated
+    var allocated_sessions: u32 = 0;
+    for (server.sessions.sessions) |session| {
+        if (session.in_use and session.state != .listening) {
+            allocated_sessions += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), allocated_sessions);
+
+    // Verify tx_frames is 10,000
+    try testing.expectEqual(@as(u64, 10000), server.stats.tx_frames);
 }

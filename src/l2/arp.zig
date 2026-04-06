@@ -17,6 +17,7 @@
 const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
+const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const iface_mod = @import("../l3/iface.zig");
 
 /// ARP操作码
@@ -32,44 +33,32 @@ pub const ARP_CACHE_SIZE = 1024;
 /// ARP cache timeout (nanoseconds, 30 seconds)
 pub const ARP_CACHE_TIMEOUT_NS = 30 * 1000 * 1000 * 1000;
 
-/// ARP缓存条目
-/// ARP cache entry
-pub const Entry = struct {
-    /// IP地址
+pub const ArpState = enum {
+    incomplete,
+    reachable,
+    stale,
+    delay,
+    probe,
+};
+
+pub const ArpEntry = struct {
     ip: core.Ipv4Addr,
-    /// MAC地址
     mac: core.MacAddr,
-    /// 过期时间 (纳秒)
-    expires_at_ns: u64,
-    /// 是否有效
+    state: ArpState,
+    updated_at: u64,
+
+    // 挂起队列：当处于 incomplete 时，暂存待发送的 PacketBuf
+    pending_queue: ?*mem.PacketBuf,
+    retries: u8,
+
+    // 兼容旧接口
     valid: bool,
-};
-
-/// 待发送数据包
-/// Pending TX packet
-pub const PendingTx = struct {
-    /// 目标IP地址
-    target_ip: core.Ipv4Addr,
-    /// 数据缓冲区
-    buf: *mem.Buffer,
-    /// 入队时间 (纳秒)
-    enqueued_at_ns: u64,
-};
-
-/// ARP解析状态
-/// ARP resolution state
-pub const Pending = struct {
-    /// 目标IP地址
-    target_ip: core.Ipv4Addr,
-    /// 最后请求时间 (纳秒)
-    last_request_ns: u64,
-    /// 重试次数
-    retry_count: u8,
+    expires_at_ns: u64,
 };
 
 /// ARP头结构
 /// ARP header structure
-pub const ArpHdr = struct {
+pub const ArpHdr = packed struct {
     /// 硬件类型 (1=以太网)
     htype: u16,
     /// 协议类型 (0x0800=IPv4)
@@ -94,7 +83,7 @@ pub const ArpHdr = struct {
 /// ARP cache
 pub const ArpCache = struct {
     /// 缓存条目
-    entries: [ARP_CACHE_SIZE]Entry,
+    entries: [ARP_CACHE_SIZE]ArpEntry,
     /// 条目数量
     count: u32,
 
@@ -108,7 +97,27 @@ pub const ArpCache = struct {
         return cache;
     }
 
-    /// 查找ARP条目
+    /// 收到 ARP Reply 时的回放处理
+    pub fn onArpReply(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64, tx_ring: *spsc_ring_mod.SpscRing) void {
+        if (self.get(ip)) |entry| {
+            entry.mac = mac;
+            entry.state = .reachable;
+            entry.updated_at = now_ns;
+
+            var curr = entry.pending_queue;
+            entry.pending_queue = null; // 清空挂起队列
+
+            // 回放所有被挂起的报文
+            while (curr) |pkt| {
+                const next = pkt.next;
+                pkt.next = null;
+                // 这里应该填充 MAC 头，实际通过 engine_tx 或是直接操作 buffer
+                // 由于此处没有 engine local_mac，简化处理为由外层负责或假设 MAC 已经填好
+                _ = tx_ring.push(pkt); // 重新进入发送队列
+                curr = next;
+            }
+        }
+    }
     pub fn lookup(self: *ArpCache, ip: core.Ipv4Addr, now_ns: u64) ?core.MacAddr {
         for (&self.entries) |*entry| {
             if (entry.valid and entry.ip == ip) {
@@ -116,10 +125,37 @@ pub const ArpCache = struct {
                     return entry.mac;
                 }
                 entry.valid = false;
+                entry.state = .stale;
                 self.count -= 1;
             }
         }
         return null;
+    }
+
+    /// 获取或创建 incomplete 条目
+    pub fn getOrCreateIncomplete(self: *ArpCache, ip: core.Ipv4Addr, now_ns: u64) *ArpEntry {
+        for (&self.entries) |*entry| {
+            if (entry.valid and entry.ip == ip) {
+                return entry;
+            }
+        }
+
+        for (&self.entries) |*entry| {
+            if (!entry.valid) {
+                entry.ip = ip;
+                entry.mac = [_]u8{0} ** 6;
+                entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+                entry.valid = true;
+                entry.state = .incomplete;
+                entry.updated_at = now_ns;
+                entry.pending_queue = null;
+                entry.retries = 0;
+                self.count += 1;
+                return entry;
+            }
+        }
+        // 如果满了，返回第一个 (这里只是简单处理)
+        return &self.entries[0];
     }
 
     /// 添加ARP条目
@@ -128,6 +164,8 @@ pub const ArpCache = struct {
             if (entry.valid and entry.ip == ip) {
                 entry.mac = mac;
                 entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+                entry.state = .reachable;
+                entry.updated_at = now_ns;
                 return;
             }
         }
@@ -138,6 +176,10 @@ pub const ArpCache = struct {
                 entry.mac = mac;
                 entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
                 entry.valid = true;
+                entry.state = .reachable;
+                entry.updated_at = now_ns;
+                entry.pending_queue = null;
+                entry.retries = 0;
                 self.count += 1;
                 return;
             }

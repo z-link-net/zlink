@@ -119,7 +119,7 @@ pub fn isFragmented(hdr: *const Ipv4Hdr) bool {
 /// 逐字节读取，避免 @alignCast 对未对齐输入缓冲区的 panic。
 /// 返回的 Ipv4View.hdr 中所有多字节字段均为本地字节序。
 pub fn parse(buf: *mem.Buffer) core.Error!Ipv4View {
-    if (buf.len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
+    if (buf.data_len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
     if (data.len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
@@ -151,8 +151,8 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv4View {
     if (version(&hdr) != 4) return core.Error.Invalid;
 
     const hlen = headerLen(&hdr);
-    if (hlen < IPV4_HDR_MIN_SIZE or hlen > buf.len) return core.Error.Invalid;
-    if (total_len < hlen or total_len > buf.len) return core.Error.Invalid;
+    if (hlen < IPV4_HDR_MIN_SIZE or hlen > buf.data_len) return core.Error.Invalid;
+    if (total_len < hlen or total_len > buf.data_len) return core.Error.Invalid;
 
     return Ipv4View{
         .hdr = hdr,
@@ -218,7 +218,7 @@ pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
 /// 参数 buf: 缓冲区指针
 /// 返回: 校验和是否正确
 pub fn verifyChecksum(buf: *mem.Buffer) bool {
-    if (buf.len < IPV4_HDR_MIN_SIZE) return false;
+    if (buf.data_len < IPV4_HDR_MIN_SIZE) return false;
 
     const data = mem.slice(buf);
     if (data.len < IPV4_HDR_MIN_SIZE) return false;

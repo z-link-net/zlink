@@ -132,7 +132,7 @@ pub const SliceView = struct {
     pub fn subView(self: SliceView, start: usize, end: usize) SliceView {
         return SliceView{
             .ptr = self.ptr + start,
-            .len = end - start,
+            .data_len = end - start,
         };
     }
 };
@@ -140,8 +140,8 @@ pub const SliceView = struct {
 /// 从缓冲区创建零拷贝视图
 pub fn viewFromBuffer(buf: *const mem.Buffer) SliceView {
     return SliceView{
-        .ptr = buf.data.ptr + buf.head,
-        .len = buf.len,
+        .ptr = buf.data.ptr + buf.data_off,
+        .data_len = buf.data_len,
     };
 }
 
@@ -253,7 +253,7 @@ pub const BatchPipeline = struct {
 
 /// 预取数据到缓存
 pub fn prefetch(buf: *const mem.Buffer) void {
-    const ptr = buf.data.ptr + buf.head;
+    const ptr = buf.data.ptr + buf.data_off;
     std.mem.doNotOptimizeAway(ptr[0]);
 }
 
@@ -273,13 +273,18 @@ test "batch processing" {
 
     var data: [64]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 64,
-        .len = 0,
-        .capacity = 64,
+        .buf_addr = &data,
+        .data_off = 64,
+        .data_len = 0,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try batch.add(&buf, 64, 0);
@@ -304,13 +309,18 @@ test "batch context" {
 
     var data: [64]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 64,
-        .len = 0,
-        .capacity = 64,
+        .buf_addr = &data,
+        .data_off = 64,
+        .data_len = 0,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try ctx.rx_batch.add(&buf, 64, 0);
@@ -328,13 +338,18 @@ test "slice view zero copy" {
     @memset(&data, 0xAB);
 
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 0,
-        .len = 64,
-        .capacity = 64,
+        .buf_addr = &data,
+        .data_off = 0,
+        .data_len = 64,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const view = viewFromBuffer(&buf);

@@ -44,13 +44,18 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     if (out.len < meta.frame_len) return types.Error.NoMem;
 
     var buf = buffer_mod.Buffer{
-        .data = out.ptr,
-        .head = @intCast(out.len),
-        .len = 0,
-        .capacity = @intCast(out.len),
+        .buf_addr = out.ptr,
+        .data_off = 0,
+        .data_len = 0,
+        .buf_len = @intCast(out.len),
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
     buffer_mod.clear(&buf);
 
@@ -58,8 +63,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
         const start = out.len - meta.payload_len;
         if (payload_data.len < meta.payload_len) return types.Error.Invalid;
         @memcpy(out[start..out.len], payload_data[0..meta.payload_len]);
-        buf.head = @intCast(start);
-        buf.len = meta.payload_len;
+        buf.data_off = @intCast(start);
+        buf.data_len = meta.payload_len;
     }
 
     const l4_len: u16 = switch (meta.l4_proto orelse return types.Error.NotSupported) {
@@ -149,5 +154,5 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     const frame_data = buffer_mod.sliceConst(&buf);
     std.mem.copyForwards(u8, out[0..frame_data.len], frame_data);
 
-    return buf.len;
+    return buf.data_len;
 }

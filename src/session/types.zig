@@ -195,6 +195,7 @@ pub const Stats = struct {
     rx_dropped_unsupported_proto: u64 = 0,
     rx_dropped_invalid_frame: u64 = 0,
     rx_dropped_checksum_fail: u64 = 0,
+    tx_dropped_queue_full: u64 = 0,
 };
 
 /// TCP连接状态

@@ -44,7 +44,7 @@ pub const UdpView = struct {
 /// 逐字节读取，避免 @alignCast 对未对齐缓冲区的 panic。
 /// 返回的 UdpView.hdr 中所有字段均为本地字节序。
 pub fn parse(buf: *mem.Buffer) core.Error!UdpView {
-    if (buf.len < UDP_HDR_SIZE) return core.Error.Invalid;
+    if (buf.data_len < UDP_HDR_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
     if (data.len < UDP_HDR_SIZE) return core.Error.Invalid;
@@ -155,13 +155,18 @@ test "udp parse and write" {
 
     var data: [128]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 128,
-        .len = 0,
-        .capacity = 128,
+        .buf_addr = &data,
+        .data_off = 128,
+        .data_len = 0,
+        .buf_len = 128,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const test_payload = "hello";
@@ -175,7 +180,7 @@ test "udp parse and write" {
     };
     try write(&buf, hdr);
 
-    try testing.expectEqual(UDP_HDR_SIZE + test_payload.len, buf.len);
+    try testing.expectEqual(UDP_HDR_SIZE + test_payload.len, buf.data_len);
 
     const view = try parse(&buf);
     try testing.expectEqual(@as(u16, 12345), view.hdr.src_port);

@@ -96,7 +96,7 @@ pub fn flowLabel(hdr: *const Ipv6Hdr) u32 {
 /// Parse IPv6 header from buffer
 /// 返回 Ipv6Hdr 中所有多字节字段均为本地字节序
 pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
-    if (buf.len < IPV6_HDR_SIZE) return core.Error.Invalid;
+    if (buf.data_len < IPV6_HDR_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
     if (data.len < IPV6_HDR_SIZE) return core.Error.Invalid;
@@ -248,13 +248,18 @@ test "ipv6 parse and write" {
 
     var data: [128]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 128,
-        .len = 0,
-        .capacity = 128,
+        .buf_addr = &data,
+        .data_off = 128,
+        .data_len = 0,
+        .buf_len = 128,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const test_payload = "hello";
@@ -267,7 +272,7 @@ test "ipv6 parse and write" {
     const hdr = buildHeader(src, dst, IPV6_NEXT_TCP, @intCast(test_payload.len));
     try write(&buf, hdr);
 
-    try testing.expectEqual(IPV6_HDR_SIZE + test_payload.len, buf.len);
+    try testing.expectEqual(IPV6_HDR_SIZE + test_payload.len, buf.data_len);
 
     const view = try parse(&buf);
     try testing.expectEqual(@as(u8, 6), version(&view.hdr));
@@ -305,19 +310,24 @@ test "ipv6 build -> write -> parse roundtrip" {
     // 写入缓冲区
     var storage: [128]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &storage,
-        .head = storage.len,
-        .len = 0,
-        .capacity = storage.len,
+        .buf_addr = &storage,
+        .data_off = storage.len,
+        .data_len = 0,
+        .buf_len = storage.len,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     try write(&buf, hdr);
 
     // 验证写入长度
-    try testing.expectEqual(IPV6_HDR_SIZE, buf.len);
+    try testing.expectEqual(IPV6_HDR_SIZE, buf.data_len);
 
     // 解析回来
     const parsed = try parse(&buf);
@@ -342,13 +352,18 @@ test "ipv6 parse checks minimal limits and structural faults" {
 
     var storage: [1500]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &storage,
-        .head = storage.len,
-        .len = 0,
-        .capacity = storage.len,
+        .buf_addr = &storage,
+        .data_off = storage.len,
+        .data_len = 0,
+        .buf_len = storage.len,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     // EdgeCase 1: Insufficient buffer len
@@ -356,10 +371,10 @@ test "ipv6 parse checks minimal limits and structural faults" {
     try testing.expectError(core.Error.Invalid, parse(&buf));
 
     // Reset buffer
-    buf.head = storage.len;
-    buf.len = 0;
+    buf.data_off = storage.len;
+    buf.data_len = 0;
 
-    // EdgeCase 2: Validate payload_len overflow (requires > buf.len bound)
+    // EdgeCase 2: Validate payload_len overflow (requires > buf.data_len bound)
     const src: core.Ipv6Addr = [_]u8{0} ** 16;
     const dst: core.Ipv6Addr = [_]u8{0} ** 16;
     const hdr = buildHeader(src, dst, IPV6_NEXT_UDP, 5000); // 5000 is way bigger than storage
@@ -369,8 +384,8 @@ test "ipv6 parse checks minimal limits and structural faults" {
     try testing.expectError(core.Error.Invalid, parse(&buf));
 
     // Reset buffer
-    buf.head = storage.len;
-    buf.len = 0;
+    buf.data_off = storage.len;
+    buf.data_len = 0;
 
     // EdgeCase 3: Ensure 0 payload_len cleanly passes and correctly interprets an empty packet payload slice
     const hdr_zero = buildHeader(src, dst, IPV6_NEXT_UDP, 0);

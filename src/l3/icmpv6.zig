@@ -184,7 +184,7 @@ fn ipv6AddrsEqual(a: core.Ipv6Addr, b: core.Ipv6Addr) bool {
 
 /// 解析ICMPv6头
 pub fn parse(buf: *mem.Buffer) core.Error!Icmpv6Hdr {
-    if (buf.len < 4) return core.Error.Invalid;
+    if (buf.data_len < 4) return core.Error.Invalid;
 
     const data = mem.sliceConst(buf);
     return Icmpv6Hdr{
@@ -250,7 +250,7 @@ pub fn buildNeighborAdvert(target: core.Ipv6Addr, mac: core.MacAddr, is_router: 
     std.mem.writeInt(u32, hdr_space[4..8], flags, .big);
     @memcpy(hdr_space[8..24], &target);
 
-    buf.len += 8;
+    buf.data_len += 8;
     const opt_space = mem.slice(buf);
     opt_space[24] = NDP_OPT_TARGET_LINK_ADDR;
     opt_space[25] = 1;
@@ -266,19 +266,19 @@ pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr,
     switch (hdr.msg_type) {
         ICMPV6_ECHO_REQUEST => {},
         ICMPV6_NEIGHBOR_SOLICIT => {
-            if (buf.len >= 24) {
+            if (buf.data_len >= 24) {
                 // handle solicit if needed
             }
         },
         ICMPV6_NEIGHBOR_ADVERT => {
-            if (buf.len >= 24) {
+            if (buf.data_len >= 24) {
                 const flags = std.mem.readInt(u32, data[4..8], .big);
                 const is_router = (flags & 0x80000000) != 0;
 
                 var target_addr: core.Ipv6Addr = undefined;
                 @memcpy(&target_addr, data[8..24]);
 
-                if (buf.len >= 32) {
+                if (buf.data_len >= 32) {
                     const opt_type = data[24];
                     const opt_len = data[25];
                     if (opt_type == NDP_OPT_TARGET_LINK_ADDR and opt_len >= 1) {
@@ -318,19 +318,24 @@ test "icmpv6 echo request" {
 
     var data: [128]u8 = undefined;
     var buf = mem.Buffer{
-        .data = &data,
-        .head = 128,
-        .len = 0,
-        .capacity = 128,
+        .buf_addr = &data,
+        .data_off = 128,
+        .data_len = 0,
+        .buf_len = 128,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
 
     const payload = "hello";
     try buildEchoRequest(1234, 1, payload, &buf);
 
-    try testing.expect(buf.len >= @sizeOf(EchoMsg) + payload.len);
+    try testing.expect(buf.data_len >= @sizeOf(EchoMsg) + payload.len);
 
     const view = try parse(&buf);
     try testing.expectEqual(ICMPV6_ECHO_REQUEST, view.msg_type);

@@ -29,6 +29,37 @@ pub const SessionState = enum {
     closing,
 };
 
+const buffer_mod = @import("../mem/buffer.zig");
+
+/// TCP 特定状态块
+pub const TcpSession = struct {
+    // 接收端 (RX)
+    rcv_nxt: u32 = 0, // 期望收到的下一个 Seq
+    rcv_wnd: u32 = 0, // 当前通告接收窗口
+    ooo_list: ?*buffer_mod.PacketBuf = null, // 乱序报文缓冲链表 (按 seq 排序)
+
+    // 发送端 (TX)
+    snd_una: u32 = 0, // 已发送但未被确认的最小 Seq
+    snd_nxt: u32 = 0, // 下一个要发送的 Seq
+    snd_wnd: u32 = 0, // 对端通告的窗口
+    rtx_list: ?*buffer_mod.PacketBuf = null, // 待重传队列 (已发但未 ACK)
+
+    // OOO 队列硬限相关
+    ooo_bytes: u32 = 0,
+
+    // 快速重传状态
+    dup_ack_cnt: u8 = 0,
+    last_ack: u32 = 0,
+
+    // RTO 相关
+    srtt: u32 = 0,
+    rttvar: u32 = 0,
+    rto: u64 = 0,
+
+    // Fast Path 路由缓存
+    dst_mac: [6]u8 = [_]u8{0} ** 6,
+};
+
 /// 会话条目
 /// Session entry
 pub const Session = struct {
@@ -50,6 +81,8 @@ pub const Session = struct {
     state: SessionState,
     /// TCP状态 (仅TCP使用)
     tcp_state: tcp_state.State,
+    /// TCP 传输可靠性控制块
+    tcp_ctrl: TcpSession = .{},
     /// 是否在使用
     in_use: bool,
     /// 下一个条目 (精确 5-tuple 哈希冲突链)
@@ -274,6 +307,7 @@ pub const SessionTable = struct {
         session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .established;
         session.tcp_state = .closed;
+        session.tcp_ctrl = .{};
         session.in_use = true;
 
         const listener_hash = self.listenerHashKey(.udp, 0, local);
@@ -351,7 +385,8 @@ pub const SessionTable = struct {
         session.addr_family = .ipv4;
         session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .listening;
-        session.tcp_state = .listen;
+        session.tcp_state = .listen; // set to listen state
+        session.tcp_ctrl = .{};
         session.in_use = true;
 
         const listener_hash = self.listenerHashKey(.tcp, 0, local);
@@ -428,6 +463,7 @@ pub const SessionTable = struct {
         session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .established;
         session.tcp_state = .established;
+        session.tcp_ctrl = .{};
         session.in_use = true;
 
         const hash = self.hashKey(key);
@@ -513,6 +549,7 @@ pub const SessionTable = struct {
         session.remote_ip6 = [_]u8{0} ** 16;
         session.state = .connecting;
         session.tcp_state = .syn_sent;
+        session.tcp_ctrl = .{};
         session.in_use = true;
 
         const hash = self.hashKey(key);

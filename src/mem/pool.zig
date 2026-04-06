@@ -57,13 +57,18 @@ pub const Pool = struct {
 
         for (slots, 0..) |*slot, i| {
             slot.meta = buffer.Buffer{
-                .data = @ptrCast(&slot.data),
-                .head = BUFFER_SIZE,
-                .len = 0,
-                .capacity = BUFFER_SIZE,
+                .buf_addr = @ptrCast(&slot.data),
+                .data_off = BUFFER_SIZE,
+                .data_len = 0,
+                .buf_len = BUFFER_SIZE,
                 .owner_core = owner,
                 .refcnt = 0,
-                .flags = .{},
+                .ol_flags = 0,
+                .next = null,
+                .l2_len = 0,
+                .l3_len = 0,
+                .l4_len = 0,
+                .seq = 0,
             };
             slot.next_free = if (i < POOL_SIZE - 1) @as(u32, @intCast(i + 1)) else null;
         }
@@ -97,10 +102,15 @@ pub const Pool = struct {
         self.allocated_count += 1;
 
         slot.meta.owner_core = owner;
-        slot.meta.head = BUFFER_SIZE;
-        slot.meta.len = 0;
+        slot.meta.data_off = BUFFER_SIZE;
+        slot.meta.data_len = 0;
         slot.meta.refcnt = 1;
-        slot.meta.flags = .{};
+        slot.meta.ol_flags = 0;
+        slot.meta.next = null;
+        slot.meta.l2_len = 0;
+        slot.meta.l3_len = 0;
+        slot.meta.l4_len = 0;
+        slot.meta.seq = 0;
 
         return &slot.meta;
     }
@@ -114,7 +124,10 @@ pub const Pool = struct {
             return;
         }
 
-        const idx = self.findSlotIndex(buf) orelse return;
+        const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
+        const offset = @intFromPtr(slot_ptr) - @intFromPtr(self.buffers.ptr);
+        const idx = offset / @sizeOf(BufferSlot);
+
         const slot = &self.buffers[idx];
 
         slot.next_free = self.free_head;

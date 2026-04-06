@@ -13,7 +13,7 @@
 
 ```bash
 # Clone project
-git clone https://github.com/your-org/zlink.git
+git clone https://github.com/netxfw/zlink.git
 cd zlink
 
 # Build project
@@ -481,7 +481,7 @@ A: Add zlink as a Zig dependency in `build.zig.zon`, then add the dependency in 
 
 ## Next Steps
 
-- Read [API Documentation](api_en.md) for detailed interfaces
-- Read [Architecture Documentation](architecture_en.md) for internal implementation
+- Read [API Documentation](03_api_en.md) for detailed interfaces
+- Read [Architecture Documentation](02_architecture_en.md) for internal implementation
 - Check test cases in `tests/` directory
 - Check example code in `examples/` directory

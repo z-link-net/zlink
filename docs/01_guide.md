@@ -13,7 +13,7 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/your-org/zlink.git
+git clone https://github.com/netxfw/zlink.git
 cd zlink
 
 # 构建项目
@@ -481,7 +481,7 @@ A: 将 zlink 作为 Zig 依赖添加到 `build.zig.zon`，然后在 `build.zig` 
 
 ## 下一步
 
-- 阅读 [API 文档](api.md) 了解详细接口
-- 阅读 [架构文档](architecture.md) 了解内部实现
+- 阅读 [API 文档](03_api.md) 了解详细接口
+- 阅读 [架构文档](02_architecture.md) 了解内部实现
 - 查看 `tests/` 目录中的测试用例
 - 查看 `examples/` 目录中的示例代码

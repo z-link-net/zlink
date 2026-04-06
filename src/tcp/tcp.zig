@@ -71,7 +71,54 @@ pub const TcpView = struct {
     window: u16,
     payload_offset: u16,
     payload_len: u16,
+    options: []const u8,
+
+    // TCP Options 解析结果
+    mss: ?u16 = null,
+    wscale: ?u8 = null,
+    sack_permitted: bool = false,
 };
+
+/// 选项类型常量
+pub const OPT_EOL: u8 = 0;
+pub const OPT_NOP: u8 = 1;
+pub const OPT_MSS: u8 = 2;
+pub const OPT_WSCALE: u8 = 3;
+pub const OPT_SACK_PERM: u8 = 4;
+pub const OPT_SACK: u8 = 5;
+pub const OPT_TIMESTAMP: u8 = 8;
+
+/// 解析TCP选项
+fn parseOptions(view: *TcpView) void {
+    var opts = view.options;
+    var i: usize = 0;
+    while (i < opts.len) {
+        const kind = opts[i];
+        if (kind == OPT_EOL) break;
+        if (kind == OPT_NOP) {
+            i += 1;
+            continue;
+        }
+
+        if (i + 1 >= opts.len) break;
+        const len = opts[i + 1];
+        if (len < 2 or i + len > opts.len) break;
+
+        switch (kind) {
+            OPT_MSS => {
+                if (len == 4) view.mss = std.mem.readInt(u16, opts[i + 2 .. i + 4], .big);
+            },
+            OPT_WSCALE => {
+                if (len == 3) view.wscale = opts[i + 2];
+            },
+            OPT_SACK_PERM => {
+                if (len == 2) view.sack_permitted = true;
+            },
+            else => {}, // ignore
+        }
+        i += len;
+    }
+}
 
 /// 获取数据偏移(字节)，输入字段为网络字节序
 /// Get data offset in bytes from a wire-order data_offset_flags value
@@ -138,7 +185,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
         .urgent_ptr = urgent_ptr,
     };
 
-    return TcpView{
+    var view = TcpView{
         .hdr = hdr,
         .seq_num = seq_num,
         .ack_num = ack_num,
@@ -147,7 +194,14 @@ pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
         .window = window,
         .payload_offset = offset_bytes,
         .payload_len = payload_len,
+        .options = if (offset_bytes > TCP_HDR_MIN_SIZE) data[TCP_HDR_MIN_SIZE..offset_bytes] else &[_]u8{},
     };
+
+    if (view.options.len > 0) {
+        parseOptions(&view);
+    }
+
+    return view;
 }
 
 /// 写入TCP头
@@ -260,6 +314,7 @@ test "tcp parse and write" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const test_payload = "hello";

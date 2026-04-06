@@ -1,0 +1,196 @@
+const std = @import("std");
+const core = @import("../core/types.zig");
+
+pub const RouteEntry = struct {
+    prefix: core.Ipv4Addr,
+    mask_len: u8,
+    gateway: core.Ipv4Addr, // 0 = directly connected
+    iface_idx: u32,
+    metric: u32,
+};
+
+/// 简单的 DXR 启发的 24-8 LPM 路由表
+/// Level 1: 前 24 位直查表 (16MB memory)
+/// Level 2: 后 8 位查找表 (如果掩码 > 24)
+pub const RouteTable = struct {
+    allocator: std.mem.Allocator,
+
+    // dir24 存储的是直接下一跳索引，或者指向 dir8 的偏移量
+    // 最高位 = 0: 表示直接命中，低 31 位是下一跳索引
+    // 最高位 = 1: 表示掩码 > 24，低 31 位是 dir8_table 的索引基址
+    dir24: []u32,
+    dir8: std.ArrayList(u32),
+
+    entries: std.ArrayList(RouteEntry),
+
+    pub fn init(allocator: std.mem.Allocator) !*RouteTable {
+        const rt = try allocator.create(RouteTable);
+        errdefer allocator.destroy(rt);
+
+        rt.allocator = allocator;
+        rt.dir24 = try allocator.alloc(u32, 1 << 24);
+        @memset(rt.dir24, 0); // 0 means drop / no route
+
+        rt.dir8 = std.ArrayList(u32).init(allocator);
+        rt.entries = std.ArrayList(RouteEntry).init(allocator);
+
+        // 索引 0 保留为空路由
+        try rt.entries.append(RouteEntry{
+            .prefix = 0,
+            .mask_len = 0,
+            .gateway = 0,
+            .iface_idx = 0,
+            .metric = 0xFFFFFFFF,
+        });
+
+        return rt;
+    }
+
+    pub fn deinit(self: *RouteTable) void {
+        self.allocator.free(self.dir24);
+        self.dir8.deinit();
+        self.entries.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn addRoute(self: *RouteTable, prefix: core.Ipv4Addr, mask_len: u8, gateway: core.Ipv4Addr, iface_idx: u32, metric: u32) !void {
+        if (mask_len > 32) return error.InvalidMask;
+
+        try self.entries.append(.{
+            .prefix = prefix,
+            .mask_len = mask_len,
+            .gateway = gateway,
+            .iface_idx = iface_idx,
+            .metric = metric,
+        });
+
+        // 重新构建路由表结构 (这里为了简单，每次添加都全量重建)
+        // 实际生产中可以通过 RCU 和增量更新来优化
+        try self.rebuild();
+    }
+
+    fn rebuild(self: *RouteTable) !void {
+        @memset(self.dir24, 0);
+        self.dir8.clearRetainingCapacity();
+
+        // 按 mask_len 从小到大排序 (短前缀先插入，长前缀后插入会覆盖)
+        const sorted_indices = try self.allocator.alloc(u32, self.entries.items.len - 1);
+        defer self.allocator.free(sorted_indices);
+
+        for (sorted_indices, 0..) |*item, i| {
+            item.* = @as(u32, @intCast(i + 1));
+        }
+
+        const SortContext = struct {
+            entries: []const RouteEntry,
+            pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                return ctx.entries[a].mask_len < ctx.entries[b].mask_len;
+            }
+        };
+        std.mem.sort(u32, sorted_indices, SortContext{ .entries = self.entries.items }, SortContext.lessThan);
+
+        for (sorted_indices) |entry_idx| {
+            const entry = self.entries.items[entry_idx];
+
+            if (entry.mask_len <= 24) {
+                const shift = 32 - entry.mask_len;
+                const base = entry.prefix >> @as(u5, @intCast(shift));
+                const count = @as(u32, 1) << @as(u5, @intCast(24 - entry.mask_len));
+
+                var i: u32 = 0;
+                while (i < count) : (i += 1) {
+                    const idx24 = (base << @as(u5, @intCast(24 - entry.mask_len))) + i;
+                    // 如果该槽位已经被更长的前缀转换成了 dir8 (最高位为1)，则只更新 dir8 中的条目
+                    if ((self.dir24[idx24] & 0x8000_0000) != 0) {
+                        const dir8_base = self.dir24[idx24] & 0x7FFF_FFFF;
+                        var j: u32 = 0;
+                        while (j < 256) : (j += 1) {
+                            if (self.dir8.items[dir8_base + j] == 0) {
+                                self.dir8.items[dir8_base + j] = entry_idx;
+                            }
+                        }
+                    } else {
+                        self.dir24[idx24] = entry_idx;
+                    }
+                }
+            } else {
+                // mask_len > 24
+                const idx24 = entry.prefix >> 8;
+                var dir8_base: u32 = 0;
+
+                if ((self.dir24[idx24] & 0x8000_0000) == 0) {
+                    // 需要分配一个 dir8 块
+                    const old_entry = self.dir24[idx24];
+                    dir8_base = @as(u32, @intCast(self.dir8.items.len));
+                    try self.dir8.appendNTimes(old_entry, 256);
+                    self.dir24[idx24] = 0x8000_0000 | dir8_base;
+                } else {
+                    dir8_base = self.dir24[idx24] & 0x7FFF_FFFF;
+                }
+
+                const shift = 32 - entry.mask_len;
+                const base = (entry.prefix & 0xFF) >> @as(u5, @intCast(shift));
+                const count = @as(u32, 1) << @as(u5, @intCast(32 - entry.mask_len));
+
+                var i: u32 = 0;
+                while (i < count) : (i += 1) {
+                    const idx8 = (base << @as(u5, @intCast(32 - entry.mask_len))) + i;
+                    self.dir8.items[dir8_base + idx8] = entry_idx;
+                }
+            }
+        }
+    }
+
+    /// O(1) 最长前缀匹配
+    pub fn lookup(self: *const RouteTable, ip: core.Ipv4Addr) ?*const RouteEntry {
+        const idx24 = ip >> 8;
+        const val = self.dir24[idx24];
+
+        var entry_idx: u32 = 0;
+        if ((val & 0x8000_0000) != 0) {
+            const dir8_base = val & 0x7FFF_FFFF;
+            const idx8 = ip & 0xFF;
+            entry_idx = self.dir8.items[dir8_base + idx8];
+        } else {
+            entry_idx = val;
+        }
+
+        if (entry_idx == 0) return null;
+        return &self.entries.items[entry_idx];
+    }
+};
+
+test "route table lpm" {
+    const testing = std.testing;
+    var rt = try RouteTable.init(testing.allocator);
+    defer rt.deinit();
+
+    // Default route
+    try rt.addRoute(0x0000_0000, 0, 0xC0A80101, 1, 100);
+    // 192.168.1.0/24
+    try rt.addRoute(0xC0A8_0100, 24, 0, 1, 10);
+    // 192.168.1.128/25
+    try rt.addRoute(0xC0A8_0180, 25, 0xC0A80102, 2, 10);
+    // 10.0.0.0/8
+    try rt.addRoute(0x0A00_0000, 8, 0x0A000001, 3, 10);
+
+    // Test 1: Match /25
+    const r1 = rt.lookup(0xC0A8_0181).?;
+    try testing.expectEqual(@as(u8, 25), r1.mask_len);
+    try testing.expectEqual(@as(u32, 2), r1.iface_idx);
+
+    // Test 2: Match /24
+    const r2 = rt.lookup(0xC0A8_0105).?;
+    try testing.expectEqual(@as(u8, 24), r2.mask_len);
+    try testing.expectEqual(@as(u32, 1), r2.iface_idx);
+
+    // Test 3: Match /8
+    const r3 = rt.lookup(0x0A02_0304).?;
+    try testing.expectEqual(@as(u8, 8), r3.mask_len);
+    try testing.expectEqual(@as(u32, 3), r3.iface_idx);
+
+    // Test 4: Default route
+    const r4 = rt.lookup(0x0808_0808).?;
+    try testing.expectEqual(@as(u8, 0), r4.mask_len);
+    try testing.expectEqual(@as(u32, 0xC0A80101), r4.gateway);
+}

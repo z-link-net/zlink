@@ -44,6 +44,11 @@ pub const TcpSession = struct {
     snd_wnd: u32 = 0, // 对端通告的窗口
     rtx_list: ?*buffer_mod.PacketBuf = null, // 待重传队列 (已发但未 ACK)
 
+    // 窗口缩放 (RFC 1323)
+    snd_wscale: u8 = 0, // 对端通告的窗口缩放因子
+    rcv_wscale: u8 = 0, // 我方通告的窗口缩放因子
+    wscale_ok: bool = false, // 双方是否都支持 Wscale
+
     // OOO 队列硬限相关
     ooo_bytes: u32 = 0,
 

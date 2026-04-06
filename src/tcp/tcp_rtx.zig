@@ -5,8 +5,9 @@ const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const pool_mod = @import("../mem/pool.zig");
 
 /// 将新发送的报文加入重传队列
-pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool) void {
+pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, now_ns: u64) void {
     pkt.seq = seq;
+    pkt.tx_time_ns = now_ns;
     pool.ref(pkt); // 增加引用计数，保留在 rtx_list
 
     pkt.next = null;
@@ -23,7 +24,8 @@ pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, se
 }
 
 /// 收到 ACK 时清理已确认的报文
-pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) void {
+pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, now_ns: u64) u64 {
+    var rtt_ns: u64 = 0;
     if (ack > session.snd_una) {
         session.snd_una = ack;
         session.dup_ack_cnt = 0;
@@ -38,6 +40,11 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) vo
             const flagged_len = buffer_mod.getTcpPayloadLenFlag(curr);
             const payload_len: u32 = if (flagged_len != 0) flagged_len else curr.data_len;
             if (curr.seq + payload_len <= ack) {
+                // 如果这是被确认的最后一个包之一，采集一次 RTT
+                if (curr.tx_time_ns > 0 and now_ns >= curr.tx_time_ns) {
+                    rtt_ns = now_ns - curr.tx_time_ns;
+                }
+
                 // 摘除节点
                 if (prev_opt) |prev| {
                     prev.next = next;
@@ -57,6 +64,8 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) vo
         // 如果收到连续 3 个相同的 ACK，触发快速重传
         if (session.dup_ack_cnt == 3) _ = fastRetransmit(session, pool);
     }
+
+    return rtt_ns;
 }
 
 /// 快速重传 rtx_list 头部的第一个报文
@@ -68,9 +77,9 @@ fn fastRetransmit(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*buffer
     return null;
 }
 
-pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) ?*buffer_mod.PacketBuf {
+pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, now_ns: u64) ?*buffer_mod.PacketBuf {
     if (ack > session.snd_una) {
-        ackRtx(session, ack, pool);
+        _ = ackRtx(session, ack, pool, now_ns);
         return null;
     }
 

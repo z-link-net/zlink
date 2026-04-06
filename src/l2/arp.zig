@@ -84,17 +84,119 @@ pub const ArpHdr = packed struct {
 pub const ArpCache = struct {
     /// 缓存条目
     entries: [ARP_CACHE_SIZE]ArpEntry,
+    /// 链表头指针，用于哈希桶冲突解决
+    buckets: [ARP_CACHE_SIZE]?u32,
+    /// LRU 链表，维护访问顺序，头为最新访问，尾为最久未访问
+    lru_head: ?u32,
+    lru_tail: ?u32,
+    /// LRU 链表前向/后向指针数组
+    lru_prev: [ARP_CACHE_SIZE]?u32,
+    lru_next: [ARP_CACHE_SIZE]?u32,
+    /// 哈希冲突链表指针数组
+    next: [ARP_CACHE_SIZE]?u32,
+    /// 空闲槽位头指针
+    free_head: ?u32,
+    /// 空闲槽位链表
+    free_next: [ARP_CACHE_SIZE]?u32,
     /// 条目数量
     count: u32,
 
     /// 初始化ARP缓存
     pub fn init() ArpCache {
         var cache: ArpCache = undefined;
-        for (&cache.entries) |*entry| {
+        @memset(&cache.buckets, null);
+        @memset(&cache.lru_prev, null);
+        @memset(&cache.lru_next, null);
+        @memset(&cache.next, null);
+
+        cache.lru_head = null;
+        cache.lru_tail = null;
+
+        for (&cache.entries, 0..) |*entry, i| {
             entry.valid = false;
+            cache.free_next[i] = if (i + 1 < ARP_CACHE_SIZE) @intCast(i + 1) else null;
         }
+        cache.free_head = 0;
         cache.count = 0;
         return cache;
+    }
+
+    /// 哈希函数
+    fn hash(ip: core.Ipv4Addr) u32 {
+        var h = ip;
+        h ^= h >> 16;
+        h *%= 0x85ebca6b;
+        h ^= h >> 13;
+        h *%= 0xc2b2ae35;
+        h ^= h >> 16;
+        return h % ARP_CACHE_SIZE;
+    }
+
+    /// 更新 LRU 链表（将节点移动到头部）
+    fn updateLru(self: *ArpCache, idx: u32) void {
+        // 如果已经是头节点，无需移动
+        if (self.lru_head == idx) return;
+
+        // 从当前位置摘除
+        const prev = self.lru_prev[idx];
+        const next = self.lru_next[idx];
+
+        if (prev) |p| self.lru_next[p] = next;
+        if (next) |n| self.lru_prev[n] = prev;
+
+        if (self.lru_tail == idx) {
+            self.lru_tail = prev;
+        }
+
+        // 插入到头部
+        self.lru_prev[idx] = null;
+        self.lru_next[idx] = self.lru_head;
+
+        if (self.lru_head) |h| {
+            self.lru_prev[h] = idx;
+        }
+        self.lru_head = idx;
+
+        if (self.lru_tail == null) {
+            self.lru_tail = idx;
+        }
+    }
+
+    /// 从 LRU 链表中移除
+    fn removeLru(self: *ArpCache, idx: u32) void {
+        const prev = self.lru_prev[idx];
+        const next = self.lru_next[idx];
+
+        if (prev) |p| self.lru_next[p] = next else self.lru_head = next;
+        if (next) |n| self.lru_prev[n] = prev else self.lru_tail = prev;
+
+        self.lru_prev[idx] = null;
+        self.lru_next[idx] = null;
+    }
+
+    /// 根据 IP 查找槽位索引及前驱（用于链表操作）
+    fn findSlot(self: *ArpCache, ip: core.Ipv4Addr) ?struct { idx: u32, prev: ?u32 } {
+        const h = hash(ip);
+        var curr = self.buckets[h];
+        var prev: ?u32 = null;
+
+        while (curr) |idx| {
+            if (self.entries[idx].valid and self.entries[idx].ip == ip) {
+                return .{ .idx = idx, .prev = prev };
+            }
+            prev = idx;
+            curr = self.next[idx];
+        }
+        return null;
+    }
+
+    /// 内部获取条目并更新 LRU
+    pub fn get(self: *ArpCache, ip: core.Ipv4Addr) ?*ArpEntry {
+        if (self.findSlot(ip)) |res| {
+            self.updateLru(res.idx);
+            return &self.entries[res.idx];
+        }
+        return null;
     }
 
     /// 收到 ARP Reply 时的回放处理
@@ -119,82 +221,126 @@ pub const ArpCache = struct {
         }
     }
     pub fn lookup(self: *ArpCache, ip: core.Ipv4Addr, now_ns: u64) ?core.MacAddr {
-        for (&self.entries) |*entry| {
-            if (entry.valid and entry.ip == ip) {
-                if (now_ns < entry.expires_at_ns) {
-                    return entry.mac;
-                }
-                entry.valid = false;
-                entry.state = .stale;
-                self.count -= 1;
+        if (self.findSlot(ip)) |res| {
+            const entry = &self.entries[res.idx];
+            if (now_ns < entry.expires_at_ns) {
+                self.updateLru(res.idx);
+                return entry.mac;
             }
+            // 过期
+            entry.valid = false;
+            entry.state = .stale;
+            self.removeNode(res.idx, res.prev, hash(ip));
+            self.count -= 1;
         }
         return null;
     }
 
     /// 获取或创建 incomplete 条目
     pub fn getOrCreateIncomplete(self: *ArpCache, ip: core.Ipv4Addr, now_ns: u64) *ArpEntry {
-        for (&self.entries) |*entry| {
-            if (entry.valid and entry.ip == ip) {
-                return entry;
-            }
+        if (self.findSlot(ip)) |res| {
+            self.updateLru(res.idx);
+            return &self.entries[res.idx];
         }
 
-        for (&self.entries) |*entry| {
-            if (!entry.valid) {
-                entry.ip = ip;
-                entry.mac = [_]u8{0} ** 6;
-                entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
-                entry.valid = true;
-                entry.state = .incomplete;
-                entry.updated_at = now_ns;
-                entry.pending_queue = null;
-                entry.retries = 0;
-                self.count += 1;
-                return entry;
-            }
-        }
-        // 如果满了，返回第一个 (这里只是简单处理)
-        return &self.entries[0];
+        const idx = self.allocSlot();
+        const entry = &self.entries[idx];
+        entry.ip = ip;
+        entry.mac = [_]u8{0} ** 6;
+        entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+        entry.valid = true;
+        entry.state = .incomplete;
+        entry.updated_at = now_ns;
+        entry.pending_queue = null;
+        entry.retries = 0;
+
+        self.insertNode(idx, hash(ip));
+        self.count += 1;
+        return entry;
     }
 
     /// 添加ARP条目
     pub fn insert(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64) void {
-        for (&self.entries) |*entry| {
-            if (entry.valid and entry.ip == ip) {
-                entry.mac = mac;
-                entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
-                entry.state = .reachable;
-                entry.updated_at = now_ns;
-                return;
-            }
+        if (self.findSlot(ip)) |res| {
+            const entry = &self.entries[res.idx];
+            entry.mac = mac;
+            entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+            entry.state = .reachable;
+            entry.updated_at = now_ns;
+            self.updateLru(res.idx);
+            return;
         }
 
-        for (&self.entries) |*entry| {
-            if (!entry.valid) {
-                entry.ip = ip;
-                entry.mac = mac;
-                entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
-                entry.valid = true;
-                entry.state = .reachable;
-                entry.updated_at = now_ns;
-                entry.pending_queue = null;
-                entry.retries = 0;
-                self.count += 1;
-                return;
-            }
-        }
+        const idx = self.allocSlot();
+        const entry = &self.entries[idx];
+        entry.ip = ip;
+        entry.mac = mac;
+        entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+        entry.valid = true;
+        entry.state = .reachable;
+        entry.updated_at = now_ns;
+        entry.pending_queue = null;
+        entry.retries = 0;
+
+        self.insertNode(idx, hash(ip));
+        self.count += 1;
     }
 
     /// 删除ARP条目
     pub fn remove(self: *ArpCache, ip: core.Ipv4Addr) void {
-        for (&self.entries) |*entry| {
-            if (entry.valid and entry.ip == ip) {
-                entry.valid = false;
-                self.count -= 1;
-                return;
-            }
+        if (self.findSlot(ip)) |res| {
+            self.entries[res.idx].valid = false;
+            self.removeNode(res.idx, res.prev, hash(ip));
+            self.count -= 1;
         }
+    }
+
+    /// 分配一个空闲槽位，如果满了则淘汰 LRU 尾部
+    fn allocSlot(self: *ArpCache) u32 {
+        if (self.free_head) |idx| {
+            self.free_head = self.free_next[idx];
+            return idx;
+        }
+
+        // 满载，淘汰 LRU tail
+        const evict_idx = self.lru_tail orelse unreachable;
+        const entry = &self.entries[evict_idx];
+        const h = hash(entry.ip);
+
+        var curr = self.buckets[h];
+        var prev: ?u32 = null;
+        while (curr) |c| {
+            if (c == evict_idx) {
+                self.removeNode(evict_idx, prev, h);
+                self.count -= 1;
+                return evict_idx;
+            }
+            prev = c;
+            curr = self.next[c];
+        }
+        unreachable;
+    }
+
+    /// 将节点插入哈希表和 LRU 链表头
+    fn insertNode(self: *ArpCache, idx: u32, h: u32) void {
+        self.next[idx] = self.buckets[h];
+        self.buckets[h] = idx;
+        self.updateLru(idx);
+    }
+
+    /// 从哈希表和 LRU 链表中移除节点，并放回 free list
+    fn removeNode(self: *ArpCache, idx: u32, prev: ?u32, h: u32) void {
+        if (prev) |p| {
+            self.next[p] = self.next[idx];
+        } else {
+            self.buckets[h] = self.next[idx];
+        }
+        self.next[idx] = null;
+
+        self.removeLru(idx);
+
+        self.free_next[idx] = self.free_head;
+        self.free_head = idx;
     }
 };
 

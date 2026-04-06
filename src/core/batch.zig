@@ -285,6 +285,7 @@ test "batch processing" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try batch.add(&buf, 64, 0);
@@ -321,6 +322,7 @@ test "batch context" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     try ctx.rx_batch.add(&buf, 64, 0);
@@ -350,6 +352,7 @@ test "slice view zero copy" {
         .l3_len = 0,
         .l4_len = 0,
         .seq = 0,
+        .tx_time_ns = 0,
     };
 
     const view = viewFromBuffer(&buf);

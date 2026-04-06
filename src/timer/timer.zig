@@ -12,6 +12,7 @@
 const std = @import("std");
 const core = @import("../core/types.zig");
 const session = @import("../session/types.zig");
+const wheel_mod = @import("wheel.zig");
 
 /// 定时器ID类型
 /// Timer ID type
@@ -62,6 +63,22 @@ pub const Timer = struct {
     next_id: TimerId,
     /// 空闲条目链表头
     free_head: ?u32,
+    /// 分层时间轮（高频协议事件）
+    wheel: wheel_mod.TimerWheel,
+    /// 每个 entry 对应的 wheel node
+    wheel_nodes: []wheel_mod.TimerNode,
+    /// wheel 回调上下文
+    wheel_ctx: []WheelCtx,
+    /// wheel 触发队列
+    wheel_fired: [MAX_TIMERS]u32,
+    wheel_fired_head: u32,
+    wheel_fired_count: u32,
+    wheel_next_deadline: ?u64,
+
+    const WheelCtx = struct {
+        timer: *Timer,
+        entry_idx: u32,
+    };
 
     /// 初始化定时器
     /// Initialize timer
@@ -75,10 +92,29 @@ pub const Timer = struct {
             allocator.free(entries);
             return core.Error.NoMem;
         };
+        const wheel_nodes = allocator.alloc(wheel_mod.TimerNode, MAX_TIMERS) catch {
+            allocator.free(heap);
+            allocator.free(entries);
+            return core.Error.NoMem;
+        };
+        const wheel_ctx = allocator.alloc(WheelCtx, MAX_TIMERS) catch {
+            allocator.free(wheel_nodes);
+            allocator.free(heap);
+            allocator.free(entries);
+            return core.Error.NoMem;
+        };
 
         for (entries, 0..) |*entry, i| {
             entry.active = false;
             entry.id = @intCast(i);
+        }
+        for (wheel_nodes) |*node| {
+            node.* = .{
+                .expires = 0,
+                .action = onWheelFire,
+                .ctx = undefined,
+                .next = null,
+            };
         }
 
         return Timer{
@@ -88,12 +124,21 @@ pub const Timer = struct {
             .heap_size = 0,
             .next_id = 0,
             .free_head = null,
+            .wheel = wheel_mod.TimerWheel.init(0),
+            .wheel_nodes = wheel_nodes,
+            .wheel_ctx = wheel_ctx,
+            .wheel_fired = [_]u32{0} ** MAX_TIMERS,
+            .wheel_fired_head = 0,
+            .wheel_fired_count = 0,
+            .wheel_next_deadline = null,
         };
     }
 
     /// 释放定时器资源
     /// Deinitialize timer
     pub fn deinit(self: *Timer) void {
+        self.allocator.free(self.wheel_ctx);
+        self.allocator.free(self.wheel_nodes);
         self.allocator.free(self.entries);
         self.allocator.free(self.heap);
     }
@@ -117,11 +162,25 @@ pub const Timer = struct {
         entry.event = ev;
         entry.active = true;
 
-        const heap_idx = self.heap_size;
-        self.heap[heap_idx] = @intCast(entry_idx);
-        self.heap_size += 1;
-
-        self.siftUp(heap_idx);
+        switch (ev) {
+            .custom => {
+                const heap_idx = self.heap_size;
+                self.heap[heap_idx] = @intCast(entry_idx);
+                self.heap_size += 1;
+                self.siftUp(heap_idx);
+            },
+            else => {
+                self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
+                const node = &self.wheel_nodes[entry_idx];
+                node.expires = nsToTickCeil(deadline_ns);
+                node.ctx = &self.wheel_ctx[entry_idx];
+                node.next = null;
+                self.wheel.add(node);
+                if (self.wheel_next_deadline == null or deadline_ns < self.wheel_next_deadline.?) {
+                    self.wheel_next_deadline = deadline_ns;
+                }
+            },
+        }
 
         return timer_id;
     }
@@ -132,12 +191,20 @@ pub const Timer = struct {
     pub fn cancel(self: *Timer, id: TimerId) void {
         for (self.entries, 0..) |*entry, i| {
             if (entry.active and entry.id == id) {
+                const was_wheel_event = entry.event != .custom;
+                const deadline_ns = entry.deadline_ns;
                 entry.active = false;
                 for (self.heap[0..self.heap_size], 0..) |heap_val, j| {
                     if (heap_val == i) {
                         self.removeFromHeap(j);
+                        if (was_wheel_event and self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
+                            self.recomputeWheelNextDeadline();
+                        }
                         return;
                     }
+                }
+                if (was_wheel_event and self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
+                    self.recomputeWheelNextDeadline();
                 }
                 return;
             }
@@ -151,6 +218,33 @@ pub const Timer = struct {
     /// 返回: 到期事件数量
     pub fn poll(self: *Timer, now_ns: u64, out: []Event) usize {
         var count: usize = 0;
+        var need_recompute_wheel_deadline = false;
+        const now_tick = nsToTickFloor(now_ns);
+        self.wheel.advance(now_tick);
+
+        while (count < out.len and self.wheel_fired_count > 0) {
+            const idx = self.wheel_fired[self.wheel_fired_head];
+            self.wheel_fired_head = (self.wheel_fired_head + 1) % MAX_TIMERS;
+            self.wheel_fired_count -= 1;
+
+            const entry = &self.entries[idx];
+            if (!entry.active) continue;
+            if (entry.deadline_ns > now_ns) {
+                const node = &self.wheel_nodes[idx];
+                node.expires = nsToTickCeil(entry.deadline_ns);
+                node.next = null;
+                self.wheel.add(node);
+                continue;
+            }
+
+            out[count] = entry.event;
+            count += 1;
+            if (self.wheel_next_deadline != null and entry.deadline_ns == self.wheel_next_deadline.?) {
+                need_recompute_wheel_deadline = true;
+            }
+            entry.active = false;
+        }
+        if (need_recompute_wheel_deadline) self.recomputeWheelNextDeadline();
 
         while (count < out.len and self.heap_size > 0) {
             self.pruneInactiveHead();
@@ -175,8 +269,43 @@ pub const Timer = struct {
     /// Get next deadline
     pub fn nextDeadline(self: *Timer) ?u64 {
         self.pruneInactiveHead();
-        if (self.heap_size == 0) return null;
-        return self.entries[self.heap[0]].deadline_ns;
+        const heap_deadline: ?u64 = if (self.heap_size > 0) self.entries[self.heap[0]].deadline_ns else null;
+        const wheel_deadline = self.wheel_next_deadline;
+        if (heap_deadline == null) return wheel_deadline;
+        if (wheel_deadline == null) return heap_deadline;
+        return if (heap_deadline.? < wheel_deadline.?) heap_deadline else wheel_deadline;
+    }
+
+    fn nsToTickFloor(ns: u64) u64 {
+        return ns / 1_000_000;
+    }
+
+    fn nsToTickCeil(ns: u64) u64 {
+        return (ns + 999_999) / 1_000_000;
+    }
+
+    fn onWheelFire(raw_ctx: *anyopaque) void {
+        const ctx: *WheelCtx = @ptrCast(@alignCast(raw_ctx));
+        ctx.timer.enqueueWheelFired(ctx.entry_idx);
+    }
+
+    fn enqueueWheelFired(self: *Timer, entry_idx: u32) void {
+        if (self.wheel_fired_count >= MAX_TIMERS) return;
+        const tail = (self.wheel_fired_head + self.wheel_fired_count) % MAX_TIMERS;
+        self.wheel_fired[tail] = entry_idx;
+        self.wheel_fired_count += 1;
+    }
+
+    fn recomputeWheelNextDeadline(self: *Timer) void {
+        var min_deadline: ?u64 = null;
+        for (self.entries) |entry| {
+            if (!entry.active) continue;
+            if (entry.event == .custom) continue;
+            if (min_deadline == null or entry.deadline_ns < min_deadline.?) {
+                min_deadline = entry.deadline_ns;
+            }
+        }
+        self.wheel_next_deadline = min_deadline;
     }
 
     /// 查找空闲条目
@@ -377,4 +506,40 @@ test "timer nextDeadline prunes inactive heap head" {
 
     const deadline = timer.nextDeadline();
     try testing.expectEqual(@as(?u64, 20), deadline);
+}
+
+test "timer wheel path for tcp_retransmit" {
+    const testing = std.testing;
+
+    var timer = try Timer.init(testing.allocator);
+    defer timer.deinit();
+
+    var events: [4]Event = undefined;
+    _ = try timer.schedule(5_000_000, .{ .tcp_retransmit = 7 });
+
+    const none = timer.poll(4_000_000, &events);
+    try testing.expectEqual(@as(usize, 0), none);
+
+    const count = timer.poll(5_000_000, &events);
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(@as(session.PcbId, 7), events[0].tcp_retransmit);
+}
+
+test "timer wheel high pressure burst remains stable" {
+    const testing = std.testing;
+
+    var timer = try Timer.init(testing.allocator);
+    defer timer.deinit();
+
+    const total: usize = 2048;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const jitter_ns: u64 = @intCast((i % 8) * 10_000);
+        _ = try timer.schedule(1_000_000 + jitter_ns, .{ .tcp_retransmit = @intCast(i + 1) });
+    }
+
+    var events: [MAX_TIMERS]Event = undefined;
+    const count = timer.poll(2_000_000, events[0..]);
+    try testing.expectEqual(total, count);
+    try testing.expectEqual(@as(?u64, null), timer.nextDeadline());
 }

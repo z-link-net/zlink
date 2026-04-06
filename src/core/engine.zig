@@ -94,12 +94,18 @@ const MAX_PENDING_EVENTS = 64;
 /// 协议核心引擎
 /// Protocol core engine
 pub const Engine = struct {
+    const PartialRxState = struct {
+        pkt: ?*buffer_mod.PacketBuf = null,
+        offset: u16 = 0,
+    };
+
     allocator: std.mem.Allocator,
     cfg: Config,
     sessions: SessionTable,
     timer: Timer,
     conn_rx_queues: []deliver_mod.ConnRxQueue,
-    rx_rings: []spsc_ring_mod.SpscRing,
+    rx_rings: []?*spsc_ring_mod.SpscRing,
+    partial_rx: []PartialRxState,
     stats: Stats = .{},
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
@@ -127,16 +133,13 @@ pub const Engine = struct {
             queue.* = deliver_mod.ConnRxQueue.init();
         }
 
-        const rx_rings = allocator.alloc(spsc_ring_mod.SpscRing, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
-        errdefer {
-            for (rx_rings) |*ring| {
-                ring.deinit(allocator);
-            }
-            allocator.free(rx_rings);
-        }
-        for (rx_rings) |*ring| {
-            ring.* = try spsc_ring_mod.SpscRing.init(allocator, 1024);
-        }
+        const rx_rings = allocator.alloc(?*spsc_ring_mod.SpscRing, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
+        errdefer allocator.free(rx_rings);
+        @memset(rx_rings, null);
+
+        const partial_rx = allocator.alloc(PartialRxState, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
+        errdefer allocator.free(partial_rx);
+        @memset(partial_rx, .{ .pkt = null, .offset = 0 });
 
         var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, 1024);
         errdefer tx_ring.deinit(allocator);
@@ -151,6 +154,7 @@ pub const Engine = struct {
             .timer = timer,
             .conn_rx_queues = conn_rx_queues,
             .rx_rings = rx_rings,
+            .partial_rx = partial_rx,
             .stats = .{},
             .pending_events = undefined,
             .pending_event_head = 0,
@@ -167,16 +171,27 @@ pub const Engine = struct {
     /// 释放协议引擎资源
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
-        self.pool.deinit();
+        for (self.partial_rx, 0..) |_, slot| {
+            self.clearPartialRxSlot(slot);
+        }
+        self.drainRing(&self.tx_ring);
+        for (self.rx_rings) |ring_opt| {
+            if (ring_opt) |ring| self.drainRing(ring);
+        }
         self.tx_ring.deinit(self.allocator);
-        for (self.rx_rings) |*ring| {
-            ring.deinit(self.allocator);
+        for (self.rx_rings) |ring_opt| {
+            if (ring_opt) |ring| {
+                ring.deinit(self.allocator);
+                self.allocator.destroy(ring);
+            }
         }
         self.allocator.free(self.rx_rings);
+        self.allocator.free(self.partial_rx);
         deliver_mod.clearAllQueues(self.allocator, self.conn_rx_queues);
         self.allocator.free(self.conn_rx_queues);
         self.timer.deinit();
         self.sessions.deinit();
+        self.pool.deinit();
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -254,7 +269,7 @@ pub const Engine = struct {
                 l2_buf.data_len = ip4.payload_len;
                 switch (ip4.hdr.proto) {
                     @intFromEnum(types.Proto.udp) => return self.handleUdpRx(.ipv4, l2_buf),
-                    @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, l2_buf),
+                    @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf),
                     else => {
                         try self.pushEvent(.{
                             .typ = .err,
@@ -272,7 +287,7 @@ pub const Engine = struct {
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
                     ipv6_mod.IPV6_NEXT_UDP => return self.handleUdpRx(.ipv6, l2_buf),
-                    ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpRx(.ipv6, 0, 0, l2_buf),
+                    ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf),
                     ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Rx(l2_buf),
                     else => {
                         try self.pushEvent(.{
@@ -419,7 +434,7 @@ pub const Engine = struct {
             .dst_port = remote_port,
             .dst_ip = remote_ip,
             .tcp_flags = tcp_mod.TCP_FLAG_SYN,
-        });
+        }, null);
 
         session.tcp_state = .syn_sent;
 
@@ -447,7 +462,7 @@ pub const Engine = struct {
             .dst_port = remote_port,
             .dst_ip6 = remote_ip,
             .tcp_flags = tcp_mod.TCP_FLAG_SYN,
-        });
+        }, null);
 
         try self.pushEvent(.{
             .typ = .connected,
@@ -507,7 +522,7 @@ pub const Engine = struct {
             .dst_ip = session.key.remote_ip,
             .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
             .tcp_flags = tcp_flags,
-        });
+        }, conn);
         try self.pushEvent(.{
             .typ = .send_ready,
             .conn = conn,
@@ -549,7 +564,7 @@ pub const Engine = struct {
             .dst_port = dst_port,
             .dst_ip = dst_ip,
             .tcp_flags = 0,
-        });
+        }, null);
         try self.pushEvent(.{
             .typ = .send_ready,
             .conn = conn,
@@ -584,7 +599,7 @@ pub const Engine = struct {
             .dst_port = dst_port,
             .dst_ip6 = dst_ip,
             .tcp_flags = 0,
-        });
+        }, null);
         try self.pushEvent(.{
             .typ = .send_ready,
             .conn = conn,
@@ -600,32 +615,42 @@ pub const Engine = struct {
     /// Receive application data
     pub fn recv(self: *Engine, conn: ConnHandle, out: []u8) types.Error!usize {
         const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-        const l4_proto = self.sessionL4Proto(session);
 
-        if (l4_proto == .tcp) {
-            const ring = &self.rx_rings[conn.slot];
-            const pkt = ring.pop() orelse return types.Error.WouldBlock;
-            defer self.pool.free(pkt);
-
-            if (pkt.data_len > out.len) {
-                // Warning: truncated read, since we are freeing the pkt!
-                // For a real stack, recv should support partial reads.
-                @memcpy(out[0..out.len], pkt.buf_addr[pkt.data_off .. pkt.data_off + out.len]);
-                return out.len;
-            }
-
-            @memcpy(out[0..pkt.data_len], pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
-            return pkt.data_len;
-        } else {
-            const peeked = deliver_mod.peekFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
-            if (peeked.data.len > out.len) return types.Error.NoMem;
-
-            const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
-            defer self.allocator.free(entry.data);
-
-            @memcpy(out[0..entry.data.len], entry.data);
-            return entry.data.len;
+        if (session.key.proto == .tcp) {
+            if (self.tryRecvPartial(conn, out)) |n| return n;
         }
+
+        if (self.rx_rings[conn.slot]) |ring| {
+            if (ring.pop()) |pkt| {
+                if (session.key.proto == .tcp) {
+                    const copied = self.copyTcpPayload(pkt, out);
+                    if (@as(usize, copied) < pkt.data_len) {
+                        self.partial_rx[conn.slot] = .{
+                            .pkt = pkt,
+                            .offset = @intCast(copied),
+                        };
+                    } else {
+                        self.pool.free(pkt);
+                    }
+                    return copied;
+                }
+
+                defer self.pool.free(pkt);
+                if (pkt.data_len > out.len) {
+                    @memcpy(out[0..out.len], pkt.buf_addr[pkt.data_off .. pkt.data_off + out.len]);
+                    return out.len;
+                }
+                @memcpy(out[0..pkt.data_len], pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
+                return pkt.data_len;
+            }
+        }
+
+        const peeked = deliver_mod.peekFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
+        if (peeked.data.len > out.len) return types.Error.NoMem;
+        const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
+        defer self.allocator.free(entry.data);
+        @memcpy(out[0..entry.data.len], entry.data);
+        return entry.data.len;
     }
 
     /// 关闭连接
@@ -647,9 +672,11 @@ pub const Engine = struct {
             .src_port = session.key.local_port,
             .dst_port = session.key.remote_port,
             .tcp_flags = tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
-        });
+        }, null);
 
+        self.clearPartialRxSlot(conn.slot);
         self.sessions.close(session.socket_id);
+        if (self.rx_rings[conn.slot]) |ring| self.drainRing(ring);
         deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
         try self.pushEvent(.{
             .typ = .closed,
@@ -674,9 +701,11 @@ pub const Engine = struct {
             .src_port = session.key.local_port,
             .dst_port = session.key.remote_port,
             .tcp_flags = tcp_mod.TCP_FLAG_RST,
-        });
+        }, null);
 
+        self.clearPartialRxSlot(conn.slot);
         self.sessions.close(session.socket_id);
+        if (self.rx_rings[conn.slot]) |ring| self.drainRing(ring);
         deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
         try self.pushEvent(.{
             .typ = .reset,
@@ -741,12 +770,21 @@ pub const Engine = struct {
     // ═══════════════════════════════════════════════════════════════════════════
 
     fn handleUdpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.PacketBuf) types.Error!void {
-        defer self.pool.free(buf);
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleUdp(rx_ctx, l3_proto, buf);
+        var free_buf = true;
         if (result.matched_conn) |conn| {
-            const payload = buffer_mod.sliceConst(buf)[udp_mod.UDP_HDR_SIZE .. udp_mod.UDP_HDR_SIZE + result.payload_len];
-            try deliver_mod.enqueueToConn(self.allocator, self.conn_rx_queues, conn, payload);
+            buf.data_off += udp_mod.UDP_HDR_SIZE;
+            buf.data_len = result.payload_len;
+            const ring = try self.ensureRxRing(conn.slot);
+            if (!ring.push(buf)) {
+                self.stats.dropped_frames += 1;
+            } else {
+                free_buf = false;
+            }
+        }
+        if (free_buf) {
+            self.pool.free(buf);
         }
         try self.pushEvent(.{
             .typ = .recv_ready,
@@ -757,7 +795,7 @@ pub const Engine = struct {
         });
     }
 
-    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, buf: *buffer_mod.PacketBuf) types.Error!void {
+    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleTcp(rx_ctx, l3_proto, buf);
 
@@ -791,7 +829,7 @@ pub const Engine = struct {
             try ipv4_mod.write(syn_ack, ipv4_mod.buildHeader(dst_ip, src_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
             // FIXME: Need to resolve MAC addresses for Ethernet.
             // For this test, we skip Ethernet headers, or write dummy MACs.
-            try @import("../l2/ethernet.zig").buildFrame(syn_ack, .{ 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0 }, @import("../l2/ethernet.zig").ETHER_TYPE_IPV4);
+            try @import("../l2/ethernet.zig").buildFrame(syn_ack, peer_mac, self.cfg.iface.mac, @import("../l2/ethernet.zig").ETHER_TYPE_IPV4);
 
             if (!self.tx_ring.push(syn_ack)) {
                 self.pool.free(syn_ack);
@@ -822,6 +860,7 @@ pub const Engine = struct {
                     if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
                         if (self.sessions.getByConnHandle(conn)) |session| {
                             session.tcp_ctrl.rcv_nxt = tcp.seq_num;
+                            session.tcp_ctrl.dst_mac = peer_mac;
                         }
                         try self.pushEvent(.{
                             .typ = .connected,
@@ -836,15 +875,31 @@ pub const Engine = struct {
             }
         }
 
-        if (result.matched_conn != null and result.payload_len > 0) {
-            buf.data_off += tcp.payload_offset;
-            buf.data_len = tcp.payload_len;
+        if (result.matched_conn) |conn| {
+            if (self.sessions.getByConnHandle(conn)) |session| {
+                session.tcp_ctrl.dst_mac = peer_mac;
+                if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+                    const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+                    if (tcp_rtx.maybeFastRetransmit(&session.tcp_ctrl, tcp.ack_num, &self.pool)) |rtx_pkt| {
+                        self.pool.ref(rtx_pkt);
+                        if (!self.tx_ring.push(rtx_pkt)) {
+                            self.pool.free(rtx_pkt);
+                            self.stats.tx_dropped_queue_full += 1;
+                        } else {
+                            self.stats.tx_frames += 1;
+                        }
+                    }
+                }
 
-            if (self.sessions.getByConnHandle(result.matched_conn.?)) |session| {
-                const tcp_ooo = @import("../tcp/tcp_ooo.zig");
-                tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool);
-                free_buf = false; // insertOoo takes ownership
-                delivered = tcp_ooo.deliverOoo(&session.tcp_ctrl, &self.rx_rings[result.matched_conn.?.slot]);
+                if (result.payload_len > 0) {
+                    buf.data_off += tcp.payload_offset;
+                    buf.data_len = tcp.payload_len;
+                    const tcp_ooo = @import("../tcp/tcp_ooo.zig");
+                    tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool);
+                    free_buf = false;
+                    const ring = try self.ensureRxRing(conn.slot);
+                    delivered = tcp_ooo.deliverOoo(&session.tcp_ctrl, ring);
+                }
             }
         }
 
@@ -887,6 +942,55 @@ pub const Engine = struct {
         self.pending_event_count += 1;
     }
 
+    fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
+        if (self.rx_rings[slot]) |ring| return ring;
+        const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch return types.Error.NoMem;
+        errdefer self.allocator.destroy(ring_ptr);
+        ring_ptr.* = try spsc_ring_mod.SpscRing.init(self.allocator, 1024);
+        self.rx_rings[slot] = ring_ptr;
+        return ring_ptr;
+    }
+
+    fn tryRecvPartial(self: *Engine, conn: ConnHandle, out: []u8) ?usize {
+        var state = &self.partial_rx[conn.slot];
+        const pkt = state.pkt orelse return null;
+        const copied = copyTcpPayloadAt(pkt, out, state.offset);
+        const new_offset: u16 = state.offset + @as(u16, @intCast(copied));
+        if (new_offset >= pkt.data_len) {
+            self.pool.free(pkt);
+            state.* = .{};
+        } else {
+            state.offset = new_offset;
+        }
+        return copied;
+    }
+
+    fn copyTcpPayload(self: *Engine, pkt: *buffer_mod.PacketBuf, out: []u8) usize {
+        _ = self;
+        return copyTcpPayloadAt(pkt, out, 0);
+    }
+
+    fn copyTcpPayloadAt(pkt: *buffer_mod.PacketBuf, out: []u8, offset: u16) usize {
+        const start: usize = offset;
+        const available: usize = pkt.data_len - start;
+        const copied = @min(available, out.len);
+        @memcpy(out[0..copied], pkt.buf_addr[pkt.data_off + start .. pkt.data_off + start + copied]);
+        return copied;
+    }
+
+    fn clearPartialRxSlot(self: *Engine, slot: usize) void {
+        if (self.partial_rx[slot].pkt) |pkt| {
+            self.pool.free(pkt);
+            self.partial_rx[slot] = .{};
+        }
+    }
+
+    fn drainRing(self: *Engine, ring: *spsc_ring_mod.SpscRing) void {
+        while (ring.pop()) |pkt| {
+            self.pool.free(pkt);
+        }
+    }
+
     /// 轮询一个事件
     /// Poll one event
     pub fn pollEvent(self: *Engine) ?Event {
@@ -925,7 +1029,7 @@ pub const Engine = struct {
         };
     }
 
-    fn setPendingTx(self: *Engine, meta: TxFrameMeta) void {
+    fn setPendingTx(self: *Engine, meta: TxFrameMeta, conn: ?ConnHandle) void {
         const payload = self.pending_tx_data[0..meta.payload_len];
         const buf = self.pool.alloc(0) catch return;
         errdefer self.pool.free(buf);
@@ -939,6 +1043,16 @@ pub const Engine = struct {
             self.stats.tx_dropped_queue_full += 1;
         } else {
             self.stats.tx_frames += 1;
+            if (conn) |conn_handle| {
+                if (meta.l4_proto == .tcp and meta.payload_len > 0) {
+                    if (self.sessions.getByConnHandle(conn_handle)) |session| {
+                        const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+                        buf.ol_flags = @as(u64, meta.payload_len);
+                        tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool);
+                        session.tcp_ctrl.snd_nxt +%= meta.payload_len;
+                    }
+                }
+            }
         }
 
         // 保持向后兼容（可选：如果有些旧测试还需要它，可以留着）

@@ -176,6 +176,48 @@ test "integration: engine recv returns copied udp payload" {
     try testing.expectEqualStrings("dns!", out[0..received]);
 }
 
+test "integration: udp recv small buffer truncates without copy-queue fallback" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+
+    const frame = try makeIpv4UdpFrame(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        5353,
+        "abcdef",
+    );
+
+    try engine.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 8 + 6] });
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+
+    var out: [3]u8 = undefined;
+    const received = try engine.recv(ev.conn.?, out[0..]);
+    try testing.expectEqual(@as(usize, 3), received);
+    try testing.expectEqualStrings("abc", out[0..received]);
+
+    try testing.expectError(zlink.Error.WouldBlock, engine.recv(ev.conn.?, out[0..]));
+}
+
+test "integration: fuzz regression tiny malformed frame is dropped safely" {
+    const testing = std.testing;
+
+    var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer engine.deinit();
+
+    const tiny = [_]u8{0xaa} ** 18;
+    try testing.expectError(zlink.Error.NotSupported, engine.ingestFrame(.{ .data = tiny[0..] }));
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.err, ev.typ);
+    try testing.expectEqual(zlink.Error.NotSupported, ev.err.?);
+}
+
 test "integration: engines keep receive queues isolated" {
     const testing = std.testing;
 
@@ -239,6 +281,48 @@ test "integration: engine ingests tcp syn and attaches listener handle" {
     try testing.expectEqual(listener.slot, ev.listener.?.slot);
     try testing.expectEqual(zlink.EventL3Proto.ipv4, ev.l3_proto.?);
     try testing.expectEqual(zlink.EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "integration: syn-ack uses real ethernet mac addresses" {
+    const testing = std.testing;
+
+    var cfg = zlink.defaultConfig();
+    cfg.iface.mac = .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb };
+
+    var engine = try zlink.Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.listen(8080);
+
+    const client_mac: zlink.MacAddr = .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    const syn = try makeIpv4TcpFrameEx(
+        client_mac,
+        cfg.iface.mac,
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        8080,
+        100,
+        0,
+        zlink.tcp.TCP_FLAG_SYN,
+        "",
+    );
+    try engine.ingestFrame(.{ .data = syn[0..54] });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, ev.typ);
+
+    var tx_arr: [1]*zlink.buffer.PacketBuf = undefined;
+    const n = engine.flushTx(&tx_arr);
+    try testing.expectEqual(@as(usize, 1), n);
+
+    const pkt = tx_arr[0];
+    const eth = try zlink.ethernet.parse(pkt);
+    try testing.expectEqualSlices(u8, &client_mac, &eth.hdr.dst);
+    try testing.expectEqualSlices(u8, &cfg.iface.mac, &eth.hdr.src);
+    try testing.expectEqual(zlink.ethernet.ETHER_TYPE_IPV4, eth.hdr.ether_type);
+
+    engine.pool.free(pkt);
 }
 
 test "integration: engine writeNextTx serializes ipv4 udp frame skeleton" {
@@ -1276,6 +1360,52 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     try testing.expectEqual(@as(usize, 1004), total_recv);
     try testing.expectEqualStrings("head", out_buf[0..4]);
     try testing.expectEqualStrings("data", out_buf[1000..1004]);
+}
+
+test "integration: tcp recv supports partial-read across calls" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    _ = try server.listen(8080);
+    const conn = try server.sessions.createAcceptedTcpHandle(8080);
+    const session = server.sessions.getByConnHandle(conn).?;
+    session.tcp_ctrl.rcv_nxt = 1;
+
+    const payload = "partial-read-payload";
+    const frame = try makeIpv4TcpFrameEx(
+        .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
+        0xC0A80101,
+        0xC0A80102,
+        12345,
+        8080,
+        1,
+        1,
+        zlink.tcp.TCP_FLAG_ACK,
+        payload,
+    );
+    try server.ingestFrame(.{ .data = frame[0 .. 14 + 20 + 20 + payload.len] });
+
+    const ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, ev.typ);
+    try testing.expectEqual(@as(u32, payload.len), ev.readable_bytes);
+
+    var out_chunk: [5]u8 = undefined;
+    var out_full: [64]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = server.recv(conn, out_chunk[0..]) catch |err| {
+            if (err == error.WouldBlock) break;
+            return err;
+        };
+        @memcpy(out_full[total .. total + n], out_chunk[0..n]);
+        total += n;
+    }
+
+    try testing.expectEqual(payload.len, total);
+    try testing.expectEqualStrings(payload, out_full[0..total]);
 }
 
 test "integration: tcp syn flood defense" {

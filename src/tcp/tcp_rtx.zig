@@ -35,8 +35,8 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) vo
 
         while (curr_opt) |curr| {
             const next = curr.next;
-            // seq + data_len <= ack 认为已被完全确认
-            if (curr.seq + curr.data_len <= ack) {
+            const payload_len: u32 = if ((curr.ol_flags & 0xFFFF) != 0) @intCast(curr.ol_flags & 0xFFFF) else curr.data_len;
+            if (curr.seq + payload_len <= ack) {
                 // 摘除节点
                 if (prev_opt) |prev| {
                     prev.next = next;
@@ -52,23 +52,73 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) vo
             curr_opt = next;
         }
     } else if (ack == session.last_ack) {
-        session.dup_ack_cnt += 1;
+        session.dup_ack_cnt +|= 1;
         // 如果收到连续 3 个相同的 ACK，触发快速重传
-        if (session.dup_ack_cnt == 3) {
-            fastRetransmit(session, pool);
-        }
+        if (session.dup_ack_cnt == 3) _ = fastRetransmit(session, pool);
     }
 }
 
 /// 快速重传 rtx_list 头部的第一个报文
-fn fastRetransmit(session: *table_mod.TcpSession, pool: *pool_mod.Pool) void {
+fn fastRetransmit(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*buffer_mod.PacketBuf {
     _ = pool;
     if (session.rtx_list) |head| {
-        // FIXME: 这里需要把报文重新塞进 tx_ring。
-        // 但目前 engine tx_ring 需要 engine 的上下文，可以留给 engine 调度。
-        // 我们通过外层标记，或者在这里直接让应用层处理。
-        // 由于这只是一个逻辑编码，当前通过在 Engine 里加标志或其他方式重传。
-        // 目前暂且打印或设置状态。
-        _ = head;
+        return head;
     }
+    return null;
+}
+
+pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool) ?*buffer_mod.PacketBuf {
+    if (ack > session.snd_una) {
+        ackRtx(session, ack, pool);
+        return null;
+    }
+
+    if (ack == session.last_ack) {
+        session.dup_ack_cnt +|= 1;
+        if (session.dup_ack_cnt == 3) return fastRetransmit(session, pool);
+    }
+
+    return null;
+}
+
+test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{
+        .snd_una = 1000,
+        .snd_nxt = 1004,
+        .last_ack = 1000,
+    };
+
+    const pkt = try pool.alloc(0);
+    pkt.seq = 1000;
+    pkt.data_len = 60;
+    pkt.ol_flags = 4;
+    enqueueRtx(&session, pkt, 1000, &pool);
+
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
+    const rtx_pkt = maybeFastRetransmit(&session, 1000, &pool);
+    try testing.expect(rtx_pkt != null);
+    try testing.expectEqual(@as(u32, 1000), rtx_pkt.?.seq);
+
+    session.rtx_list = null;
+    pool.free(pkt);
+}
+
+test "rtx dup ack counter saturates without overflow panic" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{
+        .snd_una = 1000,
+        .last_ack = 1000,
+        .dup_ack_cnt = std.math.maxInt(u8),
+    };
+
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool) == null);
+    try testing.expectEqual(std.math.maxInt(u8), session.dup_ack_cnt);
 }

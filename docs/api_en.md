@@ -6,6 +6,12 @@
 
 zlink is a lightweight network protocol stack providing L2-L4 layer protocol processing capabilities. This document describes the public API interfaces and their usage.
 
+## Parameter Tuning Guide
+
+- Parameter layering and export boundaries: [tuning_en.md](file:///root/zlink/docs/tuning_en.md)
+- Architecture details: [architecture_en.md](file:///root/zlink/docs/architecture_en.md)
+- Usage guide: [guide_en.md](file:///root/zlink/docs/guide_en.md)
+
 ## API Stability Classification
 
 | Classification | Meaning | Change Policy |

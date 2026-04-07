@@ -1,10 +1,15 @@
 # zlink
 
+> Documentation Status: stable  
+> Branch: `main`  
+> Audit Scope: `README_en`, `src/lib.zig`, `src/core/engine.zig`, `src/core/config.zig`  
+> Last Audited: 2026-04-07T13:46:19Z
+
 Lightweight protocol stack core library written in Zig.
 
 ## Overview
 
-`zlink` is an event-driven protocol processing engine supporting L2-L4 layers. Designed as a foundational component for user-space network architecture, its responsibilities are limited to protocol processing, state machines, timers, and retransmission.
+`zlink` is an event-driven protocol processing engine supporting L2-L4 layers. It is designed as a foundational component for user-space network architecture, with responsibilities limited to protocol processing, state machines, timers, and retransmission.
 
 **Not**: a complete user-space netstack runtime, backend framework, or language binding layer.
 
@@ -21,7 +26,7 @@ Lightweight protocol stack core library written in Zig.
 | Layer | Protocols |
 |-------|-----------|
 | L2 | Ethernet, ARP |
-| L3 | IPv4, IPv6, ICMPv6 |
+| L3 | IPv4, IPv6, ICMPv4, ICMPv6 (partial support) |
 | L4 | TCP, UDP |
 
 ## Quick Start
@@ -34,28 +39,34 @@ zig build
 zig build test-all
 
 # Run example
-zig build run-example
+zig build run
 ```
 
 ## Usage Example
 
 ```zig
+const std = @import("std");
 const zlink = @import("zlink");
 
-var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+var engine = try zlink.Engine.initWithCc(
+    allocator,
+    zlink.defaultConfig(),
+    zlink.noopCongestionControl(),
+);
 defer engine.deinit();
 
 // Listen on TCP port
 const listener = try engine.listen(8080);
 
 // Advance time
-engine.advance(std.time.nanoTimestamp());
+try engine.advance(@intCast(std.time.nanoTimestamp()));
 
 // Poll events
 while (engine.pollEvent()) |event| {
     switch (event.typ) {
         .accept_ready => {
             const conn = try engine.accept(listener);
+            _ = conn;
             // Handle connection...
         },
         .recv_ready => {
@@ -69,6 +80,7 @@ while (engine.pollEvent()) |event| {
 if (engine.peekTx()) |_| {
     var buf: [1518]u8 = undefined;
     const len = try engine.writeNextTx(&buf);
+    // Compatibility serialization API: better suited for tests or simple integrations
     // Send buf[0..len]...
 }
 ```
@@ -101,6 +113,8 @@ src/
 ├── lib.zig           # Public API exports
 ├── core/
 │   ├── engine.zig    # Protocol engine
+│   ├── engine_rx.zig # RX path helpers
+│   ├── engine_tx.zig # TX path helpers
 │   ├── config.zig    # Configuration
 │   └── types.zig     # Core types
 ├── l2/
@@ -109,14 +123,21 @@ src/
 ├── l3/
 │   ├── ipv4.zig      # IPv4
 │   ├── ipv6.zig      # IPv6
+│   ├── icmpv4.zig    # ICMPv4
 │   └── icmpv6.zig    # ICMPv6
-├── l4/
-│   ├── tcp/          # TCP implementation
-│   └── udp/          # UDP implementation
+├── tcp/              # TCP implementation
+├── udp/              # UDP implementation
 ├── session/          # Session management
 ├── mem/              # Memory pool
 └── timer/            # Timer wheel
 ```
+
+## Current Limits
+
+- IPv4 reassembly is not implemented yet; fragmented IPv4 packets are dropped and return `NotSupported`.
+- ICMPv4 currently supports basic Echo Request / Echo Reply handling; ICMPv6 is better described as partial support at this stage.
+- `writeNextTx()` is a compatibility serialization API suited to tests and simple integrations; advanced TX paths should prefer consuming the engine's pending buffers directly.
+- TCP ACK behavior is still being refined; Delayed ACK and congestion-control interaction are not fully finalized yet.
 
 ## API Stability
 

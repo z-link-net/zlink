@@ -1,7 +1,11 @@
 # zlink
 
-轻量级协议栈核心库，用 Zig 编写。
+> 文档状态：stable  
+> 适用分支：main  
+> 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`  
+> 最近校对时间：2026-04-07T13:43:05Z
 
+轻量级协议栈核心库，用 Zig 编写。
 ## 概述
 
 `zlink` 是一个事件驱动的协议处理引擎，支持 L2-L4 层协议。设计为用户空间网络架构的基础组件，职责限于协议处理、状态机、定时器和重传。
@@ -21,7 +25,7 @@
 | 层级 | 协议 |
 |------|------|
 | L2 | Ethernet, ARP |
-| L3 | IPv4, IPv6, ICMPv6 |
+| L3 | IPv4, IPv6, ICMPv4, ICMPv6（部分支持） |
 | L4 | TCP, UDP |
 
 ## 快速开始
@@ -34,28 +38,34 @@ zig build
 zig build test-all
 
 # 运行示例
-zig build run-example
+zig build run
 ```
 
 ## 使用示例
 
 ```zig
+const std = @import("std");
 const zlink = @import("zlink");
 
-var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+var engine = try zlink.Engine.initWithCc(
+    allocator,
+    zlink.defaultConfig(),
+    zlink.noopCongestionControl(),
+);
 defer engine.deinit();
 
 // 监听 TCP 端口
 const listener = try engine.listen(8080);
 
 // 推进时间
-engine.advance(std.time.nanoTimestamp());
+try engine.advance(@intCast(std.time.nanoTimestamp()));
 
 // 轮询事件
 while (engine.pollEvent()) |event| {
     switch (event.typ) {
         .accept_ready => {
             const conn = try engine.accept(listener);
+            _ = conn;
             // 处理连接...
         },
         .recv_ready => {
@@ -69,6 +79,7 @@ while (engine.pollEvent()) |event| {
 if (engine.peekTx()) |_| {
     var buf: [1518]u8 = undefined;
     const len = try engine.writeNextTx(&buf);
+    // 兼容性序列化接口：更适合测试或简单集成场景
     // 发送 buf[0..len]...
 }
 ```
@@ -101,6 +112,8 @@ src/
 ├── lib.zig           # 公共 API 导出
 ├── core/
 │   ├── engine.zig    # 协议引擎
+│   ├── engine_rx.zig # 接收路径辅助逻辑
+│   ├── engine_tx.zig # 发送路径辅助逻辑
 │   ├── config.zig    # 配置
 │   └── types.zig     # 核心类型
 ├── l2/
@@ -109,14 +122,21 @@ src/
 ├── l3/
 │   ├── ipv4.zig      # IPv4
 │   ├── ipv6.zig      # IPv6
+│   ├── icmpv4.zig    # ICMPv4
 │   └── icmpv6.zig    # ICMPv6
-├── l4/
-│   ├── tcp/          # TCP 实现
-│   └── udp/          # UDP 实现
+├── tcp/              # TCP 实现
+├── udp/              # UDP 实现
 ├── session/          # 会话管理
 ├── mem/              # 内存池
 └── timer/            # 定时器
 ```
+
+## 当前限制
+
+- IPv4 分片重组当前未实现；收到 IPv4 分片报文时会丢弃并返回 `NotSupported`。
+- ICMPv4 已实现 Echo Request / Echo Reply 基础收发；ICMPv6 当前更适合表述为部分支持。
+- `writeNextTx()` 是兼容性序列化接口，适合测试和简单集成；复杂发送路径应优先直接消费引擎待发送缓冲。
+- TCP ACK 发送策略仍在持续收敛，Delayed ACK 与拥塞控制联动尚未完全定型。
 
 ## API 稳定性
 

@@ -1,31 +1,31 @@
 # zlink Usage Guide
 
-> **License**: Apache License 2.0
+> Documentation Status: stable  
+> Branch: `main`  
+> Audit Scope: `docs/01_guide_en.md`, `src/lib.zig`, `src/core/engine.zig`, `src/core/config.zig`  
+> Last Audited: 2026-04-07T14:55:00Z
 
 ## Quick Start
 
 ### Requirements
 
-- Zig 0.13.0 or higher
-- Linux operating system (recommended)
+- Zig 0.13.0 or newer
+- Linux recommended
 
-### Build Project
+### Build
 
 ```bash
-# Clone project
 git clone https://github.com/netxfw/zlink.git
 cd zlink
 
-# Build project
 zig build
-
-# Run tests
 zig build test-all
+zig build test-docs
 ```
 
-### Basic Usage
+## Basic Usage
 
-#### 1. Initialize Engine
+### 1. Initialize Engine
 
 ```zig
 const std = @import("std");
@@ -36,56 +36,40 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    // Initialize engine
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
-    // Main loop
     while (true) {
-        // Advance protocol time
         const now_ns = @as(u64, @intCast(std.time.nanoTimestamp()));
         try engine.advance(now_ns);
 
-        // Process events
         while (engine.pollEvent()) |ev| {
             try handleEvent(&engine, ev);
         }
 
-        // Process transmit queue
-        var buf: [1500]u8 = undefined;
-        while (try engine.writeNextTx(&buf)) |len| {
-            // Send frame to network interface
-            try sendFrame(buf[0..len]);
+        // Compatibility serialization API for tests / simple integrations.
+        while (engine.peekTx()) |_| {
+            var out: [1518]u8 = undefined;
+            const len = try engine.writeNextTx(out[0..]);
+            try sendFrame(out[0..len]);
         }
     }
 }
 
 fn handleEvent(engine: *zlink.Engine, ev: zlink.Event) !void {
+    _ = engine;
     switch (ev.typ) {
-        .accept_ready => {
-            const conn = try engine.accept(ev.listener.?);
-            std.log.info("New connection: {}", .{conn});
-        },
-        .connected => {
-            std.log.info("Connection established: {}", .{ev.conn.?});
-        },
-        .recv_ready => {
-            var buf: [1500]u8 = undefined;
-            const len = try engine.recv(ev.conn.?, &buf);
-            std.log.info("Received {} bytes", .{len});
-        },
-        .send_ready => {
-            std.log.info("Ready to send", .{});
-        },
-        .closed => {
-            std.log.info("Connection closed: {}", .{ev.conn.?});
-        },
-        .reset => {
-            std.log.warn("Connection reset: {}", .{ev.conn.?});
-        },
-        .err => {
-            std.log.err("Error: {}", .{ev.err.?});
-        },
+        .accept_ready => std.log.info("listener ready", .{}),
+        .connected => std.log.info("connected", .{}),
+        .recv_ready => std.log.info("recv_ready", .{}),
+        .send_ready => std.log.info("send_ready", .{}),
+        .closed => std.log.info("closed", .{}),
+        .reset => std.log.warn("reset", .{}),
+        .err => std.log.err("error={}", .{ev.err.?}),
     }
 }
 ```
@@ -99,12 +83,15 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn udpServer(allocator: std.mem.Allocator, port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
-    // Create UDP socket
     const conn = try engine.openUdp(port);
-    std.log.info("UDP server listening on port {}", .{port});
+    _ = conn;
 
     while (true) {
         try engine.advance(@intCast(std.time.nanoTimestamp()));
@@ -114,8 +101,6 @@ pub fn udpServer(allocator: std.mem.Allocator, port: u16) !void {
                 .recv_ready => {
                     var buf: [1500]u8 = undefined;
                     const len = try engine.recv(ev.conn.?, &buf);
-
-                    // Echo data
                     _ = try engine.send(ev.conn.?, buf[0..len]);
                 },
                 else => {},
@@ -132,17 +117,16 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn udpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
-    // Create UDP socket
-    const conn = try engine.openUdp(0); // Random port
+    const conn = try engine.openUdp(0);
+    _ = try engine.sendTo(conn, server_ip, server_port, "hello");
 
-    // Send data
-    const msg = "Hello, World!";
-    _ = try engine.sendTo(conn, server_ip, server_port, msg);
-
-    // Receive response
     while (true) {
         try engine.advance(@intCast(std.time.nanoTimestamp()));
 
@@ -151,7 +135,7 @@ pub fn udpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16)
                 .recv_ready => {
                     var buf: [1500]u8 = undefined;
                     const len = try engine.recv(ev.conn.?, &buf);
-                    std.log.info("Received: {s}", .{buf[0..len]});
+                    std.log.info("received {s}", .{buf[0..len]});
                     return;
                 },
                 else => {},
@@ -170,12 +154,14 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn tcpServer(allocator: std.mem.Allocator, port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
-    // Create listener
     const listener = try engine.listen(port);
-    std.log.info("TCP server listening on port {}", .{port});
 
     while (true) {
         try engine.advance(@intCast(std.time.nanoTimestamp()));
@@ -184,17 +170,12 @@ pub fn tcpServer(allocator: std.mem.Allocator, port: u16) !void {
             switch (ev.typ) {
                 .accept_ready => {
                     const conn = try engine.accept(listener);
-                    std.log.info("New connection: {}", .{conn});
+                    _ = conn;
                 },
                 .recv_ready => {
                     var buf: [1500]u8 = undefined;
                     const len = try engine.recv(ev.conn.?, &buf);
-
-                    // Echo data
                     _ = try engine.send(ev.conn.?, buf[0..len]);
-                },
-                .closed => {
-                    std.log.info("Connection closed: {}", .{ev.conn.?});
                 },
                 else => {},
             }
@@ -210,41 +191,27 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn tcpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
-    // Initiate connection
     const conn = try engine.connect(server_ip, server_port);
-    std.log.info("Connecting to {}:{}...", .{ server_ip, server_port });
-
-    var connected = false;
 
     while (true) {
         try engine.advance(@intCast(std.time.nanoTimestamp()));
 
         while (engine.pollEvent()) |ev| {
             switch (ev.typ) {
-                .connected => {
-                    connected = true;
-                    std.log.info("Connected!", .{});
-
-                    // Send request
-                    const msg = "GET / HTTP/1.1\r\n\r\n";
-                    _ = try engine.send(conn, msg);
-                },
+                .connected => _ = try engine.send(conn, "GET / HTTP/1.1\r\n\r\n"),
                 .recv_ready => {
                     var buf: [4096]u8 = undefined;
                     const len = try engine.recv(conn, &buf);
-                    std.log.info("Received: {s}", .{buf[0..len]});
+                    std.log.info("received {s}", .{buf[0..len]});
                 },
-                .closed => {
-                    std.log.info("Connection closed", .{});
-                    return;
-                },
-                .err => {
-                    std.log.err("Connection error: {}", .{ev.err.?});
-                    return;
-                },
+                .closed, .err => return,
                 else => {},
             }
         }
@@ -254,234 +221,137 @@ pub fn tcpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16)
 
 ## IPv6 Examples
 
-### IPv6 UDP Server
+### IPv6 UDP
 
 ```zig
-const std = @import("std");
-const zlink = @import("zlink");
+var cfg = zlink.defaultConfig();
+cfg.ipv6_addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
-pub fn ipv6UdpServer(allocator: std.mem.Allocator, port: u16) !void {
-    var config = zlink.defaultConfig();
-    config.ipv6_addr = .{ 0, 0, 0, 0, 0, 0, 0, 1 }; // ::1
+var engine = try zlink.Engine.initWithCc(
+    allocator,
+    cfg,
+    zlink.noopCongestionControl(),
+);
+defer engine.deinit();
 
-    var engine = try zlink.Engine.init(allocator, config);
-    defer engine.deinit();
-
-    // Create IPv6 UDP socket
-    const conn = try engine.openUdp6(port);
-    std.log.info("IPv6 UDP server listening on port {}", .{port});
-
-    // ... Same processing logic as IPv4
-}
+const conn = try engine.openUdp6(8080);
+_ = conn;
 ```
 
-### IPv6 TCP Server
+### IPv6 TCP Listener
 
 ```zig
-const std = @import("std");
-const zlink = @import("zlink");
+var cfg = zlink.defaultConfig();
+cfg.ipv6_addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
-pub fn ipv6TcpServer(allocator: std.mem.Allocator, port: u16) !void {
-    var config = zlink.defaultConfig();
-    config.ipv6_addr = .{ 0, 0, 0, 0, 0, 0, 0, 1 }; // ::1
+var engine = try zlink.Engine.initWithCc(
+    allocator,
+    cfg,
+    zlink.noopCongestionControl(),
+);
+defer engine.deinit();
 
-    var engine = try zlink.Engine.init(allocator, config);
-    defer engine.deinit();
-
-    // Create IPv6 listener
-    const listener = try engine.listen6(port);
-    std.log.info("IPv6 TCP server listening on port {}", .{port});
-
-    // ... Same processing logic as IPv4
-}
+const listener = try engine.listen6(8080);
+_ = listener;
 ```
 
-## Configuration Options
+## Configuration
 
-### Network Interface Configuration
+### Interface
 
 ```zig
-var config = zlink.defaultConfig();
-
-// Set MAC address
-config.iface.mac = .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
-
-// Set IPv4 address
-config.iface.ipv4_addr = 0xC0A80001; // 192.168.0.1
-
-// Set IPv6 address
-config.ipv6_addr = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1 };
+var cfg = zlink.defaultConfig();
+cfg.iface.mac = .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+cfg.iface.ip = 0xC0A80001;
+cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 ```
 
-### Memory Configuration
+### Memory
 
 ```zig
-// Memory pool size
-config.memory.pool_size = 1024;
-
-// Buffer size
-config.memory.buffer_size = 2048;
+cfg.memory.max_buffers = 65536;
+cfg.memory.prealloc_buffers = 4096;
+cfg.memory.buffer_size = 2048;
 ```
 
-### Table Capacity Configuration
+### Tables
 
 ```zig
-// Maximum sessions
-config.tables.max_sessions = 4096;
-
-// Hash table size
-config.tables.table_size = 1024;
+cfg.tables.max_tcp_conn = 4096;
+cfg.tables.max_udp_sessions = 4096;
+cfg.tables.default_ring_capacity = 1024;
 ```
 
-### Timer Configuration
+### Timers
 
 ```zig
-// TCP initial RTO (milliseconds)
-config.timers.tcp_init_rto_ms = 1000;
-
-// TCP TIME_WAIT timeout (milliseconds)
-config.timers.tcp_time_wait_ms = 60000;
+cfg.timers.tcp_init_rto_ms = 1000;
 ```
 
-## Performance Optimization
+## Performance Tips
 
-### Batch Processing
+### Batch Polling
 
 ```zig
-// Batch poll events
 var events: [16]zlink.Event = undefined;
-const count = engine.pollEvents(&events);
+const count = engine.pollEvents(events[0..]);
 
 for (events[0..count]) |ev| {
     try handleEvent(&engine, ev);
 }
 ```
 
-### Zero-Copy Send
+### TX Path Recommendation
 
 ```zig
-// Use reference counted buffer
-const buffer = try zlink.Buffer.init(allocator, data);
-defer buffer.deinit();
-
-// Send without copying data
-_ = try engine.sendBuffer(conn, buffer);
-```
-
-### Statistics
-
-```zig
-// Enable statistics
-var config = zlink.defaultConfig();
-config.enable_stats = true;
-
-// Get statistics
-const stats = engine.getStats();
-std.log.info("RX: {} frames, {} bytes", .{ stats.rx_frames, stats.rx_bytes });
-std.log.info("TX: {} frames, {} bytes", .{ stats.tx_frames, stats.tx_bytes });
-```
-
-## Error Handling
-
-### Common Errors
-
-```zig
-const zlink = @import("zlink");
-
-fn example(engine: *zlink.Engine) void {
-    const result = engine.connect(0xC0A80001, 80);
-
-    if (result) |conn| {
-        std.log.info("Connected: {}", .{conn});
-    } else |err| {
-        switch (err) {
-            error.Invalid => std.log.err("Invalid parameters", .{}),
-            error.NoMem => std.log.err("Out of memory", .{}),
-            error.NotFound => std.log.err("Not found", .{}),
-            error.WouldBlock => std.log.err("Would block", .{}),
-            error.NotSupported => std.log.err("Not supported", .{}),
-            error.Closed => std.log.err("Already closed", .{}),
-            error.Timeout => std.log.err("Operation timed out", .{}),
-        }
-    }
+while (engine.peekTx()) |_| {
+    var out: [1518]u8 = undefined;
+    const len = try engine.writeNextTx(out[0..]);
+    try sendFrame(out[0..len]);
 }
 ```
 
-### Timeout Handling
+> `writeNextTx()` is a compatibility serialization API.  
+> If TX uses chained `sendBuf` structures, prefer consuming the engine-owned pending buffers directly.
+
+## Statistics
 
 ```zig
-// Set connection timeout
-const conn = engine.connect(remote_ip, remote_port) catch |err| {
-    if (err == error.Timeout) {
-        std.log.warn("Connection timeout", .{});
-    }
-    return err;
-};
+var cfg = zlink.defaultConfig();
+cfg.enable_stats = true;
+
+const stats = engine.getStats();
+std.log.info("rx_frames={} tx_frames={}", .{ stats.rx_frames, stats.tx_frames });
 ```
 
-## Debugging
+## Common Errors
 
-### Enable Debug Mode
-
-```zig
-var config = zlink.defaultConfig();
-config.debug_mode = true;
-```
-
-### Log Level
-
-```zig
-// Set log level
-std.log.scoped(.zlink).level = .debug;
-```
-
-## Testing
-
-### Unit Tests
-
-```bash
-zig build test-unit
-```
-
-### Integration Tests
-
-```bash
-zig build test-integration
-```
-
-### Performance Tests
-
-```bash
-zig build test-perf
-```
-
-### All Tests
-
-```bash
-zig build test-all
-```
+- `NoMem`: insufficient buffers / queue capacity
+- `WouldBlock`: TCP send window or congestion control currently blocks sending
+- `NotSupported`: unsupported protocol variant, or fragmented IPv4 packet on RX path
+- `NotFound`: invalid handle or no pending TX frame
 
 ## FAQ
 
-### Q: How to handle large numbers of connections?
+### Q: How do I scale connection capacity?
 
-A: Adjust `config.tables.max_sessions` to increase session capacity.
+Prefer tuning:
 
-### Q: How to avoid memory leaks?
+- `cfg.tables.max_tcp_conn`
+- `cfg.tables.max_udp_sessions`
+- `cfg.memory.max_buffers`
 
-A: Ensure `engine.deinit()` is called to release resources. Use `std.testing.allocator` for testing.
+### Q: Is one Engine thread-safe?
 
-### Q: How to support multi-threading?
+No. Use one `Engine` instance per thread/core.
 
-A: Current version is single-threaded. Multi-threading support is planned for future versions.
+### Q: Is ICMPv6 fully supported?
 
-### Q: How to integrate into existing projects?
+No. Current documentation should treat ICMPv6 as partial support.
 
-A: Add zlink as a Zig dependency in `build.zig.zon`, then add the dependency in `build.zig`.
+## Next Reading
 
-## Next Steps
-
-- Read [API Documentation](03_api_en.md) for detailed interfaces
-- Read [Architecture Documentation](02_architecture_en.md) for internal implementation
-- Check test cases in `tests/` directory
-- Check example code in `examples/` directory
+- [API Reference](03_api_en.md)
+- [Architecture](02_architecture_en.md)
+- [Limits](05_limits_en.md)
+- [Tuning](11_tuning_en.md)

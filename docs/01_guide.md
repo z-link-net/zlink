@@ -1,6 +1,9 @@
 # zlink 使用指南
 
-> **许可证**: Apache License 2.0
+> 文档状态：stable  
+> 适用分支：main  
+> 校对范围：`docs/01_guide.md`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`  
+> 最近校对时间：2026-04-07T14:25:00Z
 
 ## 快速开始
 
@@ -37,7 +40,11 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     // 初始化引擎
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 主循环
@@ -52,9 +59,10 @@ pub fn main() !void {
         }
 
         // 处理发送队列
-        var buf: [1500]u8 = undefined;
-        while (try engine.writeNextTx(&buf)) |len| {
-            // 将帧发送到网络接口
+        // writeNextTx() 适合测试或简单集成；复杂发送路径建议直接消费待发送缓冲
+        while (engine.peekTx()) |_| {
+            var buf: [1500]u8 = undefined;
+            const len = try engine.writeNextTx(&buf);
             try sendFrame(buf[0..len]);
         }
     }
@@ -99,7 +107,11 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn udpServer(allocator: std.mem.Allocator, port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 创建 UDP socket
@@ -132,7 +144,11 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn udpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 创建 UDP socket
@@ -170,7 +186,11 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn tcpServer(allocator: std.mem.Allocator, port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 创建监听器
@@ -210,7 +230,11 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 pub fn tcpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16) !void {
-    var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        zlink.defaultConfig(),
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 发起连接
@@ -262,9 +286,13 @@ const zlink = @import("zlink");
 
 pub fn ipv6UdpServer(allocator: std.mem.Allocator, port: u16) !void {
     var config = zlink.defaultConfig();
-    config.ipv6_addr = .{ 0, 0, 0, 0, 0, 0, 0, 1 }; // ::1
+    config.ipv6_addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }; // ::1
 
-    var engine = try zlink.Engine.init(allocator, config);
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        config,
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 创建 IPv6 UDP socket
@@ -283,9 +311,13 @@ const zlink = @import("zlink");
 
 pub fn ipv6TcpServer(allocator: std.mem.Allocator, port: u16) !void {
     var config = zlink.defaultConfig();
-    config.ipv6_addr = .{ 0, 0, 0, 0, 0, 0, 0, 1 }; // ::1
+    config.ipv6_addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }; // ::1
 
-    var engine = try zlink.Engine.init(allocator, config);
+    var engine = try zlink.Engine.initWithCc(
+        allocator,
+        config,
+        zlink.noopCongestionControl(),
+    );
     defer engine.deinit();
 
     // 创建 IPv6 监听器
@@ -307,17 +339,20 @@ var config = zlink.defaultConfig();
 config.iface.mac = .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
 
 // 设置 IPv4 地址
-config.iface.ipv4_addr = 0xC0A80001; // 192.168.0.1
+config.iface.ip = 0xC0A80001; // 192.168.0.1
 
 // 设置 IPv6 地址
-config.ipv6_addr = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1 };
+config.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 ```
 
 ### 内存配置
 
 ```zig
-// 内存池大小
-config.memory.pool_size = 1024;
+// 最大缓冲区数量
+config.memory.max_buffers = 65536;
+
+// 初始预分配数量
+config.memory.prealloc_buffers = 4096;
 
 // 缓冲区大小
 config.memory.buffer_size = 2048;
@@ -326,22 +361,19 @@ config.memory.buffer_size = 2048;
 ### 表容量配置
 
 ```zig
-// 最大会话数
-config.tables.max_sessions = 4096;
+// 最大 TCP 连接数
+config.tables.max_tcp_conn = 4096;
 
-// 哈希表大小
-config.tables.table_size = 1024;
+// 最大 UDP 会话数
+config.tables.max_udp_sessions = 4096;
+
+// 默认连接 RX Ring 容量
+config.tables.default_ring_capacity = 1024;
 ```
 
 ### 定时器配置
 
-```zig
-// TCP 初始 RTO (毫秒)
-config.timers.tcp_init_rto_ms = 1000;
 
-// TCP TIME_WAIT 超时 (毫秒)
-config.timers.tcp_time_wait_ms = 60000;
-```
 
 ## 性能优化
 
@@ -350,23 +382,25 @@ config.timers.tcp_time_wait_ms = 60000;
 ```zig
 // 批量轮询事件
 var events: [16]zlink.Event = undefined;
-const count = engine.pollEvents(&events);
+const count = engine.pollEvents(events[0..]);
 
 for (events[0..count]) |ev| {
     try handleEvent(&engine, ev);
 }
 ```
 
-### 零拷贝发送
+### 发送路径建议
 
 ```zig
-// 使用引用计数缓冲区
-const buffer = try zlink.Buffer.init(allocator, data);
-defer buffer.deinit();
-
-// 发送时不拷贝数据
-_ = try engine.sendBuffer(conn, buffer);
+// 简单集成：使用兼容性序列化接口
+while (engine.peekTx()) |_| {
+    var out: [1518]u8 = undefined;
+    const len = try engine.writeNextTx(out[0..]);
+    try sendFrame(out[0..len]);
+}
 ```
+
+
 
 ### 统计信息
 
@@ -465,7 +499,7 @@ zig build test-all
 
 ### Q: 如何处理大量连接？
 
-A: 调整 `config.tables.max_sessions` 增加会话容量。
+A: 优先调整 `config.tables.max_tcp_conn`、`config.tables.max_udp_sessions` 与 `config.memory.max_buffers`，按业务模型分别放大连接与缓冲容量。
 
 ### Q: 如何避免内存泄漏？
 

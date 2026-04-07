@@ -1,55 +1,55 @@
 # zlink API Documentation
 
-> **License**: Apache License 2.0
+> Documentation Status: stable  
+> Branch: `main`  
+> Audit Scope: `docs/03_api_en.md`, `src/lib.zig`, `src/core/engine.zig`, `src/core/config.zig`  
+> Last Audited: 2026-04-07T15:35:00Z
 
 ## Overview
 
-zlink is a lightweight network protocol stack providing L2-L4 layer protocol processing capabilities. This document describes the public API interfaces and their usage.
+`zlink` is a lightweight protocol-stack core library that provides L2-L4 protocol processing. This document describes the current public API surface and its intended usage.
 
-## Parameter Tuning Guide
+## Related Documents
 
-- Parameter layering and export boundaries: [tuning_en.md](file:///root/zlink/docs/tuning_en.md)
-- Runtime boundaries and resource limits: [limits_en.md](file:///root/zlink/docs/limits_en.md)
-- Architecture details: [architecture_en.md](file:///root/zlink/docs/architecture_en.md)
-- Usage guide: [guide_en.md](file:///root/zlink/docs/guide_en.md)
+- [01_guide_en.md](01_guide_en.md)
+- [02_architecture_en.md](02_architecture_en.md)
+- [05_limits_en.md](05_limits_en.md)
+- [11_tuning_en.md](11_tuning_en.md)
 
-## API Stability Classification
+## API Stability Classes
 
-| Classification | Meaning | Change Policy |
-|----------------|---------|---------------|
-| `FROZEN` | Frozen interface, never changes | Only security fixes |
-| `STABLE` | Stable interface, backward compatible | 2 versions deprecation notice |
-| `DEPRECATED` | Deprecated interface, will be removed | Migration path provided |
-| `INTERNAL` | Internal interface, no compatibility guarantee | Internal use only |
+| Class | Meaning | Policy |
+|---|---|---|
+| `FROZEN` | Frozen interface | No breaking changes |
+| `STABLE` | Stable public API | Backward-compatible evolution |
+| `INTERNAL` | Internal-only interface | No compatibility guarantee |
 
 ## Core Types
 
 ### Engine
 
-The main protocol engine managing all protocol states and events.
+Main protocol engine, responsible for:
+
+- protocol state advancement
+- session and listener management
+- event dispatch
+- pending TX frame management
+- timer driving
+
+> In non-test builds, prefer `Engine.initWithCc()` to inject congestion control.  
+> `Engine.init()` is intended for test scenarios only.
 
 ```zig
-const zlink = @import("zlink");
+pub fn initWithCc(
+    allocator: std.mem.Allocator,
+    cfg: Config,
+    cc: CongestionControl,
+) Error!Engine
 
-// Initialize engine
-var engine = try zlink.Engine.init(allocator, zlink.defaultConfig());
-defer engine.deinit();
-
-// Advance protocol time
-try engine.advance(now_ns);
-
-// Poll events
-while (engine.pollEvent()) |ev| {
-    switch (ev.typ) {
-        .accept_ready => // Handle new connection
-        .connected => // Connection established
-        .recv_ready => // Data ready to read
-        .send_ready => // Ready to send data
-        .closed => // Connection closed
-        .reset => // Connection reset
-        .err => // Error occurred
-    }
-}
+pub fn deinit(self: *Engine) void
+pub fn advance(self: *Engine, now_ns: u64) Error!void
+pub fn pollEvent(self: *Engine) ?Event
+pub fn pollEvents(self: *Engine, out: []Event) usize
 ```
 
 **Stability**: `STABLE`
@@ -60,7 +60,7 @@ Connection handle representing an established connection.
 
 ```zig
 const conn = try engine.openUdp(12345);
-const conn = try engine.connect(remote_ip, remote_port);
+const conn2 = try engine.connect(remote_ip, remote_port);
 ```
 
 **Stability**: `FROZEN`
@@ -87,9 +87,10 @@ pub fn openUdp(self: *Engine, local_port: Port) Error!ConnHandle
 ```
 
 **Parameters**:
-- `local_port`: Local port number
+- `local_port`: local port number
 
-**Returns**: Connection handle
+**Returns**:
+- connection handle
 
 **Stability**: `STABLE`
 
@@ -101,33 +102,76 @@ Create an IPv6 UDP connection handle.
 pub fn openUdp6(self: *Engine, local_port: Port) Error!ConnHandle
 ```
 
+**Parameters**:
+- `local_port`: local port number
+
+**Returns**:
+- connection handle
+
 **Stability**: `STABLE`
 
 ### sendTo
 
-Send UDP data.
+Send a UDP datagram to an explicit IPv4 destination.
 
 ```zig
-pub fn sendTo(self: *Engine, conn: ConnHandle, dst_ip: Ipv4Addr, dst_port: Port, data: []const u8) Error!usize
+pub fn sendTo(
+    self: *Engine,
+    conn: ConnHandle,
+    dst_ip: Ipv4Addr,
+    dst_port: Port,
+    data: []const u8,
+) Error!usize
 ```
 
 **Parameters**:
-- `conn`: Connection handle
-- `dst_ip`: Destination IP address
-- `dst_port`: Destination port
-- `data`: Data to send
+- `conn`: connection handle
+- `dst_ip`: destination IPv4 address
+- `dst_port`: destination port
+- `data`: payload data
 
-**Returns**: Number of bytes sent
+**Returns**:
+- number of bytes accepted
+
+**Stability**: `STABLE`
+
+### sendTo6
+
+Send a UDP datagram to an explicit IPv6 destination.
+
+```zig
+pub fn sendTo6(
+    self: *Engine,
+    conn: ConnHandle,
+    dst_ip: Ipv6Addr,
+    dst_port: Port,
+    data: []const u8,
+) Error!usize
+```
+
+**Parameters**:
+- `conn`: connection handle
+- `dst_ip`: destination IPv6 address
+- `dst_port`: destination port
+- `data`: payload data
+
+**Returns**:
+- number of bytes accepted
 
 **Stability**: `STABLE`
 
 ### send
 
-Send UDP data (using preset destination).
+Send data through an existing session.
 
 ```zig
 pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) Error!usize
 ```
+
+**Notes**:
+- For UDP sessions, uses the peer address/port already recorded in the session.
+- For TCP sessions, this is currently a copy-in send API.
+- If the TCP send window or congestion control does not allow sending, it may return `WouldBlock`.
 
 **Stability**: `STABLE`
 
@@ -142,9 +186,10 @@ pub fn listen(self: *Engine, local_port: Port) Error!ListenerHandle
 ```
 
 **Parameters**:
-- `local_port`: Local listening port
+- `local_port`: local listening port
 
-**Returns**: Listener handle
+**Returns**:
+- listener handle
 
 **Stability**: `STABLE`
 
@@ -156,48 +201,65 @@ Create an IPv6 TCP listener.
 pub fn listen6(self: *Engine, local_port: Port) Error!ListenerHandle
 ```
 
+**Parameters**:
+- `local_port`: local listening port
+
+**Returns**:
+- listener handle
+
 **Stability**: `STABLE`
 
 ### accept
 
-Accept a new connection.
+Accept a new pending TCP connection.
 
 ```zig
 pub fn accept(self: *Engine, listener: ListenerHandle) Error!ConnHandle
 ```
 
 **Parameters**:
-- `listener`: Listener handle
+- `listener`: listener handle
 
-**Returns**: New connection handle
+**Returns**:
+- accepted connection handle
 
 **Stability**: `STABLE`
 
 ### connect
 
-Initiate a TCP connection.
+Initiate an outgoing IPv4 TCP connection.
 
 ```zig
 pub fn connect(self: *Engine, remote_ip: Ipv4Addr, remote_port: Port) Error!ConnHandle
 ```
 
 **Parameters**:
-- `remote_ip`: Destination IP address
-- `remote_port`: Destination port
+- `remote_ip`: destination IPv4 address
+- `remote_port`: destination port
 
-**Returns**: Connection handle
+**Returns**:
+- connection handle
 
-**Note**: Connection is asynchronous, poll `connected` event to confirm establishment
+**Notes**:
+- Connection establishment is asynchronous.
+- Poll the `connected` event to confirm establishment.
 
 **Stability**: `STABLE`
 
 ### connect6
 
-Initiate an IPv6 TCP connection.
+Initiate an outgoing IPv6 TCP connection.
 
 ```zig
-pub fn connect6(self: *Engine, remote_port: Port) Error!ConnHandle
+pub fn connect(self: *Engine, remote_ip: Ipv6Addr, remote_port: Port) Error!ConnHandle
 ```
+
+**Parameters**:
+- `remote_ip`: destination IPv6 address
+- `remote_port`: destination port
+
+**Returns**:
+- connection handle
 
 **Stability**: `STABLE`
 
@@ -210,17 +272,20 @@ pub fn close(self: *Engine, conn: ConnHandle) Error!void
 ```
 
 **Parameters**:
-- `conn`: Connection handle
+- `conn`: connection handle
 
 **Stability**: `STABLE`
 
 ### abort
 
-Abort a connection (send RST).
+Abort a connection and send RST when applicable.
 
 ```zig
 pub fn abort(self: *Engine, conn: ConnHandle) Error!void
 ```
+
+**Parameters**:
+- `conn`: connection handle
 
 **Stability**: `STABLE`
 
@@ -228,23 +293,19 @@ pub fn abort(self: *Engine, conn: ConnHandle) Error!void
 
 ### EventType
 
-Event type enumeration.
-
 ```zig
 pub const EventType = enum(u8) {
-    accept_ready,  // TCP listener received SYN packet
-    connected,     // TCP connection established
-    recv_ready,    // Data ready to read
-    send_ready,    // Ready to send data
-    closed,        // Connection closed
-    reset,         // Connection reset
-    err,           // Error occurred
+    accept_ready,
+    connected,
+    recv_ready,
+    send_ready,
+    closed,
+    reset,
+    err,
 };
 ```
 
 ### Event
-
-Event structure.
 
 ```zig
 pub const Event = struct {
@@ -261,28 +322,30 @@ pub const Event = struct {
 
 ### pollEvent
 
-Poll for the next event.
+Poll the next event.
 
 ```zig
 pub fn pollEvent(self: *Engine) ?Event
 ```
 
-**Returns**: Next event, or `null` if no events
+**Returns**:
+- next event, or `null` when none is pending
 
 **Stability**: `STABLE`
 
 ### pollEvents
 
-Batch poll events.
+Poll multiple events in batch.
 
 ```zig
 pub fn pollEvents(self: *Engine, out: []Event) usize
 ```
 
 **Parameters**:
-- `out`: Event output buffer
+- `out`: event output buffer
 
-**Returns**: Actual number of events
+**Returns**:
+- actual number of events written
 
 **Stability**: `STABLE`
 
@@ -297,22 +360,45 @@ pub fn ingestFrame(self: *Engine, frame: Frame) Error!void
 ```
 
 **Parameters**:
-- `frame`: Network frame data
+- `frame`: network frame data
+
+**Notes**:
+- The current RX path drops fragmented IPv4 packets and returns `NotSupported`.
+- Unsupported IPv4 protocol numbers or unsupported IPv6 next-header values also return `NotSupported`.
+
+**Stability**: `STABLE`
+
+### peekTx
+
+Inspect current pending TX frame metadata.
+
+```zig
+pub fn peekTx(self: *const Engine) ?TxFrameMeta
+```
+
+**Returns**:
+- pending TX frame metadata, or `null` if none is pending
 
 **Stability**: `STABLE`
 
 ### writeNextTx
 
-Get the next frame to transmit.
+Serialize the next pending TX frame into a caller-provided buffer.
 
 ```zig
 pub fn writeNextTx(self: *Engine, out: []u8) Error!usize
 ```
 
 **Parameters**:
-- `out`: Output buffer
+- `out`: output buffer
 
-**Returns**: Number of bytes written
+**Returns**:
+- number of bytes written
+
+**Notes**:
+- `writeNextTx()` is a compatibility serialization API.
+- It is better suited to tests and simple integrations.
+- If TX uses chained `sendBuf` structures, prefer consuming engine-owned pending buffers directly.
 
 **Stability**: `STABLE`
 
@@ -320,23 +406,20 @@ pub fn writeNextTx(self: *Engine, out: []u8) Error!usize
 
 ### Config
 
-Engine configuration structure.
-
 ```zig
 pub const Config = struct {
-    iface: Iface,           // Network interface config
-    ipv6_addr: ?Ipv6Addr,   // IPv6 address
-    memory: MemoryConfig,   // Memory config
-    tables: TableConfig,    // Table capacity config
-    timers: TimerConfig,    // Timer config
-    enable_stats: bool,     // Enable statistics
-    debug_mode: bool,       // Debug mode
-};
+    iface: Iface,
+    ipv6_addr: ?Ipv6Addr = null,
+    memory: MemoryConfig = .{},
+    tables: TableConfig = .{},
+    timers: TimerConfig = .{},
+    tcp: TcpConfig = .{},
+    enable_stats: bool = true,
+    debug_mode: bool = false,
+}
 ```
 
 ### defaultConfig
-
-Get default configuration.
 
 ```zig
 pub fn defaultConfig() Config
@@ -348,40 +431,37 @@ pub fn defaultConfig() Config
 
 ### Error
 
-Error type enumeration.
-
 ```zig
 pub const Error = error{
-    Invalid,      // Invalid data
-    NoMem,        // Out of memory
-    NotFound,     // Not found
-    WouldBlock,   // Non-blocking operation
-    NotSupported, // Not supported
-    Closed,       // Already closed
-    Timeout,      // Timeout
+    Invalid,
+    NoMem,
+    NotFound,
+    WouldBlock,
+    NotSupported,
+    Closed,
+    Timeout,
 };
 ```
 
-## Performance Statistics
+## Statistics
 
 ### Stats
 
-Statistics structure.
-
 ```zig
 pub const Stats = struct {
-    rx_frames: u64,    // Received frames
-    tx_frames: u64,    // Transmitted frames
-    rx_bytes: u64,     // Received bytes
-    tx_bytes: u64,     // Transmitted bytes
-    rx_errors: u64,    // Receive errors
-    tx_errors: u64,    // Transmit errors
-};
+    rx_frames: u64 = 0,
+    rx_bytes: u64 = 0,
+    tx_frames: u64 = 0,
+    tx_bytes: u64 = 0,
+    tcp_segments: u64 = 0,
+    rx_dropped_unsupported_proto: u64 = 0,
+    rx_dropped_invalid_frame: u64 = 0,
+    rx_dropped_checksum_fail: u64 = 0,
+    tx_dropped_queue_full: u64 = 0,
+}
 ```
 
 ### getStats
-
-Get statistics.
 
 ```zig
 pub fn getStats(self: *const Engine) Stats
@@ -393,39 +473,11 @@ pub fn getStats(self: *const Engine) Stats
 
 ### advance
 
-Advance protocol time.
-
 ```zig
 pub fn advance(self: *Engine, now_ns: u64) Error!void
 ```
 
 **Parameters**:
-- `now_ns`: Current timestamp (nanoseconds)
-
-**Stability**: `STABLE`
-
-### nextDeadline
-
-Get the next deadline.
-
-```zig
-pub fn nextDeadline(self: *const Engine) ?u64
-```
-
-**Returns**: Next deadline (nanoseconds), or `null` if no timers
-
-**Stability**: `STABLE`
-
-### scheduleCustomDeadline
-
-Schedule a custom timer.
-
-```zig
-pub fn scheduleCustomDeadline(self: *Engine, deadline_ns: u64, value: u64) Error!void
-```
-
-**Parameters**:
-- `deadline_ns`: Deadline (nanoseconds)
-- `value`: Custom value
+- `now_ns`: current timestamp in nanoseconds
 
 **Stability**: `STABLE`

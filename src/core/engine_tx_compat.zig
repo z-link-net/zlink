@@ -1,11 +1,12 @@
+const types = @import("types.zig");
 const tx_impl = @import("engine_tx.zig");
 
 pub fn peekTx(engine: anytype) @TypeOf(engine.pending_tx) {
     return engine.pending_tx;
 }
 
-pub fn writeNextTx(engine: anytype, out: []u8) !usize {
-    const meta = engine.pending_tx orelse return error.NotFound;
+pub fn writeNextTx(engine: anytype, out: []u8) types.Error!usize {
+    const meta = engine.pending_tx orelse return types.Error.NotFound;
     const written = try tx_impl.serializeTx(
         out,
         meta,

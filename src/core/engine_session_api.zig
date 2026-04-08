@@ -1,0 +1,598 @@
+/// Engine 会话公开 API 实现下沉
+/// Engine session public API implementation extraction
+///
+/// 说明：
+/// - 该模块承载 Engine 的会话/发送/接收/关闭相关实现体
+/// - Engine 结构体中的 pub fn 仅保留薄封装（wrapper）
+/// - 通过 `self: anytype` 避免 engine.zig 与本文件的循环依赖
+const std = @import("std");
+const types = @import("types.zig");
+const handles = @import("handles.zig");
+const event_mod = @import("event.zig");
+const send_impl = @import("engine_send.zig");
+const stats_impl = @import("engine_stats.zig");
+const event_q = @import("engine_event_q.zig");
+const buffer_mod = @import("../mem/buffer.zig");
+const deliver_mod = @import("../session/deliver.zig");
+const ethernet = @import("../l2/ethernet.zig");
+const ipv4_mod = @import("../l3/ipv4.zig");
+const ipv6_mod = @import("../l3/ipv6.zig");
+const tcp_mod = @import("../tcp/tcp.zig");
+const tx_impl = @import("engine_tx.zig");
+const helpers = @import("engine_helpers.zig");
+
+pub const ConnHandle = handles.ConnHandle;
+pub const ListenerHandle = handles.ListenerHandle;
+pub const EventL3Proto = event_mod.EventL3Proto;
+pub const EventL4Proto = event_mod.EventL4Proto;
+pub const TxFrameMeta = event_mod.TxFrameMeta;
+
+pub fn openUdp(self: anytype, local_port: types.Port) types.Error!ConnHandle {
+    if (countActiveUdpSessions(self) >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
+    return self.sessions.createUdpHandle(local_port);
+}
+
+pub fn openUdp6(self: anytype, local_port: types.Port) types.Error!ConnHandle {
+    if (countActiveUdpSessions(self) >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
+    return self.sessions.createUdpHandleV6(local_port);
+}
+
+pub fn listen(self: anytype, local_port: types.Port) types.Error!ListenerHandle {
+    if (countActiveListeners(self) >= self.cfg.tables.max_listeners) return types.Error.NoMem;
+    return self.sessions.createTcpListenerHandle(local_port);
+}
+
+pub fn listen6(self: anytype, local_port: types.Port) types.Error!ListenerHandle {
+    if (countActiveListeners(self) >= self.cfg.tables.max_listeners) return types.Error.NoMem;
+    return self.sessions.createTcpListenerHandleV6(local_port);
+}
+
+pub fn createAcceptedTcp(self: anytype, local_port: types.Port) types.Error!ConnHandle {
+    if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
+    return self.sessions.createAcceptedTcpHandle(local_port);
+}
+
+pub fn setTcpRecvNext(self: anytype, conn: ConnHandle, rcv_nxt: u32) types.Error!void {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    if (session.key.proto != .tcp) return types.Error.NotSupported;
+    session.tcp_ctrl.rcv_nxt = rcv_nxt;
+}
+
+pub fn countActiveNonListenerSessions(self: anytype) u32 {
+    return stats_impl.countActiveNonListenerSessions(&self.sessions);
+}
+
+pub fn deinitEngine(self: anytype) void {
+    for (self.partial_rx, 0..) |_, slot| {
+        clearPartialRxSlot(self, slot);
+    }
+    for (self.sessions.sessions) |*session| {
+        if (session.in_use and session.key.proto == .tcp) releaseSessionTcpBuffers(self, session);
+    }
+    drainRing(self, &self.tx_ring);
+    for (self.rx_rings) |ring_opt| {
+        if (ring_opt) |ring| drainRing(self, ring);
+    }
+    self.tx_ring.deinit(self.allocator);
+    for (self.rx_rings) |ring_opt| {
+        if (ring_opt) |ring| {
+            ring.deinit(self.allocator);
+            self.allocator.destroy(ring);
+        }
+    }
+    self.allocator.free(self.rx_rings);
+    self.allocator.free(self.partial_rx);
+    deliver_mod.clearAllQueues(self.allocator, self.conn_rx_queues);
+    self.allocator.free(self.conn_rx_queues);
+    self.timer.deinit();
+    self.sessions.deinit();
+    self.routes.deinit();
+    self.pool.deinit();
+}
+
+pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types.Error!void {
+    switch (raw_event) {
+        .tcp_retransmit => |pcb_id| {
+            if (self.sessions.getByPcbId(pcb_id)) |session| {
+                if (session.tcp_state == .syn_sent) {
+                    try pushEvent(self, .{
+                        .typ = .err,
+                        .conn = session.connHandle(),
+                        .l3_proto = sessionL3Proto(session),
+                        .l4_proto = .tcp,
+                        .err = types.Error.Timeout,
+                    });
+                    session.tcp_state = .closed;
+                }
+            }
+        },
+        .tcp_close_timeout => |pcb_id| {
+            if (self.sessions.getByPcbId(pcb_id)) |session| {
+                if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_2) {
+                    try pushEvent(self, .{
+                        .typ = .closed,
+                        .conn = session.connHandle(),
+                        .l3_proto = sessionL3Proto(session),
+                        .l4_proto = .tcp,
+                    });
+                    session.tcp_state = .closed;
+                    session.in_use = false;
+                }
+            }
+        },
+        .tcp_persist => |pcb_id| {
+            if (self.sessions.getByPcbId(pcb_id)) |session| {
+                if (session.tcp_state == .established and session.tcp_ctrl.snd_wnd == 0) {
+                    const l3_proto = sessionL3Proto(session);
+                    const l4_proto = sessionL4Proto(session);
+                    setPendingTx(self, .{
+                        .frame_len = ethernet.ETH_HDR_SIZE + (if (l3_proto == .ipv4) ipv4_mod.IPV4_HDR_MIN_SIZE else ipv6_mod.IPV6_HDR_SIZE) + tcp_mod.TCP_HDR_MIN_SIZE,
+                        .payload_len = 0,
+                        .l3_proto = l3_proto,
+                        .l4_proto = l4_proto,
+                        .src_port = session.key.local_port,
+                        .dst_port = session.key.remote_port,
+                        .dst_ip = session.key.remote_ip,
+                        .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+                        .tcp_flags = tcp_mod.TCP_FLAG_ACK,
+                    }, session.connHandle());
+                    _ = self.timer.schedule(now_ns + helpers.persistIntervalNs(self.cfg), .{ .tcp_persist = pcb_id }) catch {};
+                }
+            }
+        },
+        .tcp_keepalive => |pcb_id| {
+            if (self.sessions.getByPcbId(pcb_id)) |session| {
+                if (session.tcp_state == .established and session.sock_opt.keepalive) {
+                    if (now_ns - session.last_rx_ns >= @as(u64, session.sock_opt.keepalive_idle_ms) * 1_000_000) {
+                        if (session.tcp_ctrl.keepalive_probe_count >= session.sock_opt.keepalive_probes) {
+                            try pushEvent(self, .{
+                                .typ = .closed,
+                                .conn = session.connHandle(),
+                                .l3_proto = sessionL3Proto(session),
+                                .l4_proto = .tcp,
+                            });
+                            session.tcp_state = .closed;
+                            session.in_use = false;
+                        } else {
+                            const l3_proto = sessionL3Proto(session);
+
+                            var probe_buf = self.pool.alloc(0, 0) catch return types.Error.NoMem;
+                            probe_buf.data_off = helpers.packetHeadroom(self.cfg);
+
+                            try tcp_mod.write(probe_buf, .{
+                                .src_port = session.key.local_port,
+                                .dst_port = session.key.remote_port,
+                                .seq_num = session.tcp_ctrl.snd_una -% 1,
+                                .ack_num = session.tcp_ctrl.rcv_nxt,
+                                .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
+                                .window = @intCast(session.tcp_ctrl.rcv_wnd),
+                                .checksum = 0,
+                                .urgent_ptr = 0,
+                            });
+                            if (l3_proto == .ipv4) {
+                                try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(session.key.remote_ip, session.key.local_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
+                                try ethernet.buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4);
+                            } else {
+                                try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(session.remote_ip6, self.cfg.ipv6_addr orelse [_]u8{0} ** 16, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
+                                try ethernet.buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6);
+                            }
+                            if (!self.tx_ring.push(probe_buf)) {
+                                self.pool.free(probe_buf);
+                            }
+
+                            session.tcp_ctrl.keepalive_probe_count += 1;
+                            _ = self.timer.schedule(now_ns + @as(u64, session.sock_opt.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
+                        }
+                    } else {
+                        session.tcp_ctrl.keepalive_probe_count = 0;
+                        const next_deadline = session.last_rx_ns + @as(u64, session.sock_opt.keepalive_idle_ms) * 1_000_000;
+                        _ = self.timer.schedule(next_deadline, .{ .tcp_keepalive = pcb_id }) catch {};
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
+    const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
+    if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
+    return switch (session.addr_family) {
+        .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port),
+        .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port),
+    };
+}
+
+pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle {
+    if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
+    const conn = try self.sessions.connectTcpHandle(remote_ip, remote_port);
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+
+    setPendingTx(self, send_impl.buildTcpSynMeta(
+        .ipv4,
+        session.key.local_port,
+        remote_port,
+        remote_ip,
+        null,
+    ), null);
+
+    session.tcp_state = .syn_sent;
+    const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+    _ = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch {};
+    return conn;
+}
+
+pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Port) types.Error!ConnHandle {
+    const conn = try self.sessions.connectTcpHandleV6(remote_ip, remote_port);
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+
+    setPendingTx(self, send_impl.buildTcpSynMeta(
+        .ipv6,
+        session.key.local_port,
+        remote_port,
+        null,
+        remote_ip,
+    ), null);
+
+    try pushEvent(self, .{
+        .typ = .connected,
+        .conn = conn,
+        .l3_proto = sessionL3Proto(session),
+        .l4_proto = sessionL4Proto(session),
+    });
+    return conn;
+}
+
+pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+
+    const l3_proto = sessionL3Proto(session);
+    const l4_proto = sessionL4Proto(session);
+
+    const header_len: u16 = ethernet.ETH_HDR_SIZE + send_impl.ipHeaderLen(l3_proto) + send_impl.l4HeaderLen(l4_proto);
+    const payload_len = data_buf.data_len;
+    const frame_len = header_len + payload_len;
+
+    var hdr_buf = self.pool.alloc(0, header_len) catch return types.Error.NoMem;
+    errdefer self.pool.free(hdr_buf);
+
+    const meta = TxFrameMeta{
+        .frame_len = frame_len,
+        .payload_len = payload_len,
+        .l3_proto = l3_proto,
+        .l4_proto = l4_proto,
+        .src_port = session.key.local_port,
+        .dst_port = session.key.remote_port,
+        .dst_ip = session.key.remote_ip,
+        .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+        .tcp_flags = 0,
+        .tx_ol_flags = data_buf.ol_flags,
+    };
+
+    const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, &[_]u8{}, self.cfg, &self.arp_cache);
+    hdr_buf.data_off = 0;
+    hdr_buf.data_len = @intCast(written);
+    hdr_buf.next = data_buf;
+
+    if (!self.tx_ring.push(hdr_buf)) {
+        self.pool.free(data_buf);
+        self.stats.tx_dropped_queue_full += 1;
+        return types.Error.NoMem;
+    }
+
+    self.stats.tx_frames += 1;
+    if (l4_proto == .tcp and payload_len > 0) {
+        const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+        buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
+        tcp_rtx.enqueueRtx(&session.tcp_ctrl, hdr_buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+        session.tcp_ctrl.snd_nxt +%= payload_len;
+    }
+
+    try pushEvent(self, .{
+        .typ = .send_ready,
+        .conn = conn,
+        .l3_proto = l3_proto,
+        .l4_proto = l4_proto,
+        .writable_bytes = payload_len,
+    });
+}
+
+pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    if (data.len == 0) return types.Error.Invalid;
+
+    const payload_len: u16 = @intCast(data.len);
+    const l3_proto: EventL3Proto = switch (session.addr_family) {
+        .ipv4 => .ipv4,
+        .ipv6 => .ipv6,
+    };
+    const l4_proto: EventL4Proto = switch (session.key.proto) {
+        .tcp => .tcp,
+        .udp => .udp,
+    };
+
+    if (l4_proto == .tcp) {
+        const chunk_size = @min(data.len, session.tcp_ctrl.snd_wnd);
+        if (chunk_size == 0) return types.Error.WouldBlock;
+
+        const allowed = self.cc.cwnd(self.cc.ctx);
+        if (chunk_size > allowed) return types.Error.WouldBlock;
+
+        const data_pkt = self.pool.alloc(0, @intCast(chunk_size)) catch return types.Error.NoMem;
+        errdefer self.pool.free(data_pkt);
+
+        data_pkt.data_off = helpers.packetHeadroom(self.cfg);
+        @memcpy(data_pkt.buf_addr[data_pkt.data_off .. data_pkt.data_off + chunk_size], data[0..chunk_size]);
+        data_pkt.data_len = @intCast(chunk_size);
+        data_pkt.next = null;
+
+        try sendBuf(self, conn, data_pkt);
+        return chunk_size;
+    }
+
+    const frame_len: u16 = send_impl.frameLen(l3_proto, l4_proto, payload_len);
+    if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
+    std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
+
+    setPendingTx(self, .{
+        .frame_len = frame_len,
+        .payload_len = payload_len,
+        .l3_proto = l3_proto,
+        .l4_proto = l4_proto,
+        .src_port = session.key.local_port,
+        .dst_port = session.key.remote_port,
+        .dst_ip = session.key.remote_ip,
+        .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+        .tcp_flags = 0,
+    }, conn);
+    try pushEvent(self, .{
+        .typ = .send_ready,
+        .conn = conn,
+        .l3_proto = l3_proto,
+        .l4_proto = l4_proto,
+        .writable_bytes = payload_len,
+    });
+    return data.len;
+}
+
+pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    if (session.key.proto != .udp) return types.Error.NotSupported;
+    if (data.len == 0) return types.Error.Invalid;
+
+    const payload_len: u16 = @intCast(data.len);
+    const l3_proto: EventL3Proto = switch (session.addr_family) {
+        .ipv4 => .ipv4,
+        .ipv6 => .ipv6,
+    };
+
+    if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
+    std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
+
+    setPendingTx(self, send_impl.buildUdpMeta(
+        l3_proto,
+        session.key.local_port,
+        dst_port,
+        dst_ip,
+        null,
+        payload_len,
+    ), null);
+
+    try pushEvent(self, .{
+        .typ = .send_ready,
+        .conn = conn,
+        .l3_proto = l3_proto,
+        .l4_proto = .udp,
+        .writable_bytes = payload_len,
+    });
+
+    return data.len;
+}
+
+pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    if (session.key.proto != .udp) return types.Error.NotSupported;
+    if (session.addr_family != .ipv6) return types.Error.NotSupported;
+    if (data.len == 0) return types.Error.Invalid;
+
+    const payload_len: u16 = @intCast(data.len);
+
+    if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
+    std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
+
+    setPendingTx(self, send_impl.buildUdpMeta(
+        .ipv6,
+        session.key.local_port,
+        dst_port,
+        null,
+        dst_ip,
+        payload_len,
+    ), null);
+
+    try pushEvent(self, .{
+        .typ = .send_ready,
+        .conn = conn,
+        .l3_proto = .ipv6,
+        .l4_proto = .udp,
+        .writable_bytes = payload_len,
+    });
+
+    return data.len;
+}
+
+pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+
+    if (self.rx_rings[conn.slot]) |ring| {
+        if (ring.pop()) |pkt| {
+            if (session.key.proto == .tcp) {
+                _ = @import("../tcp/tcp_ooo.zig");
+            }
+            return pkt;
+        }
+    }
+
+    const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
+    defer self.allocator.free(entry.data);
+
+    const pkt = self.pool.alloc(0, @intCast(entry.data.len)) catch return types.Error.NoMem;
+    errdefer self.pool.free(pkt);
+    pkt.data_off = helpers.packetHeadroom(self.cfg);
+    if (entry.data.len > pkt.buf_len - pkt.data_off) return types.Error.NoMem;
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + entry.data.len], entry.data);
+    pkt.data_len = @intCast(entry.data.len);
+    return pkt;
+}
+
+pub fn releaseRxPacket(self: anytype, pkt: *buffer_mod.PacketBuf) void {
+    self.pool.free(pkt);
+}
+
+pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    const l3_proto = sessionL3Proto(session);
+    const l4_proto = sessionL4Proto(session);
+
+    if (l4_proto == .tcp) session.tcp_state = .fin_wait_1;
+
+    setPendingTx(self, send_impl.buildTcpFinMeta(
+        l3_proto,
+        session.key.local_port,
+        session.key.remote_port,
+        if (l3_proto == .ipv4) session.key.remote_ip else null,
+        if (l3_proto == .ipv6) session.remote_ip6 else null,
+    ), null);
+
+    clearPartialRxSlot(self, conn.slot);
+    if (l4_proto == .tcp) releaseSessionTcpBuffers(self, session);
+    self.sessions.close(session.socket_id);
+    if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
+
+    try pushEvent(self, .{
+        .typ = .closed,
+        .conn = conn,
+        .l3_proto = l3_proto,
+        .l4_proto = l4_proto,
+    });
+}
+
+pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    const l3_proto = sessionL3Proto(session);
+    const l4_proto = sessionL4Proto(session);
+
+    setPendingTx(self, send_impl.buildTcpRstMeta(
+        l3_proto,
+        session.key.local_port,
+        session.key.remote_port,
+        if (l3_proto == .ipv4) session.key.remote_ip else null,
+        if (l3_proto == .ipv6) session.remote_ip6 else null,
+    ), null);
+
+    clearPartialRxSlot(self, conn.slot);
+    if (l4_proto == .tcp) releaseSessionTcpBuffers(self, session);
+    self.sessions.close(session.socket_id);
+    if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
+
+    try pushEvent(self, .{
+        .typ = .reset,
+        .conn = conn,
+        .l3_proto = l3_proto,
+        .l4_proto = l4_proto,
+    });
+}
+
+fn countActiveUdpSessions(self: anytype) u32 {
+    return stats_impl.countActiveUdpSessions(&self.sessions);
+}
+
+pub fn countActiveTcpConnections(self: anytype) u32 {
+    return stats_impl.countActiveTcpConnections(&self.sessions);
+}
+
+fn countActiveListeners(self: anytype) u32 {
+    return stats_impl.countActiveListeners(&self.sessions);
+}
+
+pub fn sessionL3Proto(session: anytype) EventL3Proto {
+    return switch (session.addr_family) {
+        .ipv4 => .ipv4,
+        .ipv6 => .ipv6,
+    };
+}
+
+pub fn sessionL4Proto(session: anytype) EventL4Proto {
+    return switch (session.key.proto) {
+        .tcp => .tcp,
+        .udp => .udp,
+    };
+}
+
+pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
+    var ctx = event_q.EventQueueCtx{
+        .events = &self.pending_events,
+        .head = &self.pending_event_head,
+        .count = &self.pending_event_count,
+        .max_capacity = event_q.capacityFromConfig(self.cfg),
+    };
+    return event_q.push(&ctx, ev);
+}
+
+pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
+    const payload = self.pending_tx_data[0..meta.payload_len];
+    const buf = self.pool.alloc(0, 0) catch return;
+    errdefer self.pool.free(buf);
+
+    const frame_len = tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache) catch return;
+    buf.data_off = 0;
+    buf.data_len = @intCast(frame_len);
+
+    if (!self.tx_ring.push(buf)) {
+        self.pool.free(buf);
+        self.stats.tx_dropped_queue_full += 1;
+    } else {
+        self.stats.tx_frames += 1;
+        if (conn) |conn_handle| {
+            if (meta.l4_proto == .tcp and meta.payload_len > 0) {
+                if (self.sessions.getByConnHandle(conn_handle)) |session| {
+                    const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+                    buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
+                    tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+                    session.tcp_ctrl.snd_nxt +%= meta.payload_len;
+                }
+            }
+        }
+    }
+
+    self.pending_tx = meta;
+}
+
+pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
+    if (self.partial_rx[slot].pkt) |pkt| {
+        self.pool.free(pkt);
+        self.partial_rx[slot] = .{};
+    }
+}
+
+pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
+    releasePacketList(self, &session.tcp_ctrl.rtx_list);
+    releasePacketList(self, &session.tcp_ctrl.ooo_list);
+    session.tcp_ctrl.ooo_bytes = 0;
+}
+
+fn releasePacketList(self: anytype, head: *?*buffer_mod.PacketBuf) void {
+    while (head.*) |pkt| {
+        head.* = pkt.next;
+        pkt.next = null;
+        self.pool.free(pkt);
+    }
+}
+
+pub fn drainRing(self: anytype, ring: anytype) void {
+    while (ring.pop()) |pkt| {
+        self.pool.free(pkt);
+    }
+}

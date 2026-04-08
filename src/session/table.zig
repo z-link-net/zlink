@@ -12,8 +12,8 @@
 const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
-const tcp_state = @import("../tcp/state.zig");
-const tcp_mod = @import("../tcp/tcp.zig");
+const tcp_state = @import("../l4/tcp/state.zig");
+const tcp_mod = @import("../l4/tcp/tcp.zig");
 
 /// 会话表配置
 /// Session table configuration

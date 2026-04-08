@@ -1,8 +1,8 @@
 const std = @import("std");
-const buffer_mod = @import("../mem/buffer.zig");
-const table_mod = @import("../session/table.zig");
-const spsc_ring_mod = @import("../mem/spsc_ring.zig");
-const pool_mod = @import("../mem/pool.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const table_mod = @import("../../session/table.zig");
+const spsc_ring_mod = @import("../../mem/spsc_ring.zig");
+const pool_mod = @import("../../mem/pool.zig");
 
 /// 将新发送的报文加入重传队列
 pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, now_ns: u64) void {

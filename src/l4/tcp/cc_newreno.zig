@@ -1,11 +1,11 @@
 const std = @import("std");
-const traits = @import("../core/traits.zig");
+const traits = @import("../../core/traits.zig");
 
 pub const NewReno = struct {
     cwnd: u32,
     ssthresh: u32,
     mss: u32,
-    
+
     // 恢复状态
     in_recovery: bool,
     recover_seq: u32,
@@ -82,19 +82,19 @@ test "NewReno slow start and congestion avoidance" {
     const testing = std.testing;
     var cc = NewReno.init(1460);
     var iface = cc.interface();
-    
+
     iface.init(iface.ctx);
     try testing.expectEqual(@as(u32, 14600), iface.cwnd(iface.ctx));
-    
+
     // Slow start
     iface.on_ack(iface.ctx, 0, 1460);
     try testing.expectEqual(@as(u32, 16060), iface.cwnd(iface.ctx));
-    
+
     // Loss
     iface.on_loss(iface.ctx);
     try testing.expectEqual(@as(u32, 8030), cc.ssthresh);
     try testing.expectEqual(@as(u32, 8030), iface.cwnd(iface.ctx));
-    
+
     // Recovery exit
     iface.on_ack(iface.ctx, 0, 1460);
     try testing.expectEqual(false, cc.in_recovery);

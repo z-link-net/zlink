@@ -17,7 +17,7 @@ const deliver_mod = @import("../session/deliver.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
-const tcp_mod = @import("../tcp/tcp.zig");
+const tcp_mod = @import("../l4/tcp/tcp.zig");
 const tx_impl = @import("engine_tx.zig");
 const helpers = @import("engine_helpers.zig");
 
@@ -283,7 +283,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     self.stats.tx_frames += 1;
     if (l4_proto == .tcp and payload_len > 0) {
-        const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+        const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
         buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
         tcp_rtx.enqueueRtx(&session.tcp_ctrl, hdr_buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
         session.tcp_ctrl.snd_nxt +%= payload_len;
@@ -427,7 +427,7 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
     if (self.rx_rings[conn.slot]) |ring| {
         if (ring.pop()) |pkt| {
             if (session.key.proto == .tcp) {
-                _ = @import("../tcp/tcp_ooo.zig");
+                _ = @import("../l4/tcp/tcp_ooo.zig");
             }
             return pkt;
         }
@@ -558,7 +558,7 @@ pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
         if (conn) |conn_handle| {
             if (meta.l4_proto == .tcp and meta.payload_len > 0) {
                 if (self.sessions.getByConnHandle(conn_handle)) |session| {
-                    const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+                    const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
                     buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
                     tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
                     session.tcp_ctrl.snd_nxt +%= meta.payload_len;

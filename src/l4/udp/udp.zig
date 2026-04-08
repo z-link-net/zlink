@@ -13,10 +13,10 @@
 /// | Length        | Checksum   |  4-7
 /// +------+------+------+------+
 const std = @import("std");
-const core = @import("../core/types.zig");
-const mem = @import("../mem/buffer.zig");
-const ipv6 = @import("../l3/ipv6.zig");
-const checksum_mod = @import("../l4/checksum.zig");
+const core = @import("../../core/types.zig");
+const mem = @import("../../mem/buffer.zig");
+const ipv6 = @import("../../l3/ipv6.zig");
+const checksum_mod = @import("../checksum.zig");
 
 /// UDP头长度
 /// UDP header length

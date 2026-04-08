@@ -27,7 +27,7 @@ pub const PacketBuf = struct {
 
     // TCP/UDP 辅助状态，用于传输层队列管理
     seq: u32,
-    
+
     // 发送时间戳，用于 RTT 估算
     tx_time_ns: u64,
 

@@ -23,11 +23,11 @@
 /// | Urgent Pointer            |  20-23
 /// +------+------+------+------+
 const std = @import("std");
-const core = @import("../core/types.zig");
-const mem = @import("../mem/buffer.zig");
-const ipv4 = @import("../l3/ipv4.zig");
-const ipv6 = @import("../l3/ipv6.zig");
-const checksum_mod = @import("../l4/checksum.zig");
+const core = @import("../../core/types.zig");
+const mem = @import("../../mem/buffer.zig");
+const ipv4 = @import("../../l3/ipv4.zig");
+const ipv6 = @import("../../l3/ipv6.zig");
+const checksum_mod = @import("../checksum.zig");
 
 /// TCP头最小长度
 /// TCP header minimum length

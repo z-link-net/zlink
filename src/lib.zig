@@ -54,9 +54,9 @@ pub const icmpv6 = @import("l3/icmpv6.zig");
 pub const iface = @import("l3/iface.zig");
 pub const route = @import("l3/route.zig");
 
-pub const udp = @import("udp/udp.zig");
-pub const tcp = @import("tcp/tcp.zig");
-pub const tcp_state = @import("tcp/tcp_state.zig");
+pub const udp = @import("l4/udp/udp.zig");
+pub const tcp = @import("l4/tcp/tcp.zig");
+pub const tcp_state = @import("l4/tcp/tcp_state.zig");
 
 pub const buffer = @import("mem/buffer.zig");
 pub const timer = @import("timer/timer.zig");
@@ -66,7 +66,7 @@ pub const timer = @import("timer/timer.zig");
 /// Session types
 /// ═══════════════════════════════════════════════════════════
 pub const session_types = @import("session/types.zig");
-pub const TcpState = @import("tcp/state.zig").State;
+pub const TcpState = @import("l4/tcp/state.zig").State;
 
 /// ═══════════════════════════════════════════════════════════
 /// 验证模块 (STABLE)

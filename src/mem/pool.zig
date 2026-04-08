@@ -16,8 +16,8 @@ const buffer = @import("buffer.zig");
 
 /// 内存池配置常量
 pub const POOL_SIZE_2048 = 4096; // 默认数据包缓冲池大小
-pub const POOL_SIZE_512 = 4096;  // 小包缓冲池大小
-pub const POOL_SIZE_256 = 8192;  // 控制报文缓冲池大小
+pub const POOL_SIZE_512 = 4096; // 小包缓冲池大小
+pub const POOL_SIZE_256 = 8192; // 控制报文缓冲池大小
 
 pub const BUFFER_SIZE_2048 = 2048;
 pub const BUFFER_SIZE_512 = 512;
@@ -29,7 +29,7 @@ pub const BUFFER_ALIGN = 64;
 fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
     return struct {
         const Self = @This();
-        
+
         allocator: std.mem.Allocator,
         buffers: []BufferSlot,
         free_head: ?u32,
@@ -115,7 +115,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         pub fn available(self: *const Self) u32 {
             return pool_size - self.allocated_count;
         }
-        
+
         pub fn contains(self: *const Self, buf: *const buffer.Buffer) bool {
             const buf_ptr: usize = @intFromPtr(buf);
             const base_ptr: usize = @intFromPtr(self.buffers.ptr);
@@ -170,17 +170,17 @@ pub const Pool = struct {
                 return buf;
             } else |_| {} // fallback to larger slab
         }
-        
+
         if (needed <= BUFFER_SIZE_512) {
             if (self.slab_512.alloc(owner)) |buf| {
                 return buf;
             } else |_| {} // fallback to larger slab
         }
-        
+
         if (needed <= BUFFER_SIZE_2048) {
             return self.slab_2048.alloc(owner);
         }
-        
+
         return core.Error.NoMem;
     }
 
@@ -192,7 +192,7 @@ pub const Pool = struct {
         }
 
         buf.refcnt = 0;
-        
+
         if (buf.buf_len == BUFFER_SIZE_2048) {
             self.slab_2048.free(buf);
         } else if (buf.buf_len == BUFFER_SIZE_512) {

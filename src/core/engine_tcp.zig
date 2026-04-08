@@ -19,7 +19,7 @@ const types = @import("types.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const session_table_mod = @import("../session/table.zig");
 const session_types = @import("../session/types.zig");
-const tcp_mod = @import("../tcp/tcp.zig");
+const tcp_mod = @import("../l4/tcp/tcp.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
 const ethernet = @import("../l2/ethernet.zig");
@@ -66,7 +66,7 @@ pub fn generateSynAck(
     tcp_ack: u32,
     packet_headroom: u16,
 ) ?*buffer_mod.PacketBuf {
-    const tcp_syn_cookie = @import("../tcp/tcp_syn_cookie.zig");
+    const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
     const cookie = tcp_syn_cookie.SynCookie.init();
     const slot = tcp_syn_cookie.SynCookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
@@ -109,7 +109,7 @@ pub fn verifySynCookieAck(
     dst_ip: u32,
     now_ns: u64,
 ) bool {
-    const tcp_syn_cookie = @import("../tcp/tcp_syn_cookie.zig");
+    const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
     const cookie = tcp_syn_cookie.SynCookie.init();
     return cookie.verify(tcp.ack_num, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, now_ns);
 }
@@ -127,7 +127,7 @@ pub fn processTcpAck(
     persist_interval_ns: u64,
     pcb_id: u32,
 ) ?u64 {
-    const tcp_rtx = @import("../tcp/tcp_rtx.zig");
+    const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
     const prev_snd_una = session.tcp_ctrl.snd_una;
     const prev_snd_wnd = session.tcp_ctrl.snd_wnd;
 
@@ -178,7 +178,7 @@ pub fn insertAndDeliverOoo(
     ring: *@import("../mem/spsc_ring.zig").SpscRing,
     max_ooo_bytes: u32,
 ) u32 {
-    const tcp_ooo = @import("../tcp/tcp_ooo.zig");
+    const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
     tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, pool, max_ooo_bytes);
     return tcp_ooo.deliverOoo(&session.tcp_ctrl, ring);
 }
@@ -361,7 +361,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
 
                 buf.data_off += tcp.payload_offset;
                 buf.data_len = tcp.payload_len;
-                const tcp_ooo_hot = @import("../tcp/tcp_ooo.zig");
+                const tcp_ooo_hot = @import("../l4/tcp/tcp_ooo.zig");
                 tcp_ooo_hot.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool, self.cfg.tables.max_ooo_bytes);
                 free_buf_fast = false;
                 const ring_hot = try ensureRxRing(self, conn.slot);

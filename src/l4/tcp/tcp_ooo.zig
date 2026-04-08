@@ -1,9 +1,9 @@
 const std = @import("std");
-const buffer_mod = @import("../mem/buffer.zig");
-const table_mod = @import("../session/table.zig");
-const spsc_ring_mod = @import("../mem/spsc_ring.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const table_mod = @import("../../session/table.zig");
+const spsc_ring_mod = @import("../../mem/spsc_ring.zig");
 
-const pool_mod = @import("../mem/pool.zig");
+const pool_mod = @import("../../mem/pool.zig");
 
 pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, max_ooo_bytes: u32) void {
     if (session.ooo_bytes + pkt.data_len > max_ooo_bytes) {

@@ -6,8 +6,8 @@
 /// - 实现状态转换逻辑
 /// - 处理状态相关事件
 const std = @import("std");
-const core = @import("../core/types.zig");
-const session = @import("../session/types.zig");
+const core = @import("../../core/types.zig");
+const session = @import("../../session/types.zig");
 const tcp_mod = @import("tcp.zig");
 
 /// TCP连接状态

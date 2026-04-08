@@ -13,8 +13,8 @@ const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
-const udp_mod = @import("../udp/udp.zig");
-const tcp_mod = @import("../tcp/tcp.zig");
+const udp_mod = @import("../l4/udp/udp.zig");
+const tcp_mod = @import("../l4/tcp/tcp.zig");
 const deliver_mod = @import("../session/deliver.zig");
 const traits_mod = @import("traits.zig");
 

@@ -1,0 +1,1208 @@
+/// Engine 单元测试
+/// Engine unit tests
+///
+/// 该文件包含 Engine 的所有测试用例。
+/// 测试通过公开的 API 访问 Engine 功能。
+const std = @import("std");
+const types = @import("types.zig");
+const config_mod = @import("config.zig");
+const handles = @import("handles.zig");
+const event_mod = @import("event.zig");
+const engine_mod = @import("engine.zig");
+const buffer_mod = @import("../mem/buffer.zig");
+const ethernet = @import("../l2/ethernet.zig");
+const ipv4_mod = @import("../l3/ipv4.zig");
+const ipv6_mod = @import("../l3/ipv6.zig");
+const udp_mod = @import("../udp/udp.zig");
+const tcp_mod = @import("../tcp/tcp.zig");
+const deliver_mod = @import("../session/deliver.zig");
+const traits_mod = @import("traits.zig");
+
+pub const Engine = engine_mod.Engine;
+pub const Config = config_mod.Config;
+pub const ConnHandle = handles.ConnHandle;
+pub const ListenerHandle = handles.ListenerHandle;
+pub const Event = event_mod.Event;
+pub const EventType = event_mod.EventType;
+pub const EventL3Proto = event_mod.EventL3Proto;
+pub const EventL4Proto = event_mod.EventL4Proto;
+pub const TxFrameMeta = event_mod.TxFrameMeta;
+
+fn packetHeadroom(cfg: config_mod.Config) u16 {
+    return cfg.memory.packet_headroom;
+}
+
+fn ingestOneForTest(engine: *Engine, frame: []const u8) types.Error!void {
+    if (frame.len == 0) return types.Error.Invalid;
+    var pkt = engine.pool.alloc(0, 0) catch return types.Error.NoMem;
+    pkt.data_off = packetHeadroom(engine.cfg);
+    if (frame.len > pkt.buf_len - pkt.data_off) {
+        engine.pool.free(pkt);
+        return types.Error.Invalid;
+    }
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame);
+    pkt.data_len = @as(u16, @intCast(frame.len));
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], engine.last_now_ns);
+}
+
+fn drainTxForTest(engine: *Engine) void {
+    var out: [64]*buffer_mod.PacketBuf = undefined;
+    while (true) {
+        const n = engine.flushTx(out[0..]);
+        if (n == 0) break;
+        var i: usize = 0;
+        while (i < n) : (i += 1) engine.pool.free(out[i]);
+    }
+}
+
+test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x00, 0x50,
+        0x30, 0x39, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 0), ev.readable_bytes);
+    try testing.expectEqual(@as(u64, 1), engine.getStats().rx_frames);
+}
+
+test "engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var frame: [14 + 40 + 8]u8 = [_]u8{0} ** (14 + 40 + 8);
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x08;
+    frame[20] = 17;
+    frame[54] = 0x14;
+    frame[55] = 0xe9;
+    frame[56] = 0x00;
+    frame[57] = 0x35;
+    frame[58] = 0x00;
+    frame[59] = 0x08;
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 0), ev.readable_bytes);
+}
+
+test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var frame: [14 + 40 + 4]u8 = [_]u8{0} ** (14 + 40 + 4);
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x04;
+    frame[20] = 58;
+    frame[54] = 128;
+    frame[55] = 0;
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.icmpv6, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
+}
+
+test "engine ingestFrame can attach udp handle on matching local port" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x00, 0x00,
+        'd',  'n',  's',  '!',
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+}
+
+test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x12, 0x34,
+        'd',  'n',  's',  '!',
+    };
+
+    var pkt = try engine.pool.alloc(0, 0);
+    pkt.data_off = packetHeadroom(engine.cfg);
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
+    pkt.data_len = frame.len;
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], 0);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.err, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
+    try testing.expectEqual(types.Error.Invalid, ev.err.?);
+    try testing.expectEqual(@as(u64, 1), engine.getStats().rx_dropped_checksum_fail);
+}
+
+test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x12, 0x34,
+        'd',  'n',  's',  '!',
+    };
+
+    var pkt = try engine.pool.alloc(0, 0);
+    pkt.data_off = packetHeadroom(engine.cfg);
+    pkt.ol_flags = buffer_mod.OL_RX_CSUM_OK;
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
+    pkt.data_len = frame.len;
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], 0);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
+    try testing.expectEqual(@as(u64, 0), engine.getStats().rx_dropped_checksum_fail);
+}
+
+test "engine ingestFrame can attach tcp listener on matching local port" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev.typ);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(listener.slot, ev.listener.?.slot);
+}
+
+test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x12,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+}
+
+test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x2d,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        'h',  'e',  'l',  'l',  'o',
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(@as(u32, 5), ev.readable_bytes);
+}
+
+test "engine ingestFrame can classify tcp ack for an existing connection" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+}
+
+test "engine ingestFrame can classify tcp fin for an existing connection" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x01,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.closed, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+}
+
+test "engine ingestFrame can classify tcp rst for an existing connection" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x04,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.reset, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+}
+
+test "engine ingestFrame can attach ipv6 tcp listener on matching local port" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const listener = try engine.listen6(8080);
+    _ = engine.pollEvent();
+
+    var frame: [14 + 40 + 20]u8 = [_]u8{0} ** (14 + 40 + 20);
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x14;
+    frame[20] = 6;
+    frame[54] = 0x12;
+    frame[55] = 0x34;
+    frame[56] = 0x1f;
+    frame[57] = 0x90;
+    frame[66] = 0x50;
+    frame[67] = 0x02;
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev.typ);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(listener.slot, ev.listener.?.slot);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+}
+
+test "engine ingestFrame accepts minimal ARP ethernet frame" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x06, 0x00, 0x01, 0x08, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expectEqual(EventL3Proto.arp, ev.l3_proto.?);
+    try testing.expect(ev.l4_proto == null);
+    try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
+}
+
+test "engine advance processes scheduled custom deadlines" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    try engine.scheduleCustomDeadline(100, 7);
+    try testing.expectEqual(@as(?u64, 100), engine.nextDeadline());
+
+    try engine.advance(50);
+    try testing.expectEqual(@as(?u64, 100), engine.nextDeadline());
+    try testing.expect(engine.pollEvent() == null);
+
+    try engine.advance(100);
+    try testing.expect(engine.nextDeadline() == null);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    try testing.expectEqual(@as(u32, 7), ev.writable_bytes);
+}
+
+test "engine accept can allocate a connection from a listener" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    const conn = try engine.accept(listener);
+    try testing.expect(conn.isValid());
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine abort clears state and emits reset event" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    engine.setPendingTx(.{
+        .frame_len = 32,
+        .payload_len = 0,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+    });
+
+    try engine.abort(conn);
+    try testing.expect(engine.peekTx() == null);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.reset, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine listen6 allocates ipv6 listener handle" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const listener = try engine.listen6(8080);
+    try testing.expect(listener.isValid());
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine accept preserves ipv6 listener family" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const listener = try engine.listen6(8080);
+    _ = engine.pollEvent();
+
+    const conn = try engine.accept(listener);
+    try testing.expect(conn.isValid());
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine get and set sock opt" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    var opt = try engine.getSockOpt(conn);
+    try testing.expectEqual(@as(u32, 65536), opt.recv_buf_size);
+    try testing.expectEqual(false, opt.keepalive);
+
+    opt.keepalive = true;
+    opt.keepalive_idle_ms = 10000;
+    opt.recv_buf_size = 1048576;
+    try engine.setSockOpt(conn, opt);
+
+    const new_opt = try engine.getSockOpt(conn);
+    try testing.expectEqual(true, new_opt.keepalive);
+    try testing.expectEqual(@as(u32, 10000), new_opt.keepalive_idle_ms);
+    try testing.expectEqual(@as(u32, 1048576), new_opt.recv_buf_size);
+}
+
+test "engine openUdp6 allocates ipv6 udp connection handle" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp6(5353);
+    try testing.expect(conn.isValid());
+}
+
+test "engine send creates pending tx metadata and send_ready event" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    const sent = try engine.send(conn, "payload");
+    try testing.expectEqual(@as(usize, 7), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 14 + 20 + 20 + 7), meta.frame_len);
+    try testing.expectEqual(@as(u16, 7), meta.payload_len);
+    try testing.expectEqual(EventL3Proto.ipv4, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
+    try testing.expectEqual(@as(types.Port, 0), meta.src_port);
+    try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, meta.tcp_flags);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 7), ev.writable_bytes);
+}
+
+test "engine send enforces injected cwnd limit on tcp payload" {
+    const testing = std.testing;
+
+    const Ctx = struct {
+        limit: u32,
+    };
+    var ctx = Ctx{ .limit = 1 };
+    const cc = traits_mod.CongestionControl{
+        .ctx = &ctx,
+        .on_ack = struct {
+            fn f(p: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
+                _ = p;
+                _ = rtt_ns;
+                _ = bytes_acked;
+            }
+        }.f,
+        .on_loss = struct {
+            fn f(p: *anyopaque) void {
+                _ = p;
+            }
+        }.f,
+        .cwnd = struct {
+            fn f(p: *anyopaque) u32 {
+                const c: *Ctx = @ptrCast(@alignCast(p));
+                return c.limit;
+            }
+        }.f,
+    };
+
+    var engine = try Engine.initWithCc(testing.allocator, config_mod.defaultConfig(), cc);
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    try testing.expectError(types.Error.WouldBlock, engine.send(conn, "ab"));
+}
+
+test "engine send can produce udp tx metadata" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    const sent = try engine.send(conn, "dns");
+    try testing.expectEqual(@as(usize, 3), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventL3Proto.ipv4, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.udp, meta.l4_proto.?);
+    try testing.expectEqual(@as(u16, 14 + 20 + 8 + 3), meta.frame_len);
+    try testing.expectEqual(@as(u16, 3), meta.payload_len);
+    try testing.expectEqual(@as(types.Port, 5353), meta.src_port);
+    try testing.expectEqual(@as(types.Port, 0), meta.dst_port);
+    try testing.expectEqual(@as(u8, 0), meta.tcp_flags);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
+}
+
+test "engine send can produce ipv6 udp tx metadata when ipv6 is configured" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp6(5353);
+    const sent = try engine.send(conn, "v6u");
+    try testing.expectEqual(@as(usize, 3), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventL3Proto.ipv6, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.udp, meta.l4_proto.?);
+    try testing.expectEqual(@as(u16, 14 + ipv6_mod.IPV6_HDR_SIZE + 8 + 3), meta.frame_len);
+    try testing.expectEqual(@as(u16, 3), meta.payload_len);
+    try testing.expectEqual(@as(types.Port, 5353), meta.src_port);
+    try testing.expectEqual(@as(types.Port, 0), meta.dst_port);
+}
+
+test "engine send can produce ipv6 tcp tx metadata when ipv6 is configured" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const conn = try engine.connect6(remote_ip6, 443);
+    _ = engine.pollEvent();
+
+    const sent = try engine.send(conn, "v6");
+    try testing.expectEqual(@as(usize, 2), sent);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventL3Proto.ipv6, meta.l3_proto);
+    try testing.expect(meta.l4_proto != null);
+    try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
+    try testing.expectEqual(@as(u16, 14 + ipv6_mod.IPV6_HDR_SIZE + 20 + 2), meta.frame_len);
+    try testing.expectEqual(@as(u16, 2), meta.payload_len);
+    try testing.expectEqual(@as(types.Port, 0), meta.src_port);
+    try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, meta.tcp_flags);
+}
+
+test "engine recvPacket reads from connection delivery queue" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "hello");
+
+    const pkt = try engine.recvPacket(conn);
+    defer engine.releaseRxPacket(pkt);
+    try testing.expectEqual(@as(u16, 5), pkt.data_len);
+    try testing.expectEqualSlices(u8, "hello", pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
+}
+
+test "engine close clears connection delivery queue and emits event" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "bye");
+    try testing.expect(deliver_mod.queueLenConn(engine.conn_rx_queues, conn) > 0);
+
+    try engine.close(conn);
+    try testing.expectEqual(@as(u16, 0), deliver_mod.queueLenConn(engine.conn_rx_queues, conn));
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.closed, ev.typ);
+    try testing.expect(ev.conn != null);
+}
+
+test "engine listen allocates listener handle" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    try testing.expect(listener.isValid());
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev.typ);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine connect allocates connection handle" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    try testing.expect(conn.isValid());
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(EventL3Proto.ipv4, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.tcp, ev.l4_proto.?);
+}
+
+test "engine init and stats" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const stats = engine.getStats();
+    try testing.expectEqual(@as(u64, 0), stats.rx_frames);
+    try testing.expectEqual(@as(u64, 0), stats.tx_frames);
+}
+
+test "engine ingestFrame rejects empty frames" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    try testing.expectError(types.Error.Invalid, ingestOneForTest(&engine, ""));
+    try testing.expect(engine.pollEvent() == null);
+}
+
+test "engine pollEvents drains queued events" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    try engine.pushEvent(.{ .typ = .connected });
+    try engine.pushEvent(.{ .typ = .recv_ready, .readable_bytes = 32 });
+
+    var out: [4]Event = undefined;
+    const n = engine.pollEvents(out[0..]);
+
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(EventType.connected, out[0].typ);
+    try testing.expectEqual(EventType.recv_ready, out[1].typ);
+    try testing.expect(engine.pollEvent() == null);
+}
+
+test "engine peekTx and writeNextTx use caller buffer" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+
+    engine.setPendingTx(.{
+        .frame_len = 42,
+        .payload_len = 0,
+        .l3_proto = .ipv4,
+        .l4_proto = .udp,
+        .src_port = 5353,
+        .dst_port = 53,
+        .dst_ip = 0xC0A80102,
+        .tcp_flags = 0,
+    }, null);
+
+    const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 42), meta.frame_len);
+
+    var out: [64]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 42), written);
+    try testing.expect(engine.peekTx() == null);
+    try testing.expectEqual(@as(u64, 1), engine.getStats().tx_frames);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV4, eth_view.hdr.ether_type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, eth_view.hdr.dst[0..]);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip4 = try ipv4_mod.parse(&l3_buf);
+    try testing.expectEqual(@as(u8, @intFromEnum(types.Proto.udp)), ip4.hdr.proto);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip4.payload_offset, ip4.payload_len);
+    const udp = try udp_mod.parse(&l4_buf);
+    try testing.expectEqual(@as(u16, udp_mod.UDP_HDR_SIZE), udp.hdr.length);
+    try testing.expectEqual(@as(types.Port, 5353), udp.hdr.src_port);
+    try testing.expectEqual(@as(types.Port, 53), udp.hdr.dst_port);
+}
+
+test "engine writeNextTx serializes ipv4 tcp skeleton" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff });
+
+    engine.setPendingTx(.{
+        .frame_len = 54,
+        .payload_len = 0,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+        .src_port = 12345,
+        .dst_port = 80,
+        .dst_ip = 0xC0A80102,
+        .tcp_flags = tcp_mod.TCP_FLAG_SYN,
+    }, null);
+
+    var out: [96]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 54), written);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV4, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip4 = try ipv4_mod.parse(&l3_buf);
+    try testing.expectEqual(@as(u8, @intFromEnum(types.Proto.tcp)), ip4.hdr.proto);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip4.payload_offset, ip4.payload_len);
+    const tcp = try tcp_mod.parse(&l4_buf);
+    try testing.expectEqual(@as(u8, tcp_mod.TCP_HDR_MIN_SIZE), tcp.data_offset);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, tcp.flags);
+    try testing.expectEqual(@as(types.Port, 12345), std.mem.bigToNative(u16, tcp.hdr.src_port));
+    try testing.expectEqual(@as(types.Port, 80), std.mem.bigToNative(u16, tcp.hdr.dst_port));
+}
+
+test "engine writeNextTx serializes ipv6 tcp skeleton" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    engine.setPendingTx(.{
+        .frame_len = 74,
+        .payload_len = 0,
+        .l3_proto = .ipv6,
+        .l4_proto = .tcp,
+        .src_port = 23456,
+        .dst_port = 443,
+        .tcp_flags = tcp_mod.TCP_FLAG_ACK,
+    }, null);
+
+    var out: [128]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 74), written);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV6, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip6 = try ipv6_mod.parse(&l3_buf);
+    try testing.expectEqual(ipv6_mod.IPV6_NEXT_TCP, ip6.hdr.next_header);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
+    const tcp = try tcp_mod.parse(&l4_buf);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_ACK, tcp.flags);
+    try testing.expectEqual(@as(types.Port, 23456), std.mem.bigToNative(u16, tcp.hdr.src_port));
+    try testing.expectEqual(@as(types.Port, 443), std.mem.bigToNative(u16, tcp.hdr.dst_port));
+}
+
+test "engine writeNextTx serializes ipv6 udp skeleton" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    engine.setPendingTx(.{
+        .frame_len = 62,
+        .payload_len = 0,
+        .l3_proto = .ipv6,
+        .l4_proto = .udp,
+        .src_port = 5353,
+        .dst_port = 53,
+        .tcp_flags = 0,
+    }, null);
+
+    var out: [128]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 62), written);
+
+    var frame_buf = engine.borrowedBuffer(out[0..written]);
+    const eth_view = try ethernet.parse(&frame_buf);
+    try testing.expectEqual(ethernet.ETHER_TYPE_IPV6, eth_view.hdr.ether_type);
+
+    var l3_buf = engine.subBuffer(&frame_buf, eth_view.payload_offset, eth_view.payload_len);
+    const ip6 = try ipv6_mod.parse(&l3_buf);
+    try testing.expectEqual(ipv6_mod.IPV6_NEXT_UDP, ip6.hdr.next_header);
+
+    var l4_buf = engine.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
+    const udp = try udp_mod.parse(&l4_buf);
+    try testing.expectEqual(@as(u16, udp_mod.UDP_HDR_SIZE), udp.hdr.length);
+    try testing.expectEqual(@as(types.Port, 5353), udp.hdr.src_port);
+    try testing.expectEqual(@as(types.Port, 53), udp.hdr.dst_port);
+}
+
+test "engine nextDeadline defaults to null" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    try testing.expect(engine.nextDeadline() == null);
+}
+
+test "engine core boundary has no platform-specific type leakage" {
+    const testing = std.testing;
+    const forbidden = [_][]const u8{
+        "epoll_event",
+        "xdp_desc",
+        "rte_mbuf",
+        "io_uring",
+        "sockaddr",
+        "netlink",
+        "ifreq",
+    };
+    const core_files = [_][]const u8{
+        @embedFile("config.zig"),
+        @embedFile("deadline.zig"),
+        @embedFile("engine.zig"),
+        @embedFile("engine_rx.zig"),
+        @embedFile("engine_time.zig"),
+        @embedFile("engine_tx.zig"),
+        @embedFile("event.zig"),
+        @embedFile("handles.zig"),
+        @embedFile("resource.zig"),
+        @embedFile("traits.zig"),
+        @embedFile("types.zig"),
+        @embedFile("validation.zig"),
+    };
+    for (core_files) |content| {
+        for (forbidden) |needle| {
+            try testing.expect(std.mem.indexOf(u8, content, needle) == null);
+        }
+    }
+}
+
+test "engine enforces udp session hard limit" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_udp_sessions = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.openUdp(5353);
+    try testing.expectError(types.Error.NoMem, engine.openUdp(5354));
+}
+
+test "engine enforces tcp connection hard limit" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_tcp_conn = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    try testing.expectError(types.Error.NoMem, engine.connect(0xC0A80103, 443));
+}
+
+test "engine enforces listener hard limit" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_listeners = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    _ = try engine.listen(8080);
+    _ = engine.pollEvent();
+    try testing.expectError(types.Error.NoMem, engine.listen(8081));
+}
+
+test "engine enforces configured event queue capacity" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_events = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    try engine.pushEvent(.{ .typ = .connected });
+    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .recv_ready }));
+}
+
+test "engine tx ring applies backpressure when configured depth is full" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_pending_tx = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    _ = try engine.sendTo(conn, 0xC0A80102, 53, "a");
+    _ = engine.pollEvent();
+    _ = try engine.sendTo(conn, 0xC0A80102, 53, "b");
+    _ = engine.pollEvent();
+
+    try testing.expectEqual(@as(u64, 1), engine.getStats().tx_dropped_queue_full);
+}
+
+test "engine abort releases tcp rtx and ooo buffers" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const baseline = engine.pool.available();
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const rtx_pkt = try engine.pool.alloc(0, 0);
+    rtx_pkt.data_len = 32;
+    rtx_pkt.next = null;
+    session.tcp_ctrl.rtx_list = rtx_pkt;
+
+    const ooo_pkt = try engine.pool.alloc(0, 0);
+    ooo_pkt.data_len = 48;
+    ooo_pkt.next = null;
+    session.tcp_ctrl.ooo_list = ooo_pkt;
+    session.tcp_ctrl.ooo_bytes = 48;
+
+    try engine.abort(conn);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    try testing.expectEqual(baseline, engine.pool.available());
+}
+
+test "engine close drains rx ring buffers and pool usage returns" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const baseline = engine.pool.available();
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x14, 0xe9, 0x00, 0x0c, 0x00, 0x00,
+        'd',  'n',  's',  '!',
+    };
+    try ingestOneForTest(&engine, frame[0..]);
+    _ = engine.pollEvent();
+
+    try engine.close(conn);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    try testing.expectEqual(baseline, engine.pool.available());
+}

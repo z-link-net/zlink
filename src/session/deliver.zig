@@ -73,7 +73,9 @@ pub const RxQueue = struct {
 pub const ConnRxQueue = RxQueue;
 pub const ConnRxEntry = RxEntry;
 
-pub const MAX_SOCKETS: usize = 1024;
+fn validSock(queues: []ConnRxQueue, sock: types.SocketId) bool {
+    return sock != types.SOCKET_ID_INVALID and sock < queues.len;
+}
 
 fn enqueue(
     allocator: std.mem.Allocator,
@@ -83,7 +85,7 @@ fn enqueue(
     src_ip: core.Ipv4Addr,
     src_port: core.Port,
 ) core.Error!void {
-    if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return;
+    if (!validSock(queues, sock)) return;
 
     const owned = allocator.alloc(u8, payload.len) catch return core.Error.NoMem;
     errdefer allocator.free(owned);
@@ -116,7 +118,7 @@ pub fn enqueueToConn(
 }
 
 pub fn recvFromQueue(queues: []ConnRxQueue, sock: types.SocketId) ?RxEntry {
-    if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return null;
+    if (!validSock(queues, sock)) return null;
     return queues[sock].pop();
 }
 
@@ -126,7 +128,7 @@ pub fn recvFromConn(queues: []ConnRxQueue, handle: types.ConnHandle) ?ConnRxEntr
 }
 
 pub fn peekFromQueue(queues: []ConnRxQueue, sock: types.SocketId) ?*const RxEntry {
-    if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return null;
+    if (!validSock(queues, sock)) return null;
     return queues[sock].peek();
 }
 
@@ -136,7 +138,7 @@ pub fn peekFromConn(queues: []ConnRxQueue, handle: types.ConnHandle) ?*const Con
 }
 
 pub fn queueLen(queues: []ConnRxQueue, sock: types.SocketId) u16 {
-    if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return 0;
+    if (!validSock(queues, sock)) return 0;
     return queues[sock].len();
 }
 
@@ -146,7 +148,7 @@ pub fn queueLenConn(queues: []ConnRxQueue, handle: types.ConnHandle) u16 {
 }
 
 pub fn clearQueue(allocator: std.mem.Allocator, queues: []ConnRxQueue, sock: types.SocketId) void {
-    if (sock == types.SOCKET_ID_INVALID or sock >= MAX_SOCKETS) return;
+    if (!validSock(queues, sock)) return;
     queues[sock].clear(allocator);
 }
 

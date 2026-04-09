@@ -81,8 +81,7 @@ pub fn build(b: *std.Build) void {
     const perf_test_step = b.step("test-perf", "Run performance tests");
     perf_test_step.dependOn(&run_perf_tests.step);
 
-    const all_tests_step = b.step("test-all", "Run all tests");
+    const all_tests_step = b.step("test-all", "Run correctness and integration tests");
     all_tests_step.dependOn(&run_lib_tests.step);
     all_tests_step.dependOn(&run_integration_tests.step);
-    all_tests_step.dependOn(&run_perf_tests.step);
 }

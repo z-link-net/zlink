@@ -14,6 +14,7 @@ const types = @import("types.zig");
 const event_mod = @import("event.zig");
 const config_mod = @import("config.zig");
 const buffer_mod = @import("../mem/buffer.zig");
+const pool_mod = @import("../mem/pool.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
@@ -29,7 +30,7 @@ pub const Config = config_mod.Config;
 
 /// TX 发送上下文
 pub const TxSendCtx = struct {
-    pool: *buffer_mod.Pool,
+    pool: *pool_mod.Pool,
     cfg: Config,
     stats: *event_mod.Stats,
     last_now_ns: u64,

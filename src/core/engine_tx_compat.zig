@@ -1,21 +1,52 @@
+const std = @import("std");
 const types = @import("types.zig");
-const tx_impl = @import("engine_tx.zig");
+const buffer_mod = @import("../mem/buffer.zig");
 
 pub fn peekTx(engine: anytype) @TypeOf(engine.pending_tx) {
     return engine.pending_tx;
 }
 
+fn packetChainLen(pkt: *const buffer_mod.PacketBuf) usize {
+    var total: usize = 0;
+    var cur: ?*const buffer_mod.PacketBuf = pkt;
+    while (cur) |node| {
+        total += node.data_len;
+        cur = if (node.next) |next| next else null;
+    }
+    return total;
+}
+
+fn copyPacketChain(out: []u8, pkt: *const buffer_mod.PacketBuf) types.Error!usize {
+    const total_len = packetChainLen(pkt);
+    if (out.len < total_len) return types.Error.NoMem;
+
+    var offset: usize = 0;
+    var cur: ?*const buffer_mod.PacketBuf = pkt;
+    while (cur) |node| {
+        const chunk = buffer_mod.sliceConst(node);
+        std.mem.copyForwards(u8, out[offset .. offset + chunk.len], chunk);
+        offset += chunk.len;
+        cur = if (node.next) |next| next else null;
+    }
+    return total_len;
+}
+
+fn releasePacketChain(engine: anytype, pkt: *buffer_mod.PacketBuf) void {
+    var cur: ?*buffer_mod.PacketBuf = pkt;
+    while (cur) |node| {
+        const next = node.next;
+        node.next = null;
+        engine.pool.free(node);
+        cur = next;
+    }
+}
+
 pub fn writeNextTx(engine: anytype, out: []u8) types.Error!usize {
-    const meta = engine.pending_tx orelse return types.Error.NotFound;
-    const written = try tx_impl.serializeTx(
-        out,
-        meta,
-        engine.pending_tx_data[0..meta.payload_len],
-        engine.cfg,
-        &engine.arp_cache,
-    );
+    const pkt = engine.tx_ring.pop() orelse return types.Error.NotFound;
+    defer releasePacketChain(engine, pkt);
+
+    const written = try copyPacketChain(out, pkt);
     engine.pending_tx = null;
-    engine.stats.tx_frames += 1;
     return written;
 }
 

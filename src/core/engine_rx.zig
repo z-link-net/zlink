@@ -120,6 +120,8 @@ pub fn handleUdp(
 pub fn handleTcp(
     ctx: RxCtx,
     l3_proto: EventL3Proto,
+    src_ip: types.Ipv4Addr,
+    dst_ip: types.Ipv4Addr,
     buf: *buffer_mod.Buffer,
 ) types.Error!TcpMatchResult {
     const tcp = try tcp_mod.parse(buf);
@@ -128,12 +130,16 @@ pub fn handleTcp(
         .ipv6 => .ipv6,
     };
 
+    const exact_match = if (family == .ipv4)
+        ctx.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)
+    else
+        ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+
     // RST → reset 事件
     if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
-        const matched = ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
         return TcpMatchResult{
             .event_type = .reset,
-            .matched_conn = if (matched) |s| s.connHandle() else null,
+            .matched_conn = if (exact_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
         };
@@ -141,7 +147,6 @@ pub fn handleTcp(
 
     // FIN → closed 事件
     if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0) {
-        const matched = ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
         // Respond to FIN with ACK+FIN
         ctx.tx_meta.* = .{
             .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
@@ -154,7 +159,7 @@ pub fn handleTcp(
         };
         return TcpMatchResult{
             .event_type = .closed,
-            .matched_conn = if (matched) |s| s.connHandle() else null,
+            .matched_conn = if (exact_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
         };
@@ -184,7 +189,6 @@ pub fn handleTcp(
 
     // SYN-ACK → connected 事件
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
-        const matched = ctx.sessions.findTcpConnByLocalPort(tcp.hdr.dst_port);
         // Client responds to SYN-ACK with ACK
         ctx.tx_meta.* = .{
             .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
@@ -197,14 +201,13 @@ pub fn handleTcp(
         };
         return TcpMatchResult{
             .event_type = .connected,
-            .matched_conn = if (matched) |s| s.connHandle() else null,
+            .matched_conn = if (exact_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
         };
     }
 
     // ACK 或数据帧 → recv_ready 或 connected
-    const matched = ctx.sessions.findTcpConnByLocalPort(tcp.hdr.dst_port);
     const event_type: EventType = if (tcp.payload_len > 0)
         .recv_ready
     else if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0)
@@ -214,7 +217,7 @@ pub fn handleTcp(
 
     return TcpMatchResult{
         .event_type = event_type,
-        .matched_conn = if (matched) |s| s.connHandle() else null,
+        .matched_conn = if (exact_match) |s| s.connHandle() else null,
         .matched_listener = null,
         .payload_len = tcp.payload_len,
     };

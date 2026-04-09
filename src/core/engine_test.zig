@@ -690,6 +690,20 @@ test "engine send enforces injected cwnd limit on tcp payload" {
     try testing.expectError(types.Error.WouldBlock, engine.send(conn, "ab"));
 }
 
+test "engine send rejects oversized udp payload before u16 cast" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    var oversized: [70000]u8 = undefined;
+    @memset(&oversized, 'x');
+
+    try testing.expectError(types.Error.Invalid, engine.send(conn, oversized[0..]));
+    try testing.expectError(types.Error.Invalid, engine.sendTo(conn, 0xC0A80102, 53, oversized[0..]));
+}
+
 test "engine send can produce udp tx metadata" {
     const testing = std.testing;
 
@@ -738,7 +752,7 @@ test "engine send can produce ipv6 udp tx metadata when ipv6 is configured" {
     try testing.expectEqual(@as(types.Port, 0), meta.dst_port);
 }
 
-test "engine send can produce ipv6 tcp tx metadata when ipv6 is configured" {
+test "engine connect6 aligns with connect handshake semantics" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -749,20 +763,23 @@ test "engine send can produce ipv6 tcp tx metadata when ipv6 is configured" {
 
     const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     const conn = try engine.connect6(remote_ip6, 443);
-    _ = engine.pollEvent();
 
-    const sent = try engine.send(conn, "v6");
-    try testing.expectEqual(@as(usize, 2), sent);
+    // connect6 不应立即 connected，需等待握手 ACK
+    const connected_ev = engine.pollEvent();
+    if (connected_ev) |ev| {
+        try testing.expect(ev.typ != EventType.connected);
+    }
 
+    // 当前应处于 SYN 发送阶段，仅有 SYN 控制包
     const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventL3Proto.ipv6, meta.l3_proto);
     try testing.expect(meta.l4_proto != null);
     try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
-    try testing.expectEqual(@as(u16, 14 + ipv6_mod.IPV6_HDR_SIZE + 20 + 2), meta.frame_len);
-    try testing.expectEqual(@as(u16, 2), meta.payload_len);
-    try testing.expectEqual(@as(types.Port, 0), meta.src_port);
-    try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
     try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, meta.tcp_flags);
+    try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
+
+    // 未建立前数据发送应阻塞
+    try testing.expectError(types.Error.WouldBlock, engine.send(conn, "v6"));
 }
 
 test "engine recvPacket reads from connection delivery queue" {

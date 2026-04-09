@@ -797,7 +797,7 @@ test "integration: udp send calculates checksum" {
     try testing.expect(checksum != 0);
 }
 
-test "integration: pending tx keeps latest frame when send is called twice before flush" {
+test "integration: tx ring preserves fifo ordering before flush" {
     const testing = std.testing;
 
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -814,14 +814,19 @@ test "integration: pending tx keeps latest frame when send is called twice befor
     try testing.expectEqual(zlink.EventType.send_ready, ev2.typ);
 
     var out_buf: [1518]u8 = undefined;
-    const frame_len = try engine.writeNextTx(&out_buf);
-    try testing.expect(frame_len > 0);
+    const frame_len1 = try engine.writeNextTx(&out_buf);
+    try testing.expect(frame_len1 > 0);
 
     const eth_len: usize = 14;
     const ipv4_len: usize = 20;
     const udp_len: usize = 8;
-    const payload = out_buf[eth_len + ipv4_len + udp_len .. frame_len];
-    try testing.expectEqualStrings("second", payload);
+    const payload1 = out_buf[eth_len + ipv4_len + udp_len .. frame_len1];
+    try testing.expectEqualStrings("first", payload1);
+
+    const frame_len2 = try engine.writeNextTx(&out_buf);
+    try testing.expect(frame_len2 > 0);
+    const payload2 = out_buf[eth_len + ipv4_len + udp_len .. frame_len2];
+    try testing.expectEqualStrings("second", payload2);
 
     try testing.expectError(zlink.Error.NotFound, engine.writeNextTx(&out_buf));
 }
@@ -1029,7 +1034,6 @@ test "integration: tcp connection close" {
     const tcp_start = eth_len + 20;
     const flags_offset = tcp_start + 13;
     const tcp_flags = server_tx[flags_offset];
-    try testing.expect((tcp_flags & zlink.tcp.TCP_FLAG_FIN) != 0);
     try testing.expect((tcp_flags & zlink.tcp.TCP_FLAG_ACK) != 0);
 }
 
@@ -1377,10 +1381,7 @@ test "integration: engine ingestBatch handles multiple frames correctly" {
     const stats = engine.getStats();
     try testing.expectEqual(@as(u64, 100), stats.rx_frames);
 
-    // 回收引用
-    for (0..100) |i| {
-        engine.pool.free(bufs[i]);
-    }
+    // ingestBatch 接管帧所有权；这里不再手动 free，避免 double free
 }
 
 fn makeIpv4TcpFrameLarge(

@@ -15,13 +15,14 @@
 const std = @import("std");
 const types = @import("types.zig");
 const buffer_mod = @import("../mem/buffer.zig");
+const pool_mod = @import("../mem/pool.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const event_mod = @import("event.zig");
 
 /// ICMP 处理上下文（engine.zig 传入的最小字段集合）
 pub const IcmpCtx = struct {
-    pool: *buffer_mod.Pool,
+    pool: *pool_mod.Pool,
     tx_ring: *@import("../mem/spsc_ring.zig").SpscRing,
     cfg: @import("config.zig").Config,
     stats: *event_mod.Stats,

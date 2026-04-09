@@ -142,17 +142,19 @@ pub const Engine = struct {
         var timer = try Timer.init(allocator);
         errdefer timer.deinit();
 
-        const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
+        const handle_slots = @as(usize, @intCast(session_table_mod.MAX_SESSIONS));
+
+        const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_rx_queues);
         for (conn_rx_queues) |*queue| {
             queue.* = deliver_mod.ConnRxQueue.init();
         }
 
-        const rx_rings = allocator.alloc(?*spsc_ring_mod.SpscRing, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
+        const rx_rings = allocator.alloc(?*spsc_ring_mod.SpscRing, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(rx_rings);
         @memset(rx_rings, null);
 
-        const partial_rx = allocator.alloc(PartialRxState, deliver_mod.MAX_SOCKETS) catch return types.Error.NoMem;
+        const partial_rx = allocator.alloc(PartialRxState, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(partial_rx);
         @memset(partial_rx, .{ .pkt = null, .offset = 0 });
 
@@ -248,7 +250,9 @@ pub const Engine = struct {
         // 目前简化：由于协议栈涉及大量异构分支，第一步向量化改造为分组预取。
         // 将来可进一步拆分为 L2 阶段、L3 阶段等真正的流水线。
         for (frames) |pkt| {
-            self.processFrame(pkt) catch {};
+            self.processFrame(pkt) catch {
+                self.stats.dropped_frames += 1;
+            };
         }
     }
 
@@ -256,13 +260,19 @@ pub const Engine = struct {
     fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
         self.stats.rx_frames += 1;
 
-        const eth_view = try ethernet.parse(l2_buf);
+        const eth_view = ethernet.parse(l2_buf) catch |err| {
+            self.pool.free(l2_buf);
+            return err;
+        };
         l2_buf.data_off += eth_view.payload_offset;
         l2_buf.data_len = eth_view.payload_len;
 
         switch (eth_view.hdr.ether_type) {
             ethernet.ETHER_TYPE_IPV4 => {
-                const ip4 = try ipv4_mod.parse(l2_buf);
+                const ip4 = ipv4_mod.parse(l2_buf) catch |err| {
+                    self.pool.free(l2_buf);
+                    return err;
+                };
 
                 // 分片包过滤
                 if (ipv4_mod.isFragmented(&ip4.hdr)) {
@@ -277,12 +287,16 @@ pub const Engine = struct {
                 l2_buf.data_len = ip4.payload_len;
                 switch (ip4.hdr.proto) {
                     @intFromEnum(types.Proto.udp) => {
-                        try self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst);
+                        self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst) catch |err| {
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
                         return self.handleUdpRx(.ipv4, l2_buf);
                     },
                     @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf),
                     1 => return self.handleIcmpv4Rx(l2_buf, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src),
                     else => {
+                        self.pool.free(l2_buf);
                         try self.pushEvent(.{
                             .typ = .err,
                             .l3_proto = .ipv4,
@@ -294,17 +308,24 @@ pub const Engine = struct {
                 }
             },
             ethernet.ETHER_TYPE_IPV6 => {
-                const ip6 = try ipv6_mod.parse(l2_buf);
+                const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
+                    self.pool.free(l2_buf);
+                    return err;
+                };
                 l2_buf.data_off += ip6.payload_offset;
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
                     ipv6_mod.IPV6_NEXT_UDP => {
-                        try self.validateUdpChecksumIpv6(l2_buf, ip6.hdr.src, ip6.hdr.dst);
+                        self.validateUdpChecksumIpv6(l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
                         return self.handleUdpRx(.ipv6, l2_buf);
                     },
                     ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf),
                     ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Rx(l2_buf),
                     else => {
+                        self.pool.free(l2_buf);
                         try self.pushEvent(.{
                             .typ = .err,
                             .l3_proto = .ipv6,
@@ -316,6 +337,7 @@ pub const Engine = struct {
                 }
             },
             ethernet.ETHER_TYPE_ARP => {
+                self.pool.free(l2_buf);
                 try self.pushEvent(.{
                     .typ = .recv_ready,
                     .l3_proto = .arp,
@@ -324,6 +346,7 @@ pub const Engine = struct {
                 return;
             },
             else => {
+                self.pool.free(l2_buf);
                 try self.pushEvent(.{
                     .typ = .err,
                     .err = types.Error.NotSupported,
@@ -528,7 +551,6 @@ pub const Engine = struct {
         while (count < out_array.len) : (count += 1) {
             if (self.tx_ring.pop()) |pkt| {
                 out_array[count] = pkt;
-                self.stats.tx_frames += 1;
             } else {
                 break;
             }
@@ -561,6 +583,8 @@ pub const Engine = struct {
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
         const result = try rx_impl.handleUdp(rx_ctx, l3_proto, buf);
         var free_buf = true;
+        errdefer if (free_buf) self.pool.free(buf);
+
         if (result.matched_conn) |conn| {
             buf.data_off += udp_mod.UDP_HDR_SIZE;
             buf.data_len = result.payload_len;
@@ -571,9 +595,7 @@ pub const Engine = struct {
                 free_buf = false;
             }
         }
-        if (free_buf) {
-            self.pool.free(buf);
-        }
+
         try self.pushEvent(.{
             .typ = .recv_ready,
             .conn = result.matched_conn,
@@ -581,12 +603,16 @@ pub const Engine = struct {
             .l4_proto = .udp,
             .readable_bytes = result.payload_len,
         });
+
+        if (free_buf) {
+            self.pool.free(buf);
+        }
     }
 
     fn handleIcmpv4Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr, peer_mac: types.MacAddr) types.Error!void {
+        defer self.pool.free(buf);
         const icmp_mod = @import("../l3/icmpv4.zig");
         const msg = icmp_mod.parseEcho(buf) catch |err| {
-            self.pool.free(buf);
             return err;
         };
 
@@ -596,7 +622,6 @@ pub const Engine = struct {
                 self.cfg.tcp.icmp_rate_budget_frames,
                 self.cfg.tcp.icmp_rate_window_frames,
             )) {
-                self.pool.free(buf);
                 return;
             }
 
@@ -614,7 +639,6 @@ pub const Engine = struct {
                 }
             }
         }
-        self.pool.free(buf);
     }
 
     fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
@@ -638,7 +662,8 @@ pub const Engine = struct {
         return session_api.pushEvent(self, ev);
     }
 
-    fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
+    pub fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
+        if (slot >= self.rx_rings.len) return types.Error.NotFound;
         if (self.rx_rings[slot]) |ring| return ring;
         const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch return types.Error.NoMem;
         errdefer self.allocator.destroy(ring_ptr);

@@ -224,6 +224,7 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
 }
 
 pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Port) types.Error!ConnHandle {
+    if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const conn = try self.sessions.connectTcpHandleV6(remote_ip, remote_port);
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
@@ -235,12 +236,9 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
         remote_ip,
     ), null);
 
-    try pushEvent(self, .{
-        .typ = .connected,
-        .conn = conn,
-        .l3_proto = sessionL3Proto(session),
-        .l4_proto = sessionL4Proto(session),
-    });
+    session.tcp_state = .syn_sent;
+    const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+    _ = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch {};
     return conn;
 }
 
@@ -301,6 +299,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     if (data.len == 0) return types.Error.Invalid;
+    if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
     const payload_len: u16 = @intCast(data.len);
     const l3_proto: EventL3Proto = switch (session.addr_family) {
@@ -360,6 +359,7 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     if (session.key.proto != .udp) return types.Error.NotSupported;
     if (data.len == 0) return types.Error.Invalid;
+    if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
     const payload_len: u16 = @intCast(data.len);
     const l3_proto: EventL3Proto = switch (session.addr_family) {
@@ -395,6 +395,7 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
     if (session.key.proto != .udp) return types.Error.NotSupported;
     if (session.addr_family != .ipv6) return types.Error.NotSupported;
     if (data.len == 0) return types.Error.Invalid;
+    if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
     const payload_len: u16 = @intCast(data.len);
 
@@ -424,12 +425,14 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
-    if (self.rx_rings[conn.slot]) |ring| {
-        if (ring.pop()) |pkt| {
-            if (session.key.proto == .tcp) {
-                _ = @import("../l4/tcp/tcp_ooo.zig");
+    if (conn.slot < self.rx_rings.len) {
+        if (self.rx_rings[conn.slot]) |ring| {
+            if (ring.pop()) |pkt| {
+                if (session.key.proto == .tcp) {
+                    _ = @import("../l4/tcp/tcp_ooo.zig");
+                }
+                return pkt;
             }
-            return pkt;
         }
     }
 
@@ -454,20 +457,41 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     const l3_proto = sessionL3Proto(session);
     const l4_proto = sessionL4Proto(session);
 
-    if (l4_proto == .tcp) session.tcp_state = .fin_wait_1;
+    if (l4_proto == .tcp) {
+        session.tcp_state = switch (session.tcp_state) {
+            .close_wait => .last_ack,
+            else => .fin_wait_1,
+        };
 
-    setPendingTx(self, send_impl.buildTcpFinMeta(
-        l3_proto,
-        session.key.local_port,
-        session.key.remote_port,
-        if (l3_proto == .ipv4) session.key.remote_ip else null,
-        if (l3_proto == .ipv6) session.remote_ip6 else null,
-    ), null);
+        setPendingTx(self, send_impl.buildTcpFinMeta(
+            l3_proto,
+            session.key.local_port,
+            session.key.remote_port,
+            if (l3_proto == .ipv4) session.key.remote_ip else null,
+            if (l3_proto == .ipv6) session.remote_ip6 else null,
+        ), null);
+
+        clearPartialRxSlot(self, conn.slot);
+        releaseSessionTcpBuffers(self, session);
+        if (conn.slot < self.rx_rings.len) {
+            if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+        }
+        deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
+
+        try pushEvent(self, .{
+            .typ = .closed,
+            .conn = conn,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
+        });
+        return;
+    }
 
     clearPartialRxSlot(self, conn.slot);
-    if (l4_proto == .tcp) releaseSessionTcpBuffers(self, session);
     self.sessions.close(session.socket_id);
-    if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    if (conn.slot < self.rx_rings.len) {
+        if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    }
     deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
 
     try pushEvent(self, .{
@@ -494,7 +518,9 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     clearPartialRxSlot(self, conn.slot);
     if (l4_proto == .tcp) releaseSessionTcpBuffers(self, session);
     self.sessions.close(session.socket_id);
-    if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    if (conn.slot < self.rx_rings.len) {
+        if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    }
     deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
 
     try pushEvent(self, .{
@@ -571,6 +597,7 @@ pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
 }
 
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
+    if (slot >= self.partial_rx.len) return;
     if (self.partial_rx[slot].pkt) |pkt| {
         self.pool.free(pkt);
         self.partial_rx[slot] = .{};

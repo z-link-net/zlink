@@ -82,6 +82,8 @@ pub const TcpSession = struct {
 /// 会话条目
 /// Session entry
 pub const Session = struct {
+    /// 槽位索引（用于稳定句柄 slot）
+    slot_index: types.HandleIndex,
     /// 会话键
     key: types.PcbKey,
     /// 套接字 ID
@@ -114,11 +116,11 @@ pub const Session = struct {
     next_listener: ?u32,
 
     pub fn connHandle(self: *const Session) types.ConnHandle {
-        return .{ .slot = self.socket_id, .generation = self.conn_generation };
+        return .{ .slot = self.slot_index, .generation = self.conn_generation };
     }
 
     pub fn listenerHandle(self: *const Session) types.ListenerHandle {
-        return .{ .slot = self.socket_id, .generation = self.listener_generation };
+        return .{ .slot = self.slot_index, .generation = self.listener_generation };
     }
 };
 
@@ -179,6 +181,7 @@ pub const SessionTable = struct {
         @memset(socket_index, null);
 
         for (sessions, 0..) |*session, i| {
+            session.slot_index = @as(types.HandleIndex, @intCast(i + 1));
             session.in_use = false;
             session.next = if (i < MAX_SESSIONS - 1) @as(u32, @intCast(i + 1)) else null;
             session.next_listener = null;
@@ -270,6 +273,67 @@ pub const SessionTable = struct {
     /// Find TCP listener by local port
     pub fn findTcpListenerByLocalPort(self: *SessionTable, local_port: core.Port) ?*Session {
         return self.findTcpListenerByLocalPortFamily(local_port, .ipv4);
+    }
+
+    /// 根据完整连接键查找已存在TCP连接
+    /// Find active TCP connection by exact tuple and address family
+    pub fn findTcpConnByTupleFamily(
+        self: *SessionTable,
+        local_ip: core.Ipv4Addr,
+        local_port: core.Port,
+        remote_ip: core.Ipv4Addr,
+        remote_port: core.Port,
+        family: types.AddressFamily,
+    ) ?*Session {
+        const key = types.PcbKey{
+            .proto = .tcp,
+            .local_ip = local_ip,
+            .local_port = local_port,
+            .remote_ip = remote_ip,
+            .remote_port = remote_port,
+        };
+
+        const hash = self.hashKey(key);
+        var idx = self.buckets[hash];
+
+        while (idx) |i| {
+            const session = &self.sessions[i];
+            if (session.in_use and session.addr_family == family and keyEquals(session.key, key)) {
+                return session;
+            }
+            idx = session.next;
+        }
+        return null;
+    }
+
+    /// 根据收到的 TCP 报文键查找连接（支持已知端点优先、未知端点回退）
+    /// Find TCP connection for incoming packet with exact-first matching
+    pub fn findTcpConnForPacketFamily(
+        self: *SessionTable,
+        local_ip: core.Ipv4Addr,
+        local_port: core.Port,
+        remote_ip: core.Ipv4Addr,
+        remote_port: core.Port,
+        family: types.AddressFamily,
+    ) ?*Session {
+        if (findTcpConnByTupleFamily(self, local_ip, local_port, remote_ip, remote_port, family)) |exact| {
+            return exact;
+        }
+
+        const hash = self.listenerHashKey(.tcp, 0, local_port);
+        var idx = self.listener_buckets[hash];
+
+        while (idx) |i| {
+            const session = &self.sessions[i];
+            if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.addr_family == family and session.key.local_port == local_port) {
+                const remote_port_match = session.key.remote_port == 0 or session.key.remote_port == remote_port;
+                const remote_ip_match = session.key.remote_ip == 0 or session.key.remote_ip == remote_ip;
+                if (remote_port_match and remote_ip_match) return session;
+            }
+            idx = session.next_listener;
+        }
+
+        return null;
     }
 
     /// 根据本地端口和地址族查找已存在TCP连接
@@ -690,7 +754,9 @@ pub const SessionTable = struct {
     /// Get session by connection handle
     pub fn getByConnHandle(self: *SessionTable, handle: types.ConnHandle) ?*Session {
         if (!handle.isValid()) return null;
-        const session = self.getBySocket(@intCast(handle.slot)) orelse return null;
+        if (handle.slot == 0 or handle.slot > self.sessions.len) return null;
+        const session = &self.sessions[handle.slot - 1];
+        if (!session.in_use) return null;
         if (session.conn_generation != handle.generation) return null;
         return session;
     }
@@ -699,7 +765,9 @@ pub const SessionTable = struct {
     /// Get session by listener handle
     pub fn getByListenerHandle(self: *SessionTable, handle: types.ListenerHandle) ?*Session {
         if (!handle.isValid()) return null;
-        const session = self.getBySocket(@intCast(handle.slot)) orelse return null;
+        if (handle.slot == 0 or handle.slot > self.sessions.len) return null;
+        const session = &self.sessions[handle.slot - 1];
+        if (!session.in_use) return null;
         if (session.listener_generation != handle.generation) return null;
         return session;
     }

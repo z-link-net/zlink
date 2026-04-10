@@ -82,6 +82,27 @@ pub const Deadline = deadline_mod.Deadline;
 pub const SessionTable = session_table_mod.SessionTable;
 pub const Timer = timer_mod.Timer;
 
+pub const PerfProbe = struct {
+    process_frame_batch_ns: u64 = 0,
+    process_frame_ns: u64 = 0,
+    l2_parse_ns: u64 = 0,
+    l3_parse_ns: u64 = 0,
+    tcp_dispatch_ns: u64 = 0,
+    tcp_parse_ns: u64 = 0,
+    session_lookup_ns: u64 = 0,
+    tcp_state_path_ns: u64 = 0,
+    ring_ops_ns: u64 = 0,
+    packets: u64 = 0,
+};
+
+const TcpRxFlowCache = struct {
+    src_ip: u32 = 0,
+    dst_ip: u32 = 0,
+    src_port: types.Port = 0,
+    dst_port: types.Port = 0,
+    conn: ConnHandle = ConnHandle.invalid(),
+};
+
 /// 借用的输入帧视图
 /// Borrowed input frame view
 ///
@@ -117,6 +138,8 @@ pub const Engine = struct {
     rx_rings: []?*spsc_ring_mod.SpscRing,
     partial_rx: []PartialRxState,
     stats: Stats = .{},
+    perf_probe: PerfProbe = .{},
+    tcp_rx_flow_cache: TcpRxFlowCache = .{},
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
     pending_event_count: usize = 0,
@@ -181,6 +204,8 @@ pub const Engine = struct {
             .rx_rings = rx_rings,
             .partial_rx = partial_rx,
             .stats = .{},
+            .perf_probe = .{},
+            .tcp_rx_flow_cache = .{},
             .pending_events = undefined,
             .pending_event_head = 0,
             .pending_event_count = 0,
@@ -197,6 +222,20 @@ pub const Engine = struct {
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
         session_api.deinitEngine(self);
+    }
+
+    pub fn resetPerfProbe(self: *Engine) void {
+        self.perf_probe = .{};
+    }
+
+    pub fn getPerfProbe(self: *const Engine) PerfProbe {
+        return self.perf_probe;
+    }
+
+    pub fn perfNowNs() u64 {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -242,6 +281,7 @@ pub const Engine = struct {
 
     /// 批量处理帧（向量化处理语义）
     fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf) types.Error!void {
+        const batch_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
         // 第一阶段：预取 L2 首部
         for (frames) |pkt| {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
@@ -254,25 +294,39 @@ pub const Engine = struct {
                 self.stats.dropped_frames += 1;
             };
         }
+        if (self.cfg.debug_mode) {
+            self.perf_probe.process_frame_batch_ns += perfNowNs() - batch_t0;
+        }
     }
 
     /// 处理单帧（内部）
     fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
+        const frame_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+        defer {
+            if (self.cfg.debug_mode) {
+                self.perf_probe.process_frame_ns += perfNowNs() - frame_t0;
+            }
+        }
         self.stats.rx_frames += 1;
+        self.perf_probe.packets += 1;
 
+        const l2_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
         const eth_view = ethernet.parse(l2_buf) catch |err| {
             self.pool.free(l2_buf);
             return err;
         };
+        if (self.cfg.debug_mode) self.perf_probe.l2_parse_ns += perfNowNs() - l2_t0;
         l2_buf.data_off += eth_view.payload_offset;
         l2_buf.data_len = eth_view.payload_len;
 
         switch (eth_view.hdr.ether_type) {
             ethernet.ETHER_TYPE_IPV4 => {
+                const l3_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
                 const ip4 = ipv4_mod.parse(l2_buf) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
+                if (self.cfg.debug_mode) self.perf_probe.l3_parse_ns += perfNowNs() - l3_t0;
 
                 // 分片包过滤
                 if (ipv4_mod.isFragmented(&ip4.hdr)) {
@@ -293,8 +347,18 @@ pub const Engine = struct {
                         };
                         return self.handleUdpRx(.ipv4, l2_buf);
                     },
-                    @intFromEnum(types.Proto.tcp) => return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf),
-                    1 => return self.handleIcmpv4Rx(l2_buf, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src),
+                    @intFromEnum(types.Proto.tcp) => {
+                        const tcp_dispatch_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+                        defer {
+                            if (self.cfg.debug_mode) {
+                                self.perf_probe.tcp_dispatch_ns += perfNowNs() - tcp_dispatch_t0;
+                            }
+                        }
+                        return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf);
+                    },
+                    1 => {
+                        return self.handleIcmpv4Rx(l2_buf, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src);
+                    },
                     else => {
                         self.pool.free(l2_buf);
                         try self.pushEvent(.{
@@ -308,10 +372,12 @@ pub const Engine = struct {
                 }
             },
             ethernet.ETHER_TYPE_IPV6 => {
+                const l3_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
                 const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
+                if (self.cfg.debug_mode) self.perf_probe.l3_parse_ns += perfNowNs() - l3_t0;
                 l2_buf.data_off += ip6.payload_offset;
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
@@ -322,8 +388,18 @@ pub const Engine = struct {
                         };
                         return self.handleUdpRx(.ipv6, l2_buf);
                     },
-                    ipv6_mod.IPV6_NEXT_TCP => return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf),
-                    ipv6_mod.IPV6_NEXT_ICMPV6 => return self.handleIcmpv6Rx(l2_buf),
+                    ipv6_mod.IPV6_NEXT_TCP => {
+                        const tcp_dispatch_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+                        defer {
+                            if (self.cfg.debug_mode) {
+                                self.perf_probe.tcp_dispatch_ns += perfNowNs() - tcp_dispatch_t0;
+                            }
+                        }
+                        return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf);
+                    },
+                    ipv6_mod.IPV6_NEXT_ICMPV6 => {
+                        return self.handleIcmpv6Rx(l2_buf);
+                    },
                     else => {
                         self.pool.free(l2_buf);
                         try self.pushEvent(.{
@@ -343,6 +419,7 @@ pub const Engine = struct {
                     .l3_proto = .arp,
                     .readable_bytes = eth_view.payload_len,
                 });
+                if (self.cfg.debug_mode) self.perf_probe.process_frame_ns += perfNowNs() - frame_t0;
                 return;
             },
             else => {

@@ -81,6 +81,22 @@ pub fn build(b: *std.Build) void {
     const perf_test_step = b.step("test-perf", "Run performance tests");
     perf_test_step.dependOn(&run_perf_tests.step);
 
+    const perf_release_cmd = b.addSystemCommand(&[_][]const u8{
+        b.graph.zig_exe,
+        "test",
+        "-O",
+        "ReleaseFast",
+        "--dep",
+        "zlink",
+        "-Mroot=tests/perf_test.zig",
+        "-Mzlink=src/lib.zig",
+    });
+    perf_release_cmd.stdio = .inherit;
+    perf_release_cmd.setCwd(b.path("."));
+
+    const perf_release_step = b.step("test-perf-release", "Run performance tests in ReleaseFast without listen runner");
+    perf_release_step.dependOn(&perf_release_cmd.step);
+
     const all_tests_step = b.step("test-all", "Run correctness and integration tests");
     all_tests_step.dependOn(&run_lib_tests.step);
     all_tests_step.dependOn(&run_integration_tests.step);

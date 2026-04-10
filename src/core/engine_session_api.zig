@@ -474,6 +474,9 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
         );
 
         clearPartialRxSlot(self, conn.slot);
+        if (self.tcp_rx_flow_cache.conn.isValid() and self.tcp_rx_flow_cache.conn.slot == conn.slot and self.tcp_rx_flow_cache.conn.generation == conn.generation) {
+            self.tcp_rx_flow_cache = .{};
+        }
         releaseSessionTcpBuffers(self, session);
         if (conn.slot < self.rx_rings.len) {
             if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
@@ -490,6 +493,9 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     }
 
     clearPartialRxSlot(self, conn.slot);
+    if (self.tcp_rx_flow_cache.conn.isValid() and self.tcp_rx_flow_cache.conn.slot == conn.slot and self.tcp_rx_flow_cache.conn.generation == conn.generation) {
+        self.tcp_rx_flow_cache = .{};
+    }
     self.sessions.close(session.socket_id);
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);

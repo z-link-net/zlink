@@ -340,27 +340,54 @@ fn maybeBindTupleFromPacket(
     }
 }
 
+fn perfNowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
 pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
+    const tcp_parse_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
     const tcp = try tcp_mod.parse(buf);
+    if (self.cfg.debug_mode) self.perf_probe.tcp_parse_ns += perfNowNs() - tcp_parse_t0;
     const family: session_types.AddressFamily = switch (l3_proto) {
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
     };
 
     if (self.cfg.tcp.rx_fastpath_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0) {
-        const matched_fast = if (family == .ipv4)
+        const lookup_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+        const cache_hit = family == .ipv4 and self.tcp_rx_flow_cache.conn.isValid() and
+            self.tcp_rx_flow_cache.src_ip == src_ip and
+            self.tcp_rx_flow_cache.dst_ip == dst_ip and
+            self.tcp_rx_flow_cache.src_port == tcp.hdr.src_port and
+            self.tcp_rx_flow_cache.dst_port == tcp.hdr.dst_port;
+        const matched_fast = if (cache_hit)
+            self.sessions.getByConnHandle(self.tcp_rx_flow_cache.conn)
+        else if (family == .ipv4)
             self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)
         else
             self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+        if (self.cfg.debug_mode) self.perf_probe.session_lookup_ns += perfNowNs() - lookup_t0;
 
         if (matched_fast) |session| {
             if (session.tcp_state != .established) {
                 // 非 established 流量交给慢路径，确保握手/关闭状态转换语义完整
             } else {
                 const conn = session.connHandle();
+                if (family == .ipv4) {
+                    self.tcp_rx_flow_cache = .{
+                        .src_ip = src_ip,
+                        .dst_ip = dst_ip,
+                        .src_port = tcp.hdr.src_port,
+                        .dst_port = tcp.hdr.dst_port,
+                        .conn = conn,
+                    };
+                }
                 var free_buf_fast = true;
                 var delivered_fast: u32 = 0;
 
+                const state_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
                 session.tcp_ctrl.dst_mac = peer_mac;
                 session.last_rx_ns = self.last_now_ns;
                 maybeBindTupleFromPacket(session, family, src_ip, dst_ip, tcp.hdr.src_port);
@@ -382,6 +409,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                         @as(u32, tcp.window);
                     session.tcp_ctrl.snd_wnd = scaled_window_hot;
 
+                    const ring_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
                     buf.data_off += tcp.payload_offset;
                     buf.data_len = tcp.payload_len;
                     const tcp_ooo_hot = @import("../l4/tcp/tcp_ooo.zig");
@@ -389,6 +417,10 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                     free_buf_fast = false;
                     const ring_hot = try self.ensureRxRing(conn.slot);
                     delivered_fast = tcp_ooo_hot.deliverOoo(&session.tcp_ctrl, ring_hot);
+                    if (self.cfg.debug_mode) {
+                        self.perf_probe.ring_ops_ns += perfNowNs() - ring_t0;
+                        self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
+                    }
 
                     if (delivered_fast == 0) return;
                     try session_api.pushEvent(self, .{
@@ -405,6 +437,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                 if (shouldDropForPaws(session, tcp)) {
                     self.pool.free(buf);
                     enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+                    if (self.cfg.debug_mode) self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
                     return;
                 }
 
@@ -430,11 +463,13 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                 }
 
                 if (tcp.payload_len > 0) {
+                    const ring_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
                     buf.data_off += tcp.payload_offset;
                     buf.data_len = tcp.payload_len;
                     const ring = try self.ensureRxRing(conn.slot);
                     delivered_fast = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, self.cfg.tables.max_ooo_bytes);
                     free_buf_fast = false;
+                    if (self.cfg.debug_mode) self.perf_probe.ring_ops_ns += perfNowNs() - ring_t0;
                 }
 
                 if (free_buf_fast) {
@@ -460,6 +495,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                     .l4_proto = .tcp,
                     .readable_bytes = if (delivered_fast > 0) delivered_fast else tcp.payload_len,
                 });
+                if (self.cfg.debug_mode) self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
                 return;
             }
         }
@@ -470,11 +506,13 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
 
     var matched_conn = result.matched_conn;
     if (matched_conn == null and family == .ipv4) {
+        const lookup_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
         if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)) |session| {
             matched_conn = session.connHandle();
         } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
             matched_conn = session.connHandle();
         }
+        if (self.cfg.debug_mode) self.perf_probe.session_lookup_ns += perfNowNs() - lookup_t0;
     }
 
     var free_buf = true;
@@ -561,6 +599,16 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
 
     if (matched_conn) |conn| {
         if (self.sessions.getByConnHandle(conn)) |session| {
+            if (family == .ipv4) {
+                self.tcp_rx_flow_cache = .{
+                    .src_ip = src_ip,
+                    .dst_ip = dst_ip,
+                    .src_port = tcp.hdr.src_port,
+                    .dst_port = tcp.hdr.dst_port,
+                    .conn = conn,
+                };
+            }
+            const state_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
             session.tcp_ctrl.dst_mac = peer_mac;
             session.last_rx_ns = self.last_now_ns;
             maybeBindTupleFromPacket(session, family, src_ip, dst_ip, tcp.hdr.src_port);
@@ -568,6 +616,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
             if (shouldDropForPaws(session, tcp)) {
                 self.pool.free(buf);
                 enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+                if (self.cfg.debug_mode) self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
                 return;
             }
 
@@ -591,6 +640,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
             if (prev_state == .last_ack and (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
                 self.sessions.close(session.socket_id);
                 self.pool.free(buf);
+                if (self.cfg.debug_mode) self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
                 return;
             }
 
@@ -616,13 +666,16 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
             }
 
             if (result.payload_len > 0) {
+                const ring_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
                 buf.data_off += tcp.payload_offset;
                 buf.data_len = tcp.payload_len;
 
                 const ring = try self.ensureRxRing(conn.slot);
                 delivered = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, self.cfg.tables.max_ooo_bytes);
                 free_buf = false;
+                if (self.cfg.debug_mode) self.perf_probe.ring_ops_ns += perfNowNs() - ring_t0;
             }
+            if (self.cfg.debug_mode) self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
         }
     }
 

@@ -371,7 +371,9 @@ test "perf: memcpy 64 bytes baseline" {
 
 test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const testing = std.testing;
-    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var cfg = zlink.defaultConfig();
+    cfg.debug_mode = true;
+    var server = try zlink.Engine.init(testing.allocator, cfg);
     defer server.deinit();
 
     _ = try server.listen(8080);
@@ -387,6 +389,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     // To prevent pool exhaustion, we must drain the SPSC ring.
     // We can simulate an application reading from the ring continuously.
     var out_buf: [2048]u8 = undefined;
+    server.resetPerfProbe();
 
     const timer = PerfTimer.begin();
     var alloc_pkt_ns: u64 = 0;
@@ -480,6 +483,8 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const ingest_batch_pct = (ingest_batch_ns * 100) / total_ns;
     const poll_pct = (poll_ns * 100) / total_ns;
     const drain_recv_pct = (drain_recv_ns * 100) / total_ns;
+    const probe = server.getPerfProbe();
+    const probe_packets = if (probe.packets == 0) 1 else probe.packets;
 
     std.debug.print(
         \\[perf] TCP RX Throughput (Fast-Path + OOO + SPSC Ring)
@@ -493,6 +498,15 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         \\  stage_ingest_batch: {d} ns/pkt ({d}%)
         \\  stage_poll_event: {d} ns/pkt ({d}%)
         \\  stage_drain_recv: {d} ns/pkt ({d}%)
+        \\  probe_process_frame_batch: {d} ns/pkt
+        \\  probe_process_frame: {d} ns/pkt
+        \\  probe_l2_parse: {d} ns/pkt
+        \\  probe_l3_parse: {d} ns/pkt
+        \\  probe_tcp_dispatch: {d} ns/pkt
+        \\  probe_tcp_parse: {d} ns/pkt
+        \\  probe_session_lookup: {d} ns/pkt
+        \\  probe_tcp_state_path: {d} ns/pkt
+        \\  probe_ring_ops: {d} ns/pkt
         \\
     , .{
         iterations,
@@ -511,5 +525,14 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         poll_pct,
         drain_recv_avg_ns,
         drain_recv_pct,
+        probe.process_frame_batch_ns / probe_packets,
+        probe.process_frame_ns / probe_packets,
+        probe.l2_parse_ns / probe_packets,
+        probe.l3_parse_ns / probe_packets,
+        probe.tcp_dispatch_ns / probe_packets,
+        probe.tcp_parse_ns / probe_packets,
+        probe.session_lookup_ns / probe_packets,
+        probe.tcp_state_path_ns / probe_packets,
+        probe.ring_ops_ns / probe_packets,
     });
 }

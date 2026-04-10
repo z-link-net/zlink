@@ -19,6 +19,7 @@ const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const tx_impl = @import("engine_tx.zig");
+const tcp_impl = @import("engine_tcp.zig");
 const helpers = @import("engine_helpers.zig");
 
 pub const ConnHandle = handles.ConnHandle;
@@ -332,9 +333,8 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
 
     const frame_len: u16 = send_impl.frameLen(l3_proto, l4_proto, payload_len);
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
-    std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
-    setPendingTx(self, .{
+    queueTxFrame(self, .{
         .frame_len = frame_len,
         .payload_len = payload_len,
         .l3_proto = l3_proto,
@@ -344,7 +344,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         .dst_ip = session.key.remote_ip,
         .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
         .tcp_flags = 0,
-    }, conn);
+    }, conn, data[0..payload_len]);
     try pushEvent(self, .{
         .typ = .send_ready,
         .conn = conn,
@@ -368,16 +368,15 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
     };
 
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
-    std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
-    setPendingTx(self, send_impl.buildUdpMeta(
+    queueTxFrame(self, send_impl.buildUdpMeta(
         l3_proto,
         session.key.local_port,
         dst_port,
         dst_ip,
         null,
         payload_len,
-    ), null);
+    ), null, data[0..payload_len]);
 
     try pushEvent(self, .{
         .typ = .send_ready,
@@ -400,16 +399,15 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
     const payload_len: u16 = @intCast(data.len);
 
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
-    std.mem.copyForwards(u8, self.pending_tx_data[0..payload_len], data);
 
-    setPendingTx(self, send_impl.buildUdpMeta(
+    queueTxFrame(self, send_impl.buildUdpMeta(
         .ipv6,
         session.key.local_port,
         dst_port,
         null,
         dst_ip,
         payload_len,
-    ), null);
+    ), null, data[0..payload_len]);
 
     try pushEvent(self, .{
         .typ = .send_ready,
@@ -463,13 +461,17 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             else => .fin_wait_1,
         };
 
-        setPendingTx(self, send_impl.buildTcpFinMeta(
+        tcp_impl.enqueueTcpControlPacket(
+            self,
             l3_proto,
             session.key.local_port,
             session.key.remote_port,
-            if (l3_proto == .ipv4) session.key.remote_ip else null,
-            if (l3_proto == .ipv6) session.remote_ip6 else null,
-        ), null);
+            session.key.local_ip,
+            session.key.remote_ip,
+            session.tcp_ctrl.dst_mac,
+            session.tcp_ctrl.rcv_nxt,
+            tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
+        );
 
         clearPartialRxSlot(self, conn.slot);
         releaseSessionTcpBuffers(self, session);
@@ -507,13 +509,27 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     const l3_proto = sessionL3Proto(session);
     const l4_proto = sessionL4Proto(session);
 
-    setPendingTx(self, send_impl.buildTcpRstMeta(
-        l3_proto,
-        session.key.local_port,
-        session.key.remote_port,
-        if (l3_proto == .ipv4) session.key.remote_ip else null,
-        if (l3_proto == .ipv6) session.remote_ip6 else null,
-    ), null);
+    if (l4_proto == .tcp) {
+        tcp_impl.enqueueTcpControlPacket(
+            self,
+            l3_proto,
+            session.key.local_port,
+            session.key.remote_port,
+            session.key.local_ip,
+            session.key.remote_ip,
+            session.tcp_ctrl.dst_mac,
+            session.tcp_ctrl.rcv_nxt,
+            tcp_mod.TCP_FLAG_RST,
+        );
+    } else {
+        setPendingTx(self, send_impl.buildTcpRstMeta(
+            l3_proto,
+            session.key.local_port,
+            session.key.remote_port,
+            if (l3_proto == .ipv4) session.key.remote_ip else null,
+            if (l3_proto == .ipv6) session.remote_ip6 else null,
+        ), null);
+    }
 
     clearPartialRxSlot(self, conn.slot);
     if (l4_proto == .tcp) releaseSessionTcpBuffers(self, session);
@@ -567,8 +583,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     return event_q.push(&ctx, ev);
 }
 
-pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
-    const payload = self.pending_tx_data[0..meta.payload_len];
+pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) void {
     const buf = self.pool.alloc(0, 0) catch return;
     errdefer self.pool.free(buf);
 
@@ -594,6 +609,10 @@ pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
     }
 
     self.pending_tx = meta;
+}
+
+pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
+    queueTxFrame(self, meta, conn, self.pending_tx_data[0..meta.payload_len]);
 }
 
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {

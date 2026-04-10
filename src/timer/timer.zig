@@ -46,6 +46,8 @@ pub const TimerEntry = struct {
     event: Event,
     /// 是否活跃
     active: bool,
+    /// 空闲链表下一个槽位
+    free_next: ?u32,
 };
 
 /// 定时器结构
@@ -107,6 +109,7 @@ pub const Timer = struct {
         for (entries, 0..) |*entry, i| {
             entry.active = false;
             entry.id = @intCast(i);
+            entry.free_next = if (i + 1 < MAX_TIMERS) @intCast(i + 1) else null;
         }
         for (wheel_nodes) |*node| {
             node.* = .{
@@ -121,7 +124,7 @@ pub const Timer = struct {
             .allocator = allocator,
             .entries = entries,
             .next_id = 0,
-            .free_head = null,
+            .free_head = 0,
             .id_to_idx = id_to_idx,
             .wheel = wheel_mod.TimerWheel.init(0),
             .wheel_nodes = wheel_nodes,
@@ -183,6 +186,7 @@ pub const Timer = struct {
                 const deadline_ns = entry.deadline_ns;
                 entry.active = false;
                 _ = self.id_to_idx.remove(id);
+                self.releaseEntry(idx);
                 if (self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
                     self.recomputeWheelNextDeadline();
                 }
@@ -223,6 +227,7 @@ pub const Timer = struct {
             }
             entry.active = false;
             _ = self.id_to_idx.remove(entry.id);
+            self.releaseEntry(idx);
         }
         if (need_recompute_wheel_deadline) self.recomputeWheelNextDeadline();
 
@@ -255,6 +260,11 @@ pub const Timer = struct {
         self.wheel_fired_count += 1;
     }
 
+    fn releaseEntry(self: *Timer, idx: u32) void {
+        self.entries[idx].free_next = self.free_head;
+        self.free_head = idx;
+    }
+
     fn recomputeWheelNextDeadline(self: *Timer) void {
         var min_deadline: ?u64 = null;
         for (self.entries) |entry| {
@@ -271,19 +281,30 @@ pub const Timer = struct {
     fn findFreeEntry(self: *Timer) ?u32 {
         if (self.free_head) |head| {
             const idx = head;
-            self.free_head = null;
+            self.free_head = self.entries[idx].free_next;
+            self.entries[idx].free_next = null;
             return idx;
-        }
-
-        for (self.entries, 0..) |entry, i| {
-            if (!entry.active) {
-                return @intCast(i);
-            }
         }
 
         return null;
     }
 };
+
+test "timer reuses freed slots in O1 free list" {
+    const testing = std.testing;
+
+    var timer = try Timer.init(testing.allocator);
+    defer timer.deinit();
+
+    var ids: [MAX_TIMERS]TimerId = undefined;
+    for (0..MAX_TIMERS) |i| {
+        ids[i] = try timer.schedule(@as(u64, @intCast(i + 1)) * 1_000_000, .{ .custom = @intCast(i) });
+    }
+
+    timer.cancel(ids[0]);
+    const reused = try timer.schedule(9_999_000_000, .{ .custom = 999 });
+    try testing.expect(reused != ids[0]);
+}
 
 test "timer schedule and poll" {
     const testing = std.testing;

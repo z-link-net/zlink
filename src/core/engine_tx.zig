@@ -154,17 +154,20 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     var dst_mac: [6]u8 = [_]u8{0} ** 6;
     if (meta.l3_proto == .ipv4) {
         if (meta.dst_ip) |ip| {
-            if (arp_cache.get(ip)) |entry| {
-                if (entry.state == .reachable) {
-                    dst_mac = entry.mac;
+            if (ip != 0) {
+                if (arp_cache.get(ip)) |entry| {
+                    if (entry.state == .reachable) {
+                        dst_mac = entry.mac;
+                    } else {
+                        _ = arp_cache.getOrCreateIncomplete(ip, 0);
+                        return types.Error.NotFound;
+                    }
+                } else {
+                    _ = arp_cache.getOrCreateIncomplete(ip, 0);
+                    return types.Error.NotFound;
                 }
             }
         }
-    }
-    // 默认回退 (如果需要更健壮，应该返回 WouldBlock 或丢弃，这里简单兜底)
-    if (std.mem.eql(u8, &dst_mac, &([_]u8{0} ** 6))) {
-        // 如果是广播地址或其他未命中，暂时写 dummy 避免崩溃
-        dst_mac = [_]u8{0} ** 6;
     }
 
     try ethernet.buildFrame(&buf, dst_mac, cfg.iface.mac, ether_type);
@@ -183,6 +186,8 @@ test "serializeTx udp computes software checksum without TX_CSUM flag" {
     var cfg = config_mod.defaultConfig();
     cfg.iface.ip = 0x0a000001;
     cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
+    var arp_cache = arp_mod.ArpCache.init();
+    arp_cache.insert(0x0a000002, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
 
     const payload = "abc";
     const meta = TxFrameMeta{
@@ -195,7 +200,7 @@ test "serializeTx udp computes software checksum without TX_CSUM flag" {
         .dst_ip = 0x0a000002,
     };
 
-    const written = try serializeTx(out[0..], meta, payload, cfg);
+    const written = try serializeTx(out[0..], meta, payload, cfg, &arp_cache);
     var l2 = buffer_mod.Buffer{
         .buf_addr = &out,
         .data_off = 0,
@@ -251,6 +256,8 @@ test "serializeTx udp skips software checksum with TX_CSUM flag" {
     var cfg = config_mod.defaultConfig();
     cfg.iface.ip = 0x0a000001;
     cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
+    var arp_cache = arp_mod.ArpCache.init();
+    arp_cache.insert(0x0a000002, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
 
     const payload = "abc";
     const meta = TxFrameMeta{
@@ -264,7 +271,7 @@ test "serializeTx udp skips software checksum with TX_CSUM flag" {
         .dst_ip = 0x0a000002,
     };
 
-    const written = try serializeTx(out[0..], meta, payload, cfg);
+    const written = try serializeTx(out[0..], meta, payload, cfg, &arp_cache);
     var l2 = buffer_mod.Buffer{
         .buf_addr = &out,
         .data_off = 0,
@@ -311,4 +318,28 @@ test "serializeTx udp skips software checksum with TX_CSUM flag" {
     };
     const udp = try udp_mod.parse(&l4);
     try testing.expectEqual(@as(u16, 0), udp.hdr.checksum);
+}
+
+test "serializeTx returns NotFound when arp entry is missing" {
+    const testing = std.testing;
+
+    var out: [1500]u8 = undefined;
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0a000001;
+    cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
+    var arp_cache = arp_mod.ArpCache.init();
+
+    const payload = "abc";
+    const meta = TxFrameMeta{
+        .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + udp_mod.UDP_HDR_SIZE + payload.len,
+        .payload_len = payload.len,
+        .l3_proto = .ipv4,
+        .l4_proto = .udp,
+        .src_port = 1000,
+        .dst_port = 2000,
+        .dst_ip = 0x0a000002,
+    };
+
+    try testing.expectError(types.Error.NotFound, serializeTx(out[0..], meta, payload, cfg, &arp_cache));
+    try testing.expect(arp_cache.get(0x0a000002) != null);
 }

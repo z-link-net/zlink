@@ -287,7 +287,7 @@ pub fn advanceTcpStateOnFin(
     }
 }
 
-fn enqueueTcpControlPacket(
+pub fn enqueueTcpControlPacket(
     self: anytype,
     l3_proto: EventL3Proto,
     src_port: types.Port,

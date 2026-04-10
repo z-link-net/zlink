@@ -12,30 +12,7 @@ const tcp_mod = @import("tcp.zig");
 
 /// TCP连接状态
 /// TCP connection states
-pub const State = enum(u8) {
-    /// 关闭状态
-    closed = 0,
-    /// 监听状态
-    listen = 1,
-    /// SYN已发送
-    syn_sent = 2,
-    /// SYN已接收
-    syn_received = 3,
-    /// 已建立连接
-    established = 4,
-    /// 主动关闭，FIN已发送
-    fin_wait_1 = 5,
-    /// 主动关闭，等待对方FIN
-    fin_wait_2 = 6,
-    /// 被动关闭，等待应用关闭
-    close_wait = 7,
-    /// 被动关闭，LAST-ACK状态
-    closing = 8,
-    /// 主动关闭，等待最后的ACK
-    last_ack = 9,
-    /// 被动关闭，等待2MSL
-    time_wait = 10,
-};
+pub const State = session.TcpState;
 
 /// TCP事件类型
 /// TCP event types

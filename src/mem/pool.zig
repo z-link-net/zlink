@@ -132,9 +132,14 @@ pub const Pool = struct {
     slab_512: SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512),
     slab_256: SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256),
     owner_core: core.CoreId,
+    packet_headroom: u16,
 
     /// 初始化内存池
     pub fn init(allocator: std.mem.Allocator, owner: core.CoreId) core.Error!Pool {
+        return initWithConfig(allocator, owner, 128);
+    }
+
+    pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, packet_headroom: u16) core.Error!Pool {
         var s2048 = try SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048).init(allocator, owner);
         errdefer s2048.deinit();
 
@@ -149,6 +154,7 @@ pub const Pool = struct {
             .slab_512 = s512,
             .slab_256 = s256,
             .owner_core = owner,
+            .packet_headroom = packet_headroom,
         };
     }
 
@@ -163,8 +169,7 @@ pub const Pool = struct {
     /// 参数 owner: 缓冲区所属核心ID
     /// 参数 requested_size: 期望分配的数据区大小
     pub fn alloc(self: *Pool, owner: core.CoreId, requested_size: u16) core.Error!*buffer.Buffer {
-        // 为头预留 128 字节，再加 payload 大小
-        const needed = requested_size + 128;
+        const needed = requested_size + self.packet_headroom;
         if (needed <= BUFFER_SIZE_256) {
             if (self.slab_256.alloc(owner)) |buf| {
                 return buf;

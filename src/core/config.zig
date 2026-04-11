@@ -7,16 +7,22 @@
 /// - 仅保留 Engine 需要的资源、协议与地址参数
 const types = @import("types.zig");
 const iface = @import("../l3/iface.zig");
+const session_table_mod = @import("../session/table.zig");
+const engine_helpers = @import("engine_helpers.zig");
+const pool_mod = @import("../mem/pool.zig");
+
+const ACTUAL_POOL_MAX_BUFFERS: u32 = pool_mod.POOL_SIZE_2048 + pool_mod.POOL_SIZE_512 + pool_mod.POOL_SIZE_256;
+const ACTUAL_POOL_MAX_BUFFER_SIZE: u16 = pool_mod.BUFFER_SIZE_2048;
 
 /// 内存配置
 /// Memory configuration
 pub const MemoryConfig = struct {
     /// 缓冲区大小
-    buffer_size: u16 = 2048,
+    buffer_size: u16 = ACTUAL_POOL_MAX_BUFFER_SIZE,
     /// 最大缓冲区数量
-    max_buffers: u32 = 65536,
+    max_buffers: u32 = ACTUAL_POOL_MAX_BUFFERS,
     /// 初始预分配数量
-    prealloc_buffers: u32 = 4096,
+    prealloc_buffers: u32 = ACTUAL_POOL_MAX_BUFFERS,
     /// 包头预留空间（headroom）
     packet_headroom: u16 = 128,
 };
@@ -25,9 +31,9 @@ pub const MemoryConfig = struct {
 /// Table sizing configuration
 pub const TableConfig = struct {
     /// 最大 TCP 连接数
-    max_tcp_conn: u32 = 65536,
+    max_tcp_conn: u32 = session_table_mod.MAX_SESSIONS,
     /// 最大 UDP 会话数
-    max_udp_sessions: u32 = 65536,
+    max_udp_sessions: u32 = session_table_mod.MAX_SESSIONS,
     /// 最大监听器数量
     max_listeners: u32 = 1024,
     /// 最大挂起发送项数量
@@ -43,7 +49,7 @@ pub const TableConfig = struct {
     /// 最大 IPv6 邻居缓存条目数
     max_ndp_entries: u32 = 1024,
     /// 最大事件队列长度
-    max_events: u32 = 4096,
+    max_events: u32 = engine_helpers.MAX_PENDING_EVENTS,
 };
 
 /// 协议计时配置
@@ -133,13 +139,19 @@ pub fn defaultConfig() Config {
 /// Validate configuration
 pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.memory.buffer_size < 64) return types.Error.Invalid;
+    if (cfg.memory.buffer_size != ACTUAL_POOL_MAX_BUFFER_SIZE) return types.Error.Invalid;
     if (cfg.memory.max_buffers == 0) return types.Error.Invalid;
-    if (cfg.memory.prealloc_buffers > cfg.memory.max_buffers) return types.Error.Invalid;
+    if (cfg.memory.max_buffers != ACTUAL_POOL_MAX_BUFFERS) return types.Error.Invalid;
+    if (cfg.memory.prealloc_buffers != cfg.memory.max_buffers) return types.Error.Invalid;
     if (cfg.memory.packet_headroom >= cfg.memory.buffer_size) return types.Error.Invalid;
     if (cfg.tables.max_tcp_conn == 0) return types.Error.Invalid;
+    if (cfg.tables.max_tcp_conn > session_table_mod.MAX_SESSIONS) return types.Error.Invalid;
     if (cfg.tables.max_udp_sessions == 0) return types.Error.Invalid;
+    if (cfg.tables.max_udp_sessions > session_table_mod.MAX_SESSIONS) return types.Error.Invalid;
     if (cfg.tables.max_listeners == 0) return types.Error.Invalid;
+    if (cfg.tables.max_listeners > session_table_mod.MAX_SESSIONS) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
+    if (cfg.tables.max_events > engine_helpers.MAX_PENDING_EVENTS) return types.Error.Invalid;
     if (cfg.tables.max_pending_tx == 0) return types.Error.Invalid;
     if (cfg.tables.max_ooo_bytes == 0) return types.Error.Invalid;
     if (cfg.tables.default_ring_capacity == 0) return types.Error.Invalid;
@@ -156,13 +168,16 @@ pub fn validate(cfg: *const Config) types.Error!void {
 /// 计算所需内存大小
 /// Calculate required memory size
 pub fn calculateMemorySize(cfg: *const Config) u64 {
-    const buffer_mem = @as(u64, cfg.memory.buffer_size) * @as(u64, cfg.memory.max_buffers);
-    const tcp_mem = @as(u64, cfg.tables.max_tcp_conn) * 1024;
-    const udp_mem = @as(u64, cfg.tables.max_udp_sessions) * 512;
-    const listener_mem = @as(u64, cfg.tables.max_listeners) * 128;
-    const arp_mem = @as(u64, cfg.tables.max_arp_entries) * 64;
-    const ndp_mem = @as(u64, cfg.tables.max_ndp_entries) * 96;
-    const event_mem = @as(u64, cfg.tables.max_events) * 64;
+    _ = cfg;
+    const buffer_mem = @as(u64, pool_mod.BUFFER_SIZE_2048) * @as(u64, pool_mod.POOL_SIZE_2048) +
+        @as(u64, pool_mod.BUFFER_SIZE_512) * @as(u64, pool_mod.POOL_SIZE_512) +
+        @as(u64, pool_mod.BUFFER_SIZE_256) * @as(u64, pool_mod.POOL_SIZE_256);
+    const tcp_mem = @as(u64, session_table_mod.MAX_SESSIONS) * 1024;
+    const udp_mem = @as(u64, session_table_mod.MAX_SESSIONS) * 512;
+    const listener_mem = @as(u64, 1024) * 128;
+    const arp_mem = @as(u64, 1024) * 64;
+    const ndp_mem = @as(u64, 1024) * 96;
+    const event_mem = @as(u64, engine_helpers.MAX_PENDING_EVENTS) * 64;
 
     return buffer_mem + tcp_mem + udp_mem + listener_mem + arp_mem + ndp_mem + event_mem + 1048576;
 }
@@ -198,6 +213,22 @@ test "config validation" {
 
     cfg = defaultConfig();
     cfg.tables.default_ring_capacity = 1000;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_tcp_conn = session_table_mod.MAX_SESSIONS + 1;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_udp_sessions = session_table_mod.MAX_SESSIONS + 1;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_listeners = session_table_mod.MAX_SESSIONS + 1;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_events = engine_helpers.MAX_PENDING_EVENTS + 1;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();

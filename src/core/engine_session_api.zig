@@ -334,7 +334,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
     const frame_len: u16 = send_impl.frameLen(l3_proto, l4_proto, payload_len);
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
-    queueTxFrame(self, .{
+    try queueTxFrame(self, .{
         .frame_len = frame_len,
         .payload_len = payload_len,
         .l3_proto = l3_proto,
@@ -369,7 +369,7 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
 
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
-    queueTxFrame(self, send_impl.buildUdpMeta(
+    try queueTxFrame(self, send_impl.buildUdpMeta(
         l3_proto,
         session.key.local_port,
         dst_port,
@@ -400,7 +400,7 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
-    queueTxFrame(self, send_impl.buildUdpMeta(
+    try queueTxFrame(self, send_impl.buildUdpMeta(
         .ipv6,
         session.key.local_port,
         dst_port,
@@ -589,27 +589,28 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     return event_q.push(&ctx, ev);
 }
 
-pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) void {
-    const buf = self.pool.alloc(0, 0) catch return;
+pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
+    const buf = try self.pool.alloc(0, 0);
     errdefer self.pool.free(buf);
 
-    const frame_len = tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache) catch return;
+    const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);
     buf.data_off = 0;
     buf.data_len = @intCast(frame_len);
 
     if (!self.tx_ring.push(buf)) {
         self.pool.free(buf);
         self.stats.tx_dropped_queue_full += 1;
-    } else {
-        self.stats.tx_frames += 1;
-        if (conn) |conn_handle| {
-            if (meta.l4_proto == .tcp and meta.payload_len > 0) {
-                if (self.sessions.getByConnHandle(conn_handle)) |session| {
-                    const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
-                    buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                    tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
-                    session.tcp_ctrl.snd_nxt +%= meta.payload_len;
-                }
+        return types.Error.NoMem;
+    }
+
+    self.stats.tx_frames += 1;
+    if (conn) |conn_handle| {
+        if (meta.l4_proto == .tcp and meta.payload_len > 0) {
+            if (self.sessions.getByConnHandle(conn_handle)) |session| {
+                const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
+                buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
+                tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+                session.tcp_ctrl.snd_nxt +%= meta.payload_len;
             }
         }
     }
@@ -618,7 +619,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
 }
 
 pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
-    queueTxFrame(self, meta, conn, self.pending_tx_data[0..meta.payload_len]);
+    queueTxFrame(self, meta, conn, self.pending_tx_data[0..meta.payload_len]) catch {};
 }
 
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {

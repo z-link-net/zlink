@@ -14,11 +14,11 @@ const std = @import("std");
 const config_mod = @import("config.zig");
 
 pub const Config = config_mod.Config;
+pub const MAX_PENDING_EVENTS: usize = 64;
 
 /// 计算事件队列容量
 /// Calculate event queue capacity
 pub fn eventCapacity(cfg: Config) usize {
-    const MAX_PENDING_EVENTS: usize = 64;
     const configured: usize = @intCast(cfg.tables.max_events);
     return if (configured < MAX_PENDING_EVENTS) configured else MAX_PENDING_EVENTS;
 }

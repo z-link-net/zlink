@@ -184,7 +184,7 @@ pub const Engine = struct {
         var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, ringCapacity(cfg));
         errdefer tx_ring.deinit(allocator);
 
-        var pool = try pool_mod.Pool.init(allocator, 0);
+        var pool = try pool_mod.Pool.initWithConfig(allocator, 0, cfg.memory.packet_headroom);
         errdefer pool.deinit();
 
         var routes = route_mod.RouteTable.init(allocator) catch return types.Error.NoMem;

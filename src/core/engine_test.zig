@@ -1144,6 +1144,18 @@ test "engine enforces configured event queue capacity" {
     try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .recv_ready }));
 }
 
+test "engine sendTo returns NotFound on arp miss" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+
+    try testing.expectError(types.Error.NotFound, engine.sendTo(conn, 0xC0A80102, 53, "a"));
+}
+
 test "engine tx ring applies backpressure when configured depth is full" {
     const testing = std.testing;
 
@@ -1152,14 +1164,14 @@ test "engine tx ring applies backpressure when configured depth is full" {
 
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 1, 2, 3, 4, 5, 6 }, 0);
 
     const conn = try engine.openUdp(5353);
     _ = engine.pollEvent();
 
     _ = try engine.sendTo(conn, 0xC0A80102, 53, "a");
     _ = engine.pollEvent();
-    _ = try engine.sendTo(conn, 0xC0A80102, 53, "b");
-    _ = engine.pollEvent();
+    try testing.expectError(types.Error.NoMem, engine.sendTo(conn, 0xC0A80102, 53, "b"));
 
     try testing.expectEqual(@as(u64, 1), engine.getStats().tx_dropped_queue_full);
 }

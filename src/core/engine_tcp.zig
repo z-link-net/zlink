@@ -375,7 +375,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                 // 非 established 流量交给慢路径，确保握手/关闭状态转换语义完整
             } else {
                 const conn = session.connHandle();
-                if (family == .ipv4) {
+                if (family == .ipv4 and !cache_hit) {
                     self.tcp_rx_flow_cache = .{
                         .src_ip = src_ip,
                         .dst_ip = dst_ip,
@@ -392,8 +392,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                 session.last_rx_ns = self.last_now_ns;
                 maybeBindTupleFromPacket(session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
-                if (session.tcp_state == .established and
-                    tcp.payload_len > 0 and
+                if (tcp.payload_len > 0 and
                     (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0 and
                     !session.tcp_ctrl.ts_enabled and
                     tcp.tsval == null and
@@ -476,25 +475,30 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
                     self.pool.free(buf);
                 }
 
-                const event_type_fast: EventType = if (tcp.payload_len > 0)
-                    .recv_ready
-                else if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0)
-                    .connected
-                else
-                    .recv_ready;
-
-                if (event_type_fast == .recv_ready and delivered_fast == 0) {
+                if (tcp.payload_len > 0) {
+                    if (delivered_fast == 0) {
+                        return;
+                    }
+                    try session_api.pushEvent(self, .{
+                        .typ = .recv_ready,
+                        .conn = conn,
+                        .listener = null,
+                        .l3_proto = l3_proto,
+                        .l4_proto = .tcp,
+                        .readable_bytes = delivered_fast,
+                    });
+                } else if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+                    try session_api.pushEvent(self, .{
+                        .typ = .connected,
+                        .conn = conn,
+                        .listener = null,
+                        .l3_proto = l3_proto,
+                        .l4_proto = .tcp,
+                        .readable_bytes = 0,
+                    });
+                } else {
                     return;
                 }
-
-                try session_api.pushEvent(self, .{
-                    .typ = event_type_fast,
-                    .conn = conn,
-                    .listener = null,
-                    .l3_proto = l3_proto,
-                    .l4_proto = .tcp,
-                    .readable_bytes = if (delivered_fast > 0) delivered_fast else tcp.payload_len,
-                });
                 if (self.cfg.debug_mode) self.perf_probe.tcp_state_path_ns += perfNowNs() - state_t0;
                 return;
             }

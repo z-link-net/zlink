@@ -367,6 +367,20 @@ const SessionRxOutcome = struct {
     event_type: ?EventType = null,
 };
 
+inline fn isAckOnlyEstablishedHotPath(session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    return session.tcp_state == .established and
+        has_ack and
+        !has_payload and
+        (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0 and
+        !session.tcp_ctrl.ts_enabled and
+        tcp.tsval == null and
+        !tcp.sack_permitted and
+        tcp.sack_blocks_len == 0 and
+        session.tcp_ctrl.rtx_list == null and
+        session.tcp_ctrl.snd_una == 0 and
+        session.tcp_ctrl.snd_nxt == 0;
+}
+
 fn processMatchedSession(
     self: anytype,
     session: *session_table_mod.Session,
@@ -391,6 +405,17 @@ fn processMatchedSession(
     session.tcp_ctrl.dst_mac = peer_mac;
     session.last_rx_ns = self.last_now_ns;
     maybeBindTupleFromPacket(session, family, src_ip, dst_ip, tcp.hdr.src_port);
+
+    if (isAckOnlyEstablishedHotPath(session, tcp, has_payload, has_ack)) {
+        session.tcp_ctrl.snd_wnd = if (session.tcp_ctrl.wscale_ok)
+            @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+        else
+            @as(u32, tcp.window);
+        self.pool.free(buf);
+        probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+        outcome.free_buf = false;
+        return outcome;
+    }
 
     if (shouldDropForPaws(session, tcp)) {
         self.pool.free(buf);
@@ -441,6 +466,7 @@ fn processMatchedSession(
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
         session.tcp_state = .established;
+        if (!has_payload) outcome.event_type = .connected;
     }
 
     if (prev_state == .fin_wait_1 and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
@@ -556,7 +582,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
     }
 
     const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
-    const result = try rx_impl.handleTcp(rx_ctx, l3_proto, src_ip, dst_ip, buf);
+    const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
 
     var matched_conn = result.matched_conn;
     if (matched_conn == null and family == .ipv4) {
@@ -661,7 +687,11 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
             }
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
             if (outcome.free_buf) self.pool.free(buf);
-            if (outcome.event_type) |event_type| {
+            const effective_event_type = outcome.event_type orelse switch (result.event_type) {
+                .closed, .reset => result.event_type,
+                else => null,
+            };
+            if (effective_event_type) |event_type| {
                 if (event_type == .recv_ready and outcome.delivered == 0) return;
                 try session_api.pushEvent(self, .{
                     .typ = event_type,

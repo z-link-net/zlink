@@ -122,20 +122,13 @@ pub fn handleUdp(
     };
 }
 
-/// 处理 TCP 帧（占位实现）
-/// 返回分类结果，由 engine.zig 推事件
-pub fn handleTcp(
+pub fn handleTcpParsed(
     ctx: RxCtx,
     l3_proto: EventL3Proto,
     src_ip: types.Ipv4Addr,
     dst_ip: types.Ipv4Addr,
-    buf: *buffer_mod.Buffer,
+    tcp: tcp_mod.TcpView,
 ) types.Error!TcpMatchResult {
-    const tcp = try tcp_mod.parse(buf);
-    logTcpRxDiag(
-        "tcp_rx flags=0x{x} src_port={d} dst_port={d} src_ip=0x{x} dst_ip=0x{x} payload={d}\n",
-        .{ tcp.flags, tcp.hdr.src_port, tcp.hdr.dst_port, src_ip, dst_ip, tcp.payload_len },
-    );
     const family: session_types.AddressFamily = switch (l3_proto) {
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
@@ -146,7 +139,6 @@ pub fn handleTcp(
     else
         ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
 
-    // RST → reset 事件
     if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
         return TcpMatchResult{
             .event_type = .reset,
@@ -156,9 +148,7 @@ pub fn handleTcp(
         };
     }
 
-    // FIN → closed 事件
     if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0) {
-        // Respond to FIN with ACK+FIN
         ctx.tx_meta.* = .{
             .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
             .payload_len = 0,
@@ -176,12 +166,8 @@ pub fn handleTcp(
         };
     }
 
-    // SYN（无 ACK）→ accept_ready 事件（查 listener）
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
-        logTcpRxDiag("tcp_rx syn branch dst_port={d} family={s}\n", .{ tcp.hdr.dst_port, @tagName(family) });
         if (ctx.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, family)) |listener_session| {
-            logTcpRxDiag("tcp_rx listener hit dst_port={d}\n", .{tcp.hdr.dst_port});
-            // Server responds to SYN with SYN-ACK
             ctx.tx_meta.* = .{
                 .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
                 .payload_len = 0,
@@ -198,12 +184,9 @@ pub fn handleTcp(
                 .payload_len = tcp.payload_len,
             };
         }
-        logTcpRxDiag("tcp_rx listener miss dst_port={d}\n", .{tcp.hdr.dst_port});
     }
 
-    // SYN-ACK → connected 事件
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
-        // Client responds to SYN-ACK with ACK
         ctx.tx_meta.* = .{
             .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
             .payload_len = 0,
@@ -221,7 +204,6 @@ pub fn handleTcp(
         };
     }
 
-    // ACK 或数据帧 → recv_ready 或 connected
     const event_type: EventType = if (tcp.payload_len > 0)
         .recv_ready
     else if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0)
@@ -235,6 +217,19 @@ pub fn handleTcp(
         .matched_listener = null,
         .payload_len = tcp.payload_len,
     };
+}
+
+/// 处理 TCP 帧（占位实现）
+/// 返回分类结果，由 engine.zig 推事件
+pub fn handleTcp(
+    ctx: RxCtx,
+    l3_proto: EventL3Proto,
+    src_ip: types.Ipv4Addr,
+    dst_ip: types.Ipv4Addr,
+    buf: *buffer_mod.Buffer,
+) types.Error!TcpMatchResult {
+    const tcp = try tcp_mod.parse(buf);
+    return handleTcpParsed(ctx, l3_proto, src_ip, dst_ip, tcp);
 }
 
 /// 处理 ICMPv6 帧（占位实现）

@@ -53,4 +53,10 @@ pub const SpscRing = struct {
         @atomicStore(u32, &self.tail, current_tail + 1, .release); // 屏障
         return pkt;
     }
+
+    pub fn depth(self: *const SpscRing) u32 {
+        const current_head = @atomicLoad(u32, &self.head, .acquire);
+        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
+        return current_head - current_tail;
+    }
 };

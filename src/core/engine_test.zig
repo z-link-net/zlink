@@ -1156,6 +1156,20 @@ test "engine sendTo returns NotFound on arp miss" {
     try testing.expectError(types.Error.NotFound, engine.sendTo(conn, 0xC0A80102, 53, "a"));
 }
 
+test "engine ensureRxRing uses configured default ring capacity" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.default_ring_capacity = 32;
+    cfg.tables.max_rx_frames_per_conn = 64;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const ring = try engine.ensureRxRing(1);
+    try testing.expectEqual(@as(u32, 32), ring.capacity);
+}
+
 test "engine tx ring applies backpressure when configured depth is full" {
     const testing = std.testing;
 
@@ -1174,6 +1188,30 @@ test "engine tx ring applies backpressure when configured depth is full" {
     try testing.expectError(types.Error.NoMem, engine.sendTo(conn, 0xC0A80102, 53, "b"));
 
     try testing.expectEqual(@as(u64, 1), engine.getStats().tx_dropped_queue_full);
+}
+
+test "engine stats expose queue, pool and lookup observability" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.debug_mode = true;
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+    _ = conn;
+
+    _ = engine.sessions.findUdpByLocalPort(5353);
+    _ = engine.sessions.findUdpByLocalPort(9);
+
+    const stats = engine.getStats();
+    try testing.expect(stats.listener_lookup_hits >= 1);
+    try testing.expect(stats.listener_lookup_misses >= 1);
+    try testing.expect(stats.max_listener_collision_chain >= 1);
+    try testing.expect(stats.pool_available_2048 > 0);
+    try testing.expect(stats.pool_available_512 > 0);
+    try testing.expect(stats.pool_available_256 > 0);
 }
 
 test "engine abort releases tcp rtx and ooo buffers" {

@@ -17,9 +17,9 @@ This document defines clear parameter boundaries in zlink so upper layers do not
 Source: [config.zig](file:///root/zlink/src/core/config.zig)
 
 - `MemoryConfig.*`
-  - `buffer_size`
-  - `max_buffers`
-  - `prealloc_buffers`
+  - `buffer_size` *(currently fixed to the built-in slab implementation; validated for semantic alignment, not dynamic pool shaping)*
+  - `max_buffers` *(currently fixed to the built-in slab implementation; validated for semantic alignment, not dynamic pool shaping)*
+  - `prealloc_buffers` *(currently fixed to the built-in slab implementation; validated for semantic alignment, not dynamic pool shaping)*
   - `packet_headroom`
 - `TableConfig.*`
   - `max_tcp_conn`
@@ -27,8 +27,8 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `max_listeners`
   - `max_pending_tx`
   - `max_ooo_bytes`
-  - `max_rx_frames_per_conn`
-  - `default_ring_capacity`
+  - `max_rx_frames_per_conn` *(logical per-connection upper bound for planning and validation)*
+  - `default_ring_capacity` *(actual RX ring allocation size; power-of-two and must not exceed `max_rx_frames_per_conn`)*
   - `max_arp_entries`
   - `max_ndp_entries`
   - `max_events`
@@ -189,4 +189,22 @@ for i in $(seq 1 "${RUNS}"); do
 done
 ```
 
-At service startup, map `ZLINK_PROFILE` to the corresponding `cfg` template (A/B/C). This keeps business logic unchanged while swapping tuning sets.
+## SYN Cookie and Hashing Boundary Notes
+
+- Session hash and listener hash seeds are randomized per process in non-test builds.
+- Test builds intentionally keep deterministic seeds to preserve repeatable unit/integration expectations.
+- The current SYN Cookie implementation is intentionally minimal:
+  - binds IPv4 4-tuple + time slot
+  - accepts the current slot and the immediately previous slot
+  - does **not** encode MSS / WSCALE / SACK negotiation state
+- Treat it as a lightweight anti-spoofing / anti-state-exhaustion guard, not as a full production-grade SYN Cookie compatibility layer.
+
+## Route Table Strategy Note
+
+- The current IPv4 route table uses a DXR-inspired 24-8 direct lookup layout.
+- This favors lookup speed, but keeps a large always-resident `dir24` table (~16 MiB before `dir8`).
+- Use the perf route lookup probes to compare small / medium / large route-set behavior before treating it as the universal default.
+- Recommended interpretation:
+  - small route sets: validate that memory residency is acceptable before enabling broadly
+  - medium route sets: current implementation is usually a good default if latency is prioritized
+  - large route sets: current implementation is the preferred fast-path baseline, but still needs cache-pressure validation in production-like runs

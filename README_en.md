@@ -104,6 +104,7 @@ if (engine.peekTx()) |_| {
 | [01_guide.md](docs/01_guide.md) | User guide |
 | [02_architecture.md](docs/02_architecture.md) | Architecture design |
 | [03_api.md](docs/03_api.md) | API reference |
+| [12_external_integration.md](docs/12_external_integration.md) | External integration guide |
 | [08_state-machines.md](docs/08_state-machines.md) | State machines |
 
 ## Project Structure

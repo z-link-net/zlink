@@ -17,11 +17,11 @@ const ACTUAL_POOL_MAX_BUFFER_SIZE: u16 = pool_mod.BUFFER_SIZE_2048;
 /// 内存配置
 /// Memory configuration
 pub const MemoryConfig = struct {
-    /// 缓冲区大小
+    /// 缓冲区大小（当前固定 slab 实现，仅允许等于真实 2048 slab 大小）
     buffer_size: u16 = ACTUAL_POOL_MAX_BUFFER_SIZE,
-    /// 最大缓冲区数量
+    /// 最大缓冲区数量（当前固定 slab 实现总量）
     max_buffers: u32 = ACTUAL_POOL_MAX_BUFFERS,
-    /// 初始预分配数量
+    /// 初始预分配数量（当前必须等于固定 slab 总量）
     prealloc_buffers: u32 = ACTUAL_POOL_MAX_BUFFERS,
     /// 包头预留空间（headroom）
     packet_headroom: u16 = 128,
@@ -40,9 +40,9 @@ pub const TableConfig = struct {
     max_pending_tx: u32 = 4096,
     /// 单连接最大乱序缓冲字节数
     max_ooo_bytes: u32 = 1 * 1024 * 1024,
-    /// 单连接最大 RX 队列缓冲帧数
+    /// 单连接最大 RX 队列缓冲帧数（逻辑上限，用于上层容量规划）
     max_rx_frames_per_conn: u32 = 1024,
-    /// 连接 RX Ring 默认容量（当连接未显式设置时）
+    /// 连接 RX Ring 默认容量（当前真实驱动 RX ring 分配，必须为 2 的幂）
     default_ring_capacity: u32 = 1024,
     /// 最大 ARP 缓存条目数
     max_arp_entries: u32 = 1024,
@@ -153,9 +153,13 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
     if (cfg.tables.max_events > engine_helpers.MAX_PENDING_EVENTS) return types.Error.Invalid;
     if (cfg.tables.max_pending_tx == 0) return types.Error.Invalid;
+    if ((cfg.tables.max_pending_tx & (cfg.tables.max_pending_tx - 1)) != 0) return types.Error.Invalid;
     if (cfg.tables.max_ooo_bytes == 0) return types.Error.Invalid;
+    if (cfg.tables.max_rx_frames_per_conn == 0) return types.Error.Invalid;
+    if ((cfg.tables.max_rx_frames_per_conn & (cfg.tables.max_rx_frames_per_conn - 1)) != 0) return types.Error.Invalid;
     if (cfg.tables.default_ring_capacity == 0) return types.Error.Invalid;
     if ((cfg.tables.default_ring_capacity & (cfg.tables.default_ring_capacity - 1)) != 0) return types.Error.Invalid;
+    if (cfg.tables.default_ring_capacity > cfg.tables.max_rx_frames_per_conn) return types.Error.Invalid;
     if (cfg.timers.tcp_persist_interval_ms == 0) return types.Error.Invalid;
     if (cfg.tcp.tx_inline_payload_cap == 0) return types.Error.Invalid;
     if (cfg.tcp.tx_inline_payload_cap > 1500) return types.Error.Invalid;
@@ -168,18 +172,18 @@ pub fn validate(cfg: *const Config) types.Error!void {
 /// 计算所需内存大小
 /// Calculate required memory size
 pub fn calculateMemorySize(cfg: *const Config) u64 {
-    _ = cfg;
     const buffer_mem = @as(u64, pool_mod.BUFFER_SIZE_2048) * @as(u64, pool_mod.POOL_SIZE_2048) +
         @as(u64, pool_mod.BUFFER_SIZE_512) * @as(u64, pool_mod.POOL_SIZE_512) +
         @as(u64, pool_mod.BUFFER_SIZE_256) * @as(u64, pool_mod.POOL_SIZE_256);
-    const tcp_mem = @as(u64, session_table_mod.MAX_SESSIONS) * 1024;
-    const udp_mem = @as(u64, session_table_mod.MAX_SESSIONS) * 512;
-    const listener_mem = @as(u64, 1024) * 128;
-    const arp_mem = @as(u64, 1024) * 64;
-    const ndp_mem = @as(u64, 1024) * 96;
-    const event_mem = @as(u64, engine_helpers.MAX_PENDING_EVENTS) * 64;
+    const session_mem = @as(u64, session_table_mod.MAX_SESSIONS) * 1024;
+    const listener_mem = @as(u64, cfg.tables.max_listeners) * 128;
+    const arp_mem = @as(u64, cfg.tables.max_arp_entries) * 64;
+    const ndp_mem = @as(u64, cfg.tables.max_ndp_entries) * 96;
+    const event_mem = @as(u64, cfg.tables.max_events) * 64;
+    const rx_ring_mem = @as(u64, cfg.tables.max_tcp_conn) * @as(u64, cfg.tables.default_ring_capacity) * @sizeOf(?*u8);
+    const tx_ring_mem = @as(u64, cfg.tables.max_pending_tx) * @sizeOf(?*u8);
 
-    return buffer_mem + tcp_mem + udp_mem + listener_mem + arp_mem + ndp_mem + event_mem + 1048576;
+    return buffer_mem + session_mem + listener_mem + arp_mem + ndp_mem + event_mem + rx_ring_mem + tx_ring_mem + 1048576;
 }
 
 test "config validation" {
@@ -204,6 +208,10 @@ test "config validation" {
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();
+    cfg.tables.max_pending_tx = 3;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
     cfg.tables.max_ooo_bytes = 0;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
@@ -213,6 +221,15 @@ test "config validation" {
 
     cfg = defaultConfig();
     cfg.tables.default_ring_capacity = 1000;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.max_rx_frames_per_conn = 1000;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.tables.default_ring_capacity = 2048;
+    cfg.tables.max_rx_frames_per_conn = 1024;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();

@@ -10,7 +10,6 @@
 /// - 包头预留空间
 /// - TX 内联负载上限
 /// - TCP Persist 间隔计算
-const std = @import("std");
 const config_mod = @import("config.zig");
 
 pub const Config = config_mod.Config;
@@ -26,11 +25,7 @@ pub fn eventCapacity(cfg: Config) usize {
 /// 计算 TX Ring 容量（必须是 2 的幂）
 /// Calculate TX ring capacity (must be power of 2)
 pub fn ringCapacity(cfg: Config) u32 {
-    const v: u32 = cfg.tables.default_ring_capacity;
-    if (std.math.isPowerOfTwo(v)) return v;
-    var p: u32 = 1;
-    while (p < v) : (p <<= 1) {}
-    return p;
+    return cfg.tables.max_pending_tx;
 }
 
 /// 获取包头预留空间

@@ -157,7 +157,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         } else {
                             const l3_proto = sessionL3Proto(session);
 
-                            var probe_buf = self.pool.alloc(0, 0) catch return types.Error.NoMem;
+                            var probe_buf = self.pool.alloc(0, 0) catch {
+                                self.stats.pool_alloc_failures += 1;
+                                return types.Error.NoMem;
+                            };
                             probe_buf.data_off = helpers.packetHeadroom(self.cfg);
 
                             try tcp_mod.write(probe_buf, .{
@@ -253,7 +256,10 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
     const payload_len = data_buf.data_len;
     const frame_len = header_len + payload_len;
 
-    var hdr_buf = self.pool.alloc(0, header_len) catch return types.Error.NoMem;
+    var hdr_buf = self.pool.alloc(0, header_len) catch {
+        self.stats.pool_alloc_failures += 1;
+        return types.Error.NoMem;
+    };
     errdefer self.pool.free(hdr_buf);
 
     const meta = TxFrameMeta{
@@ -319,7 +325,10 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         const allowed = self.cc.cwnd(self.cc.ctx);
         if (chunk_size > allowed) return types.Error.WouldBlock;
 
-        const data_pkt = self.pool.alloc(0, @intCast(chunk_size)) catch return types.Error.NoMem;
+        const data_pkt = self.pool.alloc(0, @intCast(chunk_size)) catch {
+            self.stats.pool_alloc_failures += 1;
+            return types.Error.NoMem;
+        };
         errdefer self.pool.free(data_pkt);
 
         data_pkt.data_off = helpers.packetHeadroom(self.cfg);
@@ -437,7 +446,10 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
     const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
     defer self.allocator.free(entry.data);
 
-    const pkt = self.pool.alloc(0, @intCast(entry.data.len)) catch return types.Error.NoMem;
+    const pkt = self.pool.alloc(0, @intCast(entry.data.len)) catch {
+        self.stats.pool_alloc_failures += 1;
+        return types.Error.NoMem;
+    };
     errdefer self.pool.free(pkt);
     pkt.data_off = helpers.packetHeadroom(self.cfg);
     if (entry.data.len > pkt.buf_len - pkt.data_off) return types.Error.NoMem;
@@ -590,7 +602,10 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 }
 
 pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
-    const buf = try self.pool.alloc(0, 0);
+    const buf = self.pool.alloc(0, 0) catch {
+        self.stats.pool_alloc_failures += 1;
+        return types.Error.NoMem;
+    };
     errdefer self.pool.free(buf);
 
     const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);

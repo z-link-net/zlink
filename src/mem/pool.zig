@@ -219,6 +219,18 @@ pub const Pool = struct {
     pub fn available(self: *const Pool) u32 {
         return self.slab_2048.available();
     }
+
+    pub fn available2048(self: *const Pool) u32 {
+        return self.slab_2048.available();
+    }
+
+    pub fn available512(self: *const Pool) u32 {
+        return self.slab_512.available();
+    }
+
+    pub fn available256(self: *const Pool) u32 {
+        return self.slab_256.available();
+    }
 };
 
 test "pool alloc and free" {

@@ -30,6 +30,13 @@ const tcp_mod = @import("../l4/tcp/tcp.zig");
 const icmpv6_mod = @import("../l3/icmpv6.zig");
 const event_mod = @import("event.zig");
 const session_types = @import("../session/types.zig");
+var tcp_rx_diag_budget: usize = 256;
+
+fn logTcpRxDiag(comptime fmt: []const u8, args: anytype) void {
+    _ = fmt;
+    _ = args;
+    _ = &tcp_rx_diag_budget;
+}
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
@@ -125,6 +132,10 @@ pub fn handleTcp(
     buf: *buffer_mod.Buffer,
 ) types.Error!TcpMatchResult {
     const tcp = try tcp_mod.parse(buf);
+    logTcpRxDiag(
+        "tcp_rx flags=0x{x} src_port={d} dst_port={d} src_ip=0x{x} dst_ip=0x{x} payload={d}\n",
+        .{ tcp.flags, tcp.hdr.src_port, tcp.hdr.dst_port, src_ip, dst_ip, tcp.payload_len },
+    );
     const family: session_types.AddressFamily = switch (l3_proto) {
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
@@ -167,7 +178,9 @@ pub fn handleTcp(
 
     // SYN（无 ACK）→ accept_ready 事件（查 listener）
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
+        logTcpRxDiag("tcp_rx syn branch dst_port={d} family={s}\n", .{ tcp.hdr.dst_port, @tagName(family) });
         if (ctx.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, family)) |listener_session| {
+            logTcpRxDiag("tcp_rx listener hit dst_port={d}\n", .{tcp.hdr.dst_port});
             // Server responds to SYN with SYN-ACK
             ctx.tx_meta.* = .{
                 .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
@@ -185,6 +198,7 @@ pub fn handleTcp(
                 .payload_len = tcp.payload_len,
             };
         }
+        logTcpRxDiag("tcp_rx listener miss dst_port={d}\n", .{tcp.hdr.dst_port});
     }
 
     // SYN-ACK → connected 事件

@@ -49,6 +49,14 @@ const timer_mod = @import("../timer/timer.zig");
 const traits_mod = @import("traits.zig");
 const session_table_mod = @import("../session/table.zig");
 const deliver_mod = @import("../session/deliver.zig");
+
+var rx_diag_budget: usize = 512;
+
+fn logRxDiag(comptime fmt: []const u8, args: anytype) void {
+    _ = fmt;
+    _ = args;
+    _ = &rx_diag_budget;
+}
 const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
@@ -161,6 +169,7 @@ pub const Engine = struct {
         try config_mod.validate(&cfg);
         var sessions = try SessionTable.init(allocator);
         errdefer sessions.deinit();
+        sessions.setLookupStatsEnabled(cfg.debug_mode);
 
         var timer = try Timer.init(allocator);
         errdefer timer.deinit();
@@ -238,6 +247,20 @@ pub const Engine = struct {
         return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
     }
 
+    inline fn probeEnabled() bool {
+        return builtin.mode == .Debug;
+    }
+
+    inline fn probeNow(debug_mode: bool) u64 {
+        return if (probeEnabled() and debug_mode) perfNowNs() else 0;
+    }
+
+    inline fn probeAdd(debug_mode: bool, bucket: *u64, started_ns: u64) void {
+        if (probeEnabled() and debug_mode) {
+            bucket.* += perfNowNs() - started_ns;
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════════════
     // MARK: - RX 路径（接收 / 帧解析 / 会话分发）
     // 实现逻辑在 engine_rx.zig；本节仅为薄包装 + 事件推送
@@ -281,7 +304,8 @@ pub const Engine = struct {
 
     /// 批量处理帧（向量化处理语义）
     fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf) types.Error!void {
-        const batch_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+        const debug_mode = self.cfg.debug_mode;
+        const batch_t0 = probeNow(debug_mode);
         // 第一阶段：预取 L2 首部
         for (frames) |pkt| {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
@@ -294,39 +318,34 @@ pub const Engine = struct {
                 self.stats.dropped_frames += 1;
             };
         }
-        if (self.cfg.debug_mode) {
-            self.perf_probe.process_frame_batch_ns += perfNowNs() - batch_t0;
-        }
+        probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
 
     /// 处理单帧（内部）
     fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
-        const frame_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
-        defer {
-            if (self.cfg.debug_mode) {
-                self.perf_probe.process_frame_ns += perfNowNs() - frame_t0;
-            }
-        }
+        const debug_mode = self.cfg.debug_mode;
+        const frame_t0 = probeNow(debug_mode);
+        defer probeAdd(debug_mode, &self.perf_probe.process_frame_ns, frame_t0);
         self.stats.rx_frames += 1;
-        self.perf_probe.packets += 1;
+        if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
 
-        const l2_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+        const l2_t0 = probeNow(debug_mode);
         const eth_view = ethernet.parse(l2_buf) catch |err| {
             self.pool.free(l2_buf);
             return err;
         };
-        if (self.cfg.debug_mode) self.perf_probe.l2_parse_ns += perfNowNs() - l2_t0;
+        probeAdd(debug_mode, &self.perf_probe.l2_parse_ns, l2_t0);
         l2_buf.data_off += eth_view.payload_offset;
         l2_buf.data_len = eth_view.payload_len;
 
         switch (eth_view.hdr.ether_type) {
             ethernet.ETHER_TYPE_IPV4 => {
-                const l3_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+                const l3_t0 = probeNow(debug_mode);
                 const ip4 = ipv4_mod.parse(l2_buf) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
-                if (self.cfg.debug_mode) self.perf_probe.l3_parse_ns += perfNowNs() - l3_t0;
+                probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
 
                 // 分片包过滤
                 if (ipv4_mod.isFragmented(&ip4.hdr)) {
@@ -348,13 +367,12 @@ pub const Engine = struct {
                         return self.handleUdpRx(.ipv4, l2_buf);
                     },
                     @intFromEnum(types.Proto.tcp) => {
-                        const tcp_dispatch_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
-                        defer {
-                            if (self.cfg.debug_mode) {
-                                self.perf_probe.tcp_dispatch_ns += perfNowNs() - tcp_dispatch_t0;
-                            }
-                        }
-                        return self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf);
+                        const tcp_dispatch_t0 = probeNow(debug_mode);
+                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf) catch |err| {
+                            return err;
+                        };
+                        return;
                     },
                     1 => {
                         return self.handleIcmpv4Rx(l2_buf, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src);
@@ -372,12 +390,12 @@ pub const Engine = struct {
                 }
             },
             ethernet.ETHER_TYPE_IPV6 => {
-                const l3_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
+                const l3_t0 = probeNow(debug_mode);
                 const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
-                if (self.cfg.debug_mode) self.perf_probe.l3_parse_ns += perfNowNs() - l3_t0;
+                probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
                 l2_buf.data_off += ip6.payload_offset;
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
@@ -389,12 +407,8 @@ pub const Engine = struct {
                         return self.handleUdpRx(.ipv6, l2_buf);
                     },
                     ipv6_mod.IPV6_NEXT_TCP => {
-                        const tcp_dispatch_t0 = if (self.cfg.debug_mode) perfNowNs() else 0;
-                        defer {
-                            if (self.cfg.debug_mode) {
-                                self.perf_probe.tcp_dispatch_ns += perfNowNs() - tcp_dispatch_t0;
-                            }
-                        }
+                        const tcp_dispatch_t0 = probeNow(debug_mode);
+                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
                         return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf);
                     },
                     ipv6_mod.IPV6_NEXT_ICMPV6 => {
@@ -419,7 +433,6 @@ pub const Engine = struct {
                     .l3_proto = .arp,
                     .readable_bytes = eth_view.payload_len,
                 });
-                if (self.cfg.debug_mode) self.perf_probe.process_frame_ns += perfNowNs() - frame_t0;
                 return;
             },
             else => {
@@ -742,9 +755,15 @@ pub const Engine = struct {
     pub fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
         if (slot >= self.rx_rings.len) return types.Error.NotFound;
         if (self.rx_rings[slot]) |ring| return ring;
-        const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch return types.Error.NoMem;
+        const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch {
+            self.stats.rx_ring_alloc_failures += 1;
+            return types.Error.NoMem;
+        };
         errdefer self.allocator.destroy(ring_ptr);
-        ring_ptr.* = try spsc_ring_mod.SpscRing.init(self.allocator, self.cfg.tables.max_rx_frames_per_conn);
+        ring_ptr.* = spsc_ring_mod.SpscRing.init(self.allocator, self.cfg.tables.default_ring_capacity) catch |err| {
+            self.stats.rx_ring_alloc_failures += 1;
+            return err;
+        };
         self.rx_rings[slot] = ring_ptr;
         return ring_ptr;
     }

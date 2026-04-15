@@ -103,6 +103,7 @@ if (engine.peekTx()) |_| {
 | [01_guide.md](docs/01_guide.md) | 使用指南 |
 | [02_architecture.md](docs/02_architecture.md) | 架构设计 |
 | [03_api.md](docs/03_api.md) | API 参考 |
+| [12_external_integration.md](docs/12_external_integration.md) | 外部接入指南 |
 | [08_state-machines.md](docs/08_state-machines.md) | 状态机 |
 
 ## 项目结构

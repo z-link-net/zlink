@@ -97,7 +97,24 @@ pub fn build(b: *std.Build) void {
     const perf_release_step = b.step("test-perf-release", "Run performance tests in ReleaseFast without listen runner");
     perf_release_step.dependOn(&perf_release_cmd.step);
 
+    const fuzz_smoke_root = b.createModule(.{
+        .root_source_file = b.path("tests/fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    fuzz_smoke_root.addImport("zlink", zlink_mod);
+
+    const fuzz_smoke_tests = b.addTest(.{
+        .root_module = fuzz_smoke_root,
+    });
+
+    const run_fuzz_smoke_tests = b.addRunArtifact(fuzz_smoke_tests);
+
+    const fuzz_smoke_step = b.step("test-fuzz-smoke", "Run short fuzz smoke coverage tests");
+    fuzz_smoke_step.dependOn(&run_fuzz_smoke_tests.step);
+
     const all_tests_step = b.step("test-all", "Run correctness and integration tests");
     all_tests_step.dependOn(&run_lib_tests.step);
     all_tests_step.dependOn(&run_integration_tests.step);
+    all_tests_step.dependOn(&run_fuzz_smoke_tests.step);
 }

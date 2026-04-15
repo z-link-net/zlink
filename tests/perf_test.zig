@@ -345,6 +345,47 @@ test "perf: session table lookup by socket id" {
     try std.testing.expect(iterations > 0);
 }
 
+fn runRouteLookupBenchmark(name: []const u8, route_count: usize, iterations: u64) !void {
+    var rt = try zlink.route.RouteTable.init(std.testing.allocator);
+    defer rt.deinit();
+
+    var i: usize = 0;
+    while (i < route_count) : (i += 1) {
+        const prefix: u32 = 0x0A000000 + (@as(u32, @intCast(i)) << 8);
+        try rt.addRoute(prefix, 24, 0, 0, @intCast(i));
+    }
+
+    const timer = PerfTimer.begin();
+    var j: u64 = 0;
+    while (j < iterations) : (j += 1) {
+        const ip = 0x0A000001 + (@as(u32, @intCast(j % @as(u64, @intCast(route_count)))) << 8);
+        _ = rt.lookup(ip);
+    }
+    const total_ns = timer.elapsedNs();
+    const avg_ns = total_ns / iterations;
+
+    std.debug.print(
+        \\[perf] {s}
+        \\  routes     : {d}
+        \\  iterations : {d}
+        \\  avg_ns     : {d} ns/op
+        \\  note: 24-8 route table cache-pressure trend reference
+        \\
+    , .{ name, route_count, iterations, avg_ns });
+}
+
+test "perf: route table lookup small" {
+    try runRouteLookupBenchmark("RouteTable lookup (small)", 16, 500_000);
+}
+
+test "perf: route table lookup medium" {
+    try runRouteLookupBenchmark("RouteTable lookup (medium)", 512, 500_000);
+}
+
+test "perf: route table lookup large" {
+    try runRouteLookupBenchmark("RouteTable lookup (large)", 4096, 500_000);
+}
+
 // ─── 内存拷贝基准（参照基线） ──────────────────────────────────────────────────
 
 test "perf: memcpy 64 bytes baseline" {

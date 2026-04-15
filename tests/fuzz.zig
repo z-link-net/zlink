@@ -5,6 +5,92 @@ var engine_instance: ?*zlink.Engine = null;
 var fuzzer_allocator_state: std.heap.GeneralPurposeAllocator(.{}) = undefined;
 var tick_counter: u64 = 0;
 
+fn initFuzzEngine(allocator: std.mem.Allocator) !zlink.Engine {
+    var cfg = zlink.defaultConfig();
+    cfg.debug_mode = false;
+    var engine = try zlink.Engine.init(allocator, cfg);
+    _ = engine.listen(80) catch {};
+    _ = engine.connect(0xC0A80102, 443) catch {};
+    _ = engine.openUdp(53) catch {};
+    return engine;
+}
+
+fn ingestOne(engine: *zlink.Engine, bytes: []const u8, now_ns: u64) void {
+    if (bytes.len < 14 or bytes.len > 1514) return;
+    if (engine.pool.alloc(0, 0)) |pkt| {
+        zlink.buffer.copyFrom(pkt, bytes) catch {
+            engine.pool.free(pkt);
+            return;
+        };
+        pkt.data_off = 0;
+        pkt.data_len = @intCast(bytes.len);
+        var frames = [_]*zlink.buffer.PacketBuf{pkt};
+        engine.ingestBatch(frames[0..1], now_ns);
+    } else |_| {}
+}
+
+fn driveApiMutation(engine: *zlink.Engine, data: []const u8) void {
+    if (data.len == 0) return;
+    const selector = data[0] % 6;
+    switch (selector) {
+        0 => {
+            _ = engine.pollEvent();
+        },
+        1 => {
+            var out: [1500]u8 = undefined;
+            _ = engine.writeNextTx(out[0..]) catch {};
+        },
+        2 => {
+            const slot: u32 = if (data.len > 1) @as(u32, data[1]) % 1024 else 0;
+            const conn = zlink.ConnHandle{ .slot = slot, .generation = 1 };
+            engine.abort(conn) catch {};
+        },
+        3 => {
+            const slot: u32 = if (data.len > 1) @as(u32, data[1]) % 1024 else 0;
+            const conn = zlink.ConnHandle{ .slot = slot, .generation = 1 };
+            const payload = if (data.len > 2) data[2..] else data;
+            _ = engine.send(conn, payload) catch {};
+        },
+        4 => {
+            const slot: u32 = if (data.len > 1) @as(u32, data[1]) % 1024 else 0;
+            const conn = zlink.ConnHandle{ .slot = slot, .generation = 1 };
+            _ = engine.sendTo(conn, 0xC0A80102, 9999, if (data.len > 2) data[2..] else data) catch {};
+        },
+        5 => {
+            engine.advance(tick_counter) catch {};
+        },
+        else => {},
+    }
+}
+
+fn fuzzOneSequence(engine: *zlink.Engine, data: []const u8) void {
+    if (data.len == 0) return;
+
+    var cursor: usize = 0;
+    const sequence_count = @min(@as(usize, 4), @as(usize, data[0] % 4) + 1);
+    cursor += 1;
+
+    var i: usize = 0;
+    while (i < sequence_count and cursor < data.len) : (i += 1) {
+        tick_counter +|= 1_000_000;
+        engine.advance(tick_counter) catch {};
+
+        const remaining = data.len - cursor;
+        const desired = if (remaining > 0) @as(usize, data[cursor] % 96) + 14 else 14;
+        const frame_len = @min(remaining, desired);
+        if (frame_len >= 14) {
+            ingestOne(engine, data[cursor .. cursor + frame_len], tick_counter);
+            cursor += frame_len;
+        }
+
+        if (cursor < data.len) {
+            const api_end = @min(data.len, cursor + @as(usize, (data[cursor] % 16) + 1));
+            driveApiMutation(engine, data[cursor..api_end]);
+            cursor = api_end;
+        }
+    }
+}
+
 // libFuzzer 初始化回调
 export fn LLVMFuzzerInitialize(argc: *c_int, argv: ***u8) c_int {
     _ = argc;
@@ -12,68 +98,34 @@ export fn LLVMFuzzerInitialize(argc: *c_int, argv: ***u8) c_int {
     fuzzer_allocator_state = std.heap.GeneralPurposeAllocator(.{}){};
     const allocator = fuzzer_allocator_state.allocator();
 
-    // 分配并初始化全局的 engine
-    engine_instance = zlink.Engine.init(allocator, zlink.defaultConfig()) catch return -1;
-
-    // 初始化一些基础状态以增加覆盖率
-    if (engine_instance) |engine| {
-        _ = engine.listen(80) catch {};
-        _ = engine.connect(0xC0A80102, 443) catch {}; // SYN_SENT 状态
-        _ = engine.openUdp(53) catch {};
-    }
-
+    engine_instance = allocator.create(zlink.Engine) catch return -1;
+    engine_instance.?.* = initFuzzEngine(allocator) catch return -1;
     return 0;
 }
 
 // 核心 Fuzz 循环
 export fn LLVMFuzzerTestOneInput(data: [*]const u8, size: usize) c_int {
-    if (size < 14 or size > 1514) return 0; // 限制在以太网帧大小范围内
-
+    if (size == 0) return 0;
     if (engine_instance) |engine| {
-        // 推进时间 (模拟真实网络环境中的乱序和定时器触发)
-        tick_counter +|= 1_000_000; // 1ms
-        engine.advance(tick_counter) catch {};
+        fuzzOneSequence(engine, data[0..size]);
+    }
+    return 0;
+}
 
-        // 使用 engine_instance 自带的 pool 分配 packetBuf
-        if (engine.pool.alloc(0, 0)) |pkt| {
-            defer engine.pool.free(pkt);
+test "fuzz smoke: multi-packet and api sequence" {
+    const testing = std.testing;
+    var engine = try initFuzzEngine(testing.allocator);
+    defer engine.deinit();
 
-            zlink.buffer.copyFrom(pkt, data[0..size]) catch return 0;
-            pkt.data_off = 0;
-            pkt.data_len = @intCast(size);
+    const corpus = [_][]const u8{
+        &[_]u8{ 1, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5 },
+        &[_]u8{ 3, 60, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x08, 0x00, 0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 168, 1, 1, 192, 168, 1, 2, 0, 80, 0, 53, 0, 0, 0, 1, 0, 0, 0, 0, 80, 2, 0xff, 0xff, 0, 0, 0, 0, 2, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+        &[_]u8{ 4, 32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, 99, 88, 77, 66, 55, 44, 33, 22, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+    };
 
-            var frames = [_]*zlink.buffer.PacketBuf{pkt};
-
-            // 注入畸形数据
-            engine.ingestBatch(frames[0..1], tick_counter);
-        } else |err| {
-            _ = err;
-            // OOM
-        }
-
-        // 随机调用一些 API 序列以验证状态机鲁棒性
-        if (size > 14) {
-            const api_selector = data[14] % 4;
-            switch (api_selector) {
-                0 => {
-                    _ = engine.pollEvent();
-                },
-                1 => {
-                    var out: [1500]u8 = undefined;
-                    _ = engine.writeNextTx(out[0..]) catch {};
-                },
-                2 => {
-                    const conn = zlink.ConnHandle{ .slot = data[15] % 1024, .generation = 1 };
-                    engine.abort(conn) catch {};
-                },
-                3 => {
-                    const conn = zlink.ConnHandle{ .slot = data[15] % 1024, .generation = 1 };
-                    _ = engine.send(conn, data[16..size]) catch {};
-                },
-                else => {},
-            }
-        }
+    for (corpus) |sample| {
+        fuzzOneSequence(&engine, sample);
     }
 
-    return 0; // 如果代码有越界或 alignCast 错误，Fuzzer 会直接捕获 Panic
+    try testing.expect(engine.getStats().rx_frames >= 0);
 }

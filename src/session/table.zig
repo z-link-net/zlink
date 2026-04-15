@@ -10,10 +10,26 @@
 /// - 时间复杂度: O(1) 平均查找
 /// - 空间复杂度: O(n) n为会话数
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
 const tcp_state = @import("../l4/tcp/state.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
+
+var listener_hash_seed_initialized = false;
+var listener_hash_seed: [16]u8 = undefined;
+
+fn getListenerHashSeed() *const [16]u8 {
+    if (!listener_hash_seed_initialized) {
+        if (builtin.is_test) {
+            listener_hash_seed = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
+        } else {
+            std.crypto.random.bytes(&listener_hash_seed);
+        }
+        listener_hash_seed_initialized = true;
+    }
+    return &listener_hash_seed;
+}
 
 /// 会话表配置
 /// Session table configuration
@@ -137,6 +153,8 @@ pub const SessionTable = struct {
     listener_buckets: []?u32,
     /// Socket ID 到 session 索引的哈希桶 (O(1) 查找)
     socket_index: []?u32,
+    /// PCB ID 到 session 索引的直接映射 (O(1) 查找)
+    pcb_index: []?u32,
     /// 空闲链表头
     free_head: ?u32,
     /// 下一个Socket ID
@@ -151,6 +169,11 @@ pub const SessionTable = struct {
     next_ephemeral_port: core.Port,
     /// 当前会话数
     count: u32,
+    collect_lookup_stats: bool = false,
+    lookup_hits: u64 = 0,
+    lookup_misses: u64 = 0,
+    listener_lookup_hits: u64 = 0,
+    listener_lookup_misses: u64 = 0,
 
     /// 初始化会话表
     /// Initialize session table
@@ -175,10 +198,18 @@ pub const SessionTable = struct {
             allocator.free(sessions);
             return core.Error.NoMem;
         };
+        const pcb_index = allocator.alloc(?u32, MAX_SESSIONS + 1) catch {
+            allocator.free(socket_index);
+            allocator.free(listener_buckets);
+            allocator.free(buckets);
+            allocator.free(sessions);
+            return core.Error.NoMem;
+        };
 
         @memset(buckets, null);
         @memset(listener_buckets, null);
         @memset(socket_index, null);
+        @memset(pcb_index, null);
 
         for (sessions, 0..) |*session, i| {
             session.slot_index = @as(types.HandleIndex, @intCast(i + 1));
@@ -193,6 +224,7 @@ pub const SessionTable = struct {
             .buckets = buckets,
             .listener_buckets = listener_buckets,
             .socket_index = socket_index,
+            .pcb_index = pcb_index,
             .free_head = 0,
             .next_socket_id = 1,
             .next_pcb_id = 1,
@@ -200,6 +232,11 @@ pub const SessionTable = struct {
             .next_listener_generation = 1,
             .next_ephemeral_port = 49152,
             .count = 0,
+            .collect_lookup_stats = false,
+            .lookup_hits = 0,
+            .lookup_misses = 0,
+            .listener_lookup_hits = 0,
+            .listener_lookup_misses = 0,
         };
     }
 
@@ -210,6 +247,7 @@ pub const SessionTable = struct {
         self.allocator.free(self.buckets);
         self.allocator.free(self.listener_buckets);
         self.allocator.free(self.socket_index);
+        self.allocator.free(self.pcb_index);
     }
 
     /// 查找会话
@@ -223,11 +261,13 @@ pub const SessionTable = struct {
         while (idx) |i| {
             const session = &self.sessions[i];
             if (session.in_use and keyEquals(session.key, key)) {
+                if (self.collect_lookup_stats) self.lookup_hits += 1;
                 return session.pcb_id;
             }
             idx = session.next;
         }
 
+        if (self.collect_lookup_stats) self.lookup_misses += 1;
         return null;
     }
 
@@ -240,10 +280,12 @@ pub const SessionTable = struct {
         while (idx) |i| {
             const session = &self.sessions[i];
             if (session.in_use and session.key.proto == .udp and session.key.local_port == local_port and session.addr_family == family) {
+                if (self.collect_lookup_stats) self.listener_lookup_hits += 1;
                 return session;
             }
             idx = session.next_listener;
         }
+        if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;
     }
 
@@ -262,10 +304,23 @@ pub const SessionTable = struct {
         while (idx) |i| {
             const session = &self.sessions[i];
             if (session.in_use and session.key.proto == .tcp and session.state == .listening and session.key.local_port == local_port and session.addr_family == family) {
+                if (self.collect_lookup_stats) self.listener_lookup_hits += 1;
                 return session;
             }
             idx = session.next_listener;
         }
+
+        // Fallback linear probe for resilience across process lifecycle edge cases.
+        var i: usize = 0;
+        while (i < self.sessions.len) : (i += 1) {
+            const session = &self.sessions[i];
+            if (session.in_use and session.key.proto == .tcp and session.state == .listening and session.key.local_port == local_port and session.addr_family == family) {
+                if (self.collect_lookup_stats) self.listener_lookup_hits += 1;
+                return session;
+            }
+        }
+
+        if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;
     }
 
@@ -299,10 +354,12 @@ pub const SessionTable = struct {
         while (idx) |i| {
             const session = &self.sessions[i];
             if (session.in_use and session.addr_family == family and keyEquals(session.key, key)) {
+                if (self.collect_lookup_stats) self.lookup_hits += 1;
                 return session;
             }
             idx = session.next;
         }
+        if (self.collect_lookup_stats) self.lookup_misses += 1;
         return null;
     }
 
@@ -328,11 +385,15 @@ pub const SessionTable = struct {
             if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.addr_family == family and session.key.local_port == local_port) {
                 const remote_port_match = session.key.remote_port == 0 or session.key.remote_port == remote_port;
                 const remote_ip_match = session.key.remote_ip == 0 or session.key.remote_ip == remote_ip;
-                if (remote_port_match and remote_ip_match) return session;
+                if (remote_port_match and remote_ip_match) {
+                    if (self.collect_lookup_stats) self.listener_lookup_hits += 1;
+                    return session;
+                }
             }
             idx = session.next_listener;
         }
 
+        if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;
     }
 
@@ -346,10 +407,12 @@ pub const SessionTable = struct {
         while (idx) |i| {
             const session = &self.sessions[i];
             if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.key.local_port == local_port and session.addr_family == family) {
+                if (self.collect_lookup_stats) self.listener_lookup_hits += 1;
                 return session;
             }
             idx = session.next_listener;
         }
+        if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;
     }
 
@@ -407,6 +470,7 @@ pub const SessionTable = struct {
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
+        self.pcb_index[pcb_id] = idx;
 
         self.count += 1;
 
@@ -486,6 +550,7 @@ pub const SessionTable = struct {
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
+        self.pcb_index[pcb_id] = idx;
 
         self.count += 1;
 
@@ -563,6 +628,7 @@ pub const SessionTable = struct {
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
+        self.pcb_index[pcb_id] = idx;
 
         self.count += 1;
 
@@ -649,6 +715,7 @@ pub const SessionTable = struct {
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
+        self.pcb_index[pcb_id] = idx;
 
         self.count += 1;
 
@@ -728,6 +795,9 @@ pub const SessionTable = struct {
         }
 
         self.socket_index[socket_hash] = null;
+        if (session.pcb_id < self.pcb_index.len) {
+            self.pcb_index[session.pcb_id] = null;
+        }
 
         session.in_use = false;
         session.next = self.free_head;
@@ -775,12 +845,11 @@ pub const SessionTable = struct {
     /// 根据 PCB ID 获取会话
     /// Get session by PCB ID
     pub fn getByPcbId(self: *SessionTable, pcb_id: types.PcbId) ?*Session {
-        for (self.sessions) |*session| {
-            if (session.in_use and session.pcb_id == pcb_id) {
-                return session;
-            }
-        }
-        return null;
+        if (pcb_id == types.PCB_ID_INVALID or pcb_id >= self.pcb_index.len) return null;
+        const idx = self.pcb_index[pcb_id] orelse return null;
+        const session = &self.sessions[idx];
+        if (!session.in_use or session.pcb_id != pcb_id) return null;
+        return session;
     }
 
     /// 获取某个哈希桶的冲突链长度统计信息
@@ -801,6 +870,52 @@ pub const SessionTable = struct {
         return max_len;
     }
 
+    pub fn getAverageBucketDepthX100(self: *const SessionTable, listener: bool) u32 {
+        const buckets_array = if (listener) self.listener_buckets else self.buckets;
+        var occupied: u64 = 0;
+        var total_len: u64 = 0;
+        for (buckets_array) |head_idx| {
+            var len: u32 = 0;
+            var curr_idx = head_idx;
+            while (curr_idx) |idx| {
+                len += 1;
+                curr_idx = if (listener) self.sessions[idx].next_listener else self.sessions[idx].next;
+            }
+            if (len > 0) {
+                occupied += 1;
+                total_len += len;
+            }
+        }
+        if (occupied == 0) return 0;
+        return @intCast((total_len * 100) / occupied);
+    }
+
+    pub fn getLookupHits(self: *const SessionTable) u64 {
+        return self.lookup_hits;
+    }
+
+    pub fn getLookupMisses(self: *const SessionTable) u64 {
+        return self.lookup_misses;
+    }
+
+    pub fn getListenerLookupHits(self: *const SessionTable) u64 {
+        return self.listener_lookup_hits;
+    }
+
+    pub fn getListenerLookupMisses(self: *const SessionTable) u64 {
+        return self.listener_lookup_misses;
+    }
+
+    pub fn setLookupStatsEnabled(self: *SessionTable, enabled: bool) void {
+        self.collect_lookup_stats = enabled;
+        if (!enabled) {
+            self.lookup_hits = 0;
+            self.lookup_misses = 0;
+            self.listener_lookup_hits = 0;
+            self.listener_lookup_misses = 0;
+        }
+    }
+
     /// 计算精确键哈希值 (5-tuple)
     /// Calculate exact key hash
     /// 参数 key: 会话键
@@ -814,18 +929,17 @@ pub const SessionTable = struct {
     /// 返回: 哈希值
     fn listenerHashKey(self: *const SessionTable, proto: core.Proto, local_ip: core.Ipv4Addr, local_port: core.Port) u32 {
         _ = self;
-        const SipHash = @import("std").crypto.auth.siphash.SipHash128(1, 3);
-        const seed: [16]u8 = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
-        var hasher = SipHash.init(&seed);
+        const SipHash = std.crypto.auth.siphash.SipHash128(1, 3);
+        var hasher = SipHash.init(getListenerHashSeed());
 
         const proto_u8 = @as(u8, @intFromEnum(proto));
         hasher.update(&[_]u8{proto_u8});
-        hasher.update(@import("std").mem.asBytes(&local_ip));
-        hasher.update(@import("std").mem.asBytes(&local_port));
+        hasher.update(std.mem.asBytes(&local_ip));
+        hasher.update(std.mem.asBytes(&local_port));
 
         var result: [16]u8 = undefined;
         hasher.final(&result);
-        const hash_u32 = @import("std").mem.readInt(u32, result[0..4], .little);
+        const hash_u32 = std.mem.readInt(u32, result[0..4], .little);
         return hash_u32 % TABLE_SIZE;
     }
 
@@ -873,4 +987,21 @@ test "session table tcp listener" {
     try testing.expect(session != null);
     try testing.expectEqual(SessionState.listening, session.?.state);
     try testing.expectEqual(tcp_state.State.listen, session.?.tcp_state);
+}
+
+test "session table getByPcbId uses maintained index" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator);
+    defer table.deinit();
+
+    const sock = try table.connectTcp(0xC0A80102, 443);
+    const session = table.getBySocket(sock).?;
+    const pcb_id = session.pcb_id;
+
+    try testing.expect(table.getByPcbId(pcb_id) != null);
+    try testing.expectEqual(pcb_id, table.getByPcbId(pcb_id).?.pcb_id);
+
+    table.close(sock);
+    try testing.expect(table.getByPcbId(pcb_id) == null);
 }

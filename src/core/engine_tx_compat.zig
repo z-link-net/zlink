@@ -51,5 +51,19 @@ pub fn writeNextTx(engine: anytype, out: []u8) types.Error!usize {
 }
 
 pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
-    return engine.stats;
+    var stats = engine.stats;
+    stats.session_lookup_hits = engine.sessions.getLookupHits();
+    stats.session_lookup_misses = engine.sessions.getLookupMisses();
+    stats.listener_lookup_hits = engine.sessions.getListenerLookupHits();
+    stats.listener_lookup_misses = engine.sessions.getListenerLookupMisses();
+    stats.max_exact_collision_chain = engine.sessions.getMaxCollisionChainLength(false);
+    stats.max_listener_collision_chain = engine.sessions.getMaxCollisionChainLength(true);
+    stats.avg_exact_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(false);
+    stats.avg_listener_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(true);
+    stats.tx_ring_depth = engine.tx_ring.depth();
+    stats.event_queue_depth = @intCast(engine.pending_event_count);
+    stats.pool_available_2048 = engine.pool.available2048();
+    stats.pool_available_512 = engine.pool.available512();
+    stats.pool_available_256 = engine.pool.available256();
+    return stats;
 }

@@ -19,3 +19,5 @@ jobs:
         run: zig build
       - name: Full Test
         run: zig build test-all
+      - name: Fuzz Smoke
+        run: zig build test-fuzz-smoke

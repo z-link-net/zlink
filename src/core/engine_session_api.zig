@@ -275,7 +275,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         .tx_ol_flags = data_buf.ol_flags,
     };
 
-    const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, &[_]u8{}, self.cfg, &self.arp_cache);
+    const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + data_buf.data_len], self.cfg, &self.arp_cache);
     hdr_buf.data_off = 0;
     hdr_buf.data_len = @intCast(written);
     hdr_buf.next = data_buf;
@@ -614,7 +614,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 }
 
 pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
-    const buf = self.pool.alloc(0, 0) catch {
+    const buf = self.pool.alloc(0, meta.frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };

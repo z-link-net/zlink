@@ -622,6 +622,25 @@ test "engine openUdp6 allocates ipv6 udp connection handle" {
     try testing.expect(conn.isValid());
 }
 
+test "engine send serializes tcp payload into tx frame" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    const sent = try engine.send(conn, "payload");
+    try testing.expectEqual(@as(usize, 7), sent);
+
+    var out: [1518]u8 = undefined;
+    const frame_len = try engine.writeNextTx(out[0..]);
+    try testing.expect(frame_len > 0);
+    try testing.expect(std.mem.indexOf(u8, out[0..frame_len], "payload") != null);
+}
+
 test "engine send creates pending tx metadata and send_ready event" {
     const testing = std.testing;
 
@@ -702,6 +721,24 @@ test "engine send rejects oversized udp payload before u16 cast" {
 
     try testing.expectError(types.Error.Invalid, engine.send(conn, oversized[0..]));
     try testing.expectError(types.Error.Invalid, engine.sendTo(conn, 0xC0A80102, 53, oversized[0..]));
+}
+
+test "engine sendTo supports medium udp payload serialization" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
+    const conn = try engine.openUdp(5353);
+    var payload: [512]u8 = [_]u8{'u'} ** 512;
+
+    const sent = try engine.sendTo(conn, 0xC0A80102, 53, payload[0..]);
+    try testing.expectEqual(@as(usize, 512), sent);
+
+    var out: [2048]u8 = undefined;
+    const frame_len = try engine.writeNextTx(out[0..]);
+    try testing.expectEqual(@as(usize, 14 + 20 + 8 + 512), frame_len);
 }
 
 test "engine send can produce udp tx metadata" {

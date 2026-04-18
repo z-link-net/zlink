@@ -110,7 +110,7 @@ pub inline fn seqLe(a: u32, b: u32) bool {
 
 /// 解析TCP选项
 fn parseOptions(view: *TcpView) void {
-    var opts = view.options;
+    const opts = view.options;
     var i: usize = 0;
     while (i < opts.len) {
         const kind = opts[i];

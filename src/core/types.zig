@@ -228,11 +228,14 @@ pub fn ipv6FromString(str: []const u8) ?Ipv6Addr {
 /// 参数 buf: 输出缓冲区，至少需要40字节
 /// 返回: 格式化后的字符串切片
 pub fn ipv6ToString(addr: Ipv6Addr, buf: []u8) []u8 {
-    var groups: [8]u16 = undefined;
-    for (groups, 0..) |*g, i| {
-        const offset = i * 2;
-        g.* = (@as(u16, addr[offset]) << 8) | @as(u16, addr[offset + 1]);
-    }
+    const groups: [8]u16 = blk: {
+        var tmp: [8]u16 = undefined;
+        for (&tmp, 0..) |*g, i| {
+            const offset = i * 2;
+            g.* = (@as(u16, addr[offset]) << 8) | @as(u16, addr[offset + 1]);
+        }
+        break :blk tmp;
+    };
 
     var best_start: usize = 0;
     var best_len: usize = 0;

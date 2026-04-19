@@ -14,7 +14,7 @@ fn getSynCookieKey() *const [16]u8 {
         if (builtin.is_test) {
             @memcpy(&syn_cookie_key, "ZLinkSecretKey12");
         } else {
-            std.crypto.random.bytes(&syn_cookie_key);
+            _ = std.os.linux.getrandom(&syn_cookie_key, syn_cookie_key.len, 0);
         }
         syn_cookie_key_initialized = true;
     }

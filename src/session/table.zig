@@ -11,6 +11,9 @@
 /// - 空间复杂度: O(n) n为会话数
 const std = @import("std");
 const builtin = @import("builtin");
+const c = @cImport({
+    @cInclude("sys/random.h");
+});
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
 const tcp_state = @import("../l4/tcp/state.zig");
@@ -24,7 +27,7 @@ fn getListenerHashSeed() *const [16]u8 {
         if (builtin.is_test) {
             listener_hash_seed = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
         } else {
-            std.crypto.random.bytes(&listener_hash_seed);
+            _ = c.getrandom(&listener_hash_seed, listener_hash_seed.len, 0);
         }
         listener_hash_seed_initialized = true;
     }

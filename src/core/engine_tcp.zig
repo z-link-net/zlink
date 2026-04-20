@@ -548,13 +548,10 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
 
     if (rx_fastpath_enabled and !has_control_flags) {
         const lookup_t0 = probeNow(debug_mode);
-        const cache_hit = family == .ipv4 and self.tcp_rx_flow_cache.conn.isValid() and
-            self.tcp_rx_flow_cache.src_ip == src_ip and
-            self.tcp_rx_flow_cache.dst_ip == dst_ip and
-            self.tcp_rx_flow_cache.src_port == tcp.hdr.src_port and
-            self.tcp_rx_flow_cache.dst_port == tcp.hdr.dst_port;
-        const matched_fast = if (cache_hit)
-            self.sessions.getByConnHandle(self.tcp_rx_flow_cache.conn)
+        const cached_conn = if (family == .ipv4) self.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port) else null;
+        const cache_hit = cached_conn != null;
+        const matched_fast = if (cached_conn) |conn|
+            self.sessions.getByConnHandle(conn)
         else if (family == .ipv4)
             self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)
         else
@@ -564,13 +561,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
         if (matched_fast) |session| {
             const conn = session.connHandle();
             if (family == .ipv4 and !cache_hit and session.tcp_state == .established) {
-                self.tcp_rx_flow_cache = .{
-                    .src_ip = src_ip,
-                    .dst_ip = dst_ip,
-                    .src_port = tcp.hdr.src_port,
-                    .dst_port = tcp.hdr.dst_port,
-                    .conn = conn,
-                };
+                self.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
             }
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, has_payload, has_ack, max_ooo_bytes, persist_interval_ns, true);
             if (outcome.free_buf) self.pool.free(buf);
@@ -709,13 +700,7 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
     if (matched_conn) |conn| {
         if (self.sessions.getByConnHandle(conn)) |session| {
             if (family == .ipv4) {
-                self.tcp_rx_flow_cache = .{
-                    .src_ip = src_ip,
-                    .dst_ip = dst_ip,
-                    .src_port = tcp.hdr.src_port,
-                    .dst_port = tcp.hdr.dst_port,
-                    .conn = conn,
-                };
+                self.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
             }
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
             if (outcome.free_buf) self.pool.free(buf);

@@ -36,8 +36,8 @@ fn getListenerHashSeed() *const [16]u8 {
 
 /// 会话表配置
 /// Session table configuration
-pub const TABLE_SIZE = 65536;
-pub const MAX_SESSIONS = 32768;
+pub const TABLE_SIZE = 131072;
+pub const MAX_SESSIONS = 65536;
 
 /// 会话状态
 /// Session state
@@ -172,6 +172,8 @@ pub const SessionTable = struct {
     next_ephemeral_port: core.Port,
     /// 当前会话数
     count: u32,
+    /// 当前活跃TCP连接数（不含监听器）
+    tcp_conn_count: u32,
     collect_lookup_stats: bool = false,
     lookup_hits: u64 = 0,
     lookup_misses: u64 = 0,
@@ -235,6 +237,7 @@ pub const SessionTable = struct {
             .next_listener_generation = 1,
             .next_ephemeral_port = 49152,
             .count = 0,
+            .tcp_conn_count = 0,
             .collect_lookup_stats = false,
             .lookup_hits = 0,
             .lookup_misses = 0,
@@ -634,6 +637,7 @@ pub const SessionTable = struct {
         self.pcb_index[pcb_id] = idx;
 
         self.count += 1;
+        self.tcp_conn_count += 1;
 
         return socket_id;
     }
@@ -721,6 +725,7 @@ pub const SessionTable = struct {
         self.pcb_index[pcb_id] = idx;
 
         self.count += 1;
+        self.tcp_conn_count += 1;
 
         return socket_id;
     }
@@ -807,6 +812,9 @@ pub const SessionTable = struct {
         session.next_listener = null;
         self.free_head = idx;
         self.count -= 1;
+        if (session.key.proto == .tcp and session.state != .listening) {
+            self.tcp_conn_count -= 1;
+        }
     }
 
     /// 根据Socket ID获取会话

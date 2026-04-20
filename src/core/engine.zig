@@ -103,12 +103,55 @@ pub const PerfProbe = struct {
     packets: u64 = 0,
 };
 
-const TcpRxFlowCache = struct {
+const TCP_RX_FLOW_CACHE_SIZE = 64;
+
+const TcpRxFlowCacheEntry = struct {
     src_ip: u32 = 0,
     dst_ip: u32 = 0,
     src_port: types.Port = 0,
     dst_port: types.Port = 0,
     conn: ConnHandle = ConnHandle.invalid(),
+};
+
+const TcpRxFlowCache = struct {
+    entries: [TCP_RX_FLOW_CACHE_SIZE]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** TCP_RX_FLOW_CACHE_SIZE,
+    cursor: usize = 0,
+
+    fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) usize {
+        var h: usize = @as(usize, src_ip) *% 2654435761;
+        h ^= @as(usize, dst_ip) *% 2246822519;
+        h ^= @as(usize, src_port) *% 3266489917;
+        h ^= @as(usize, dst_port) *% 668265263;
+        return h % TCP_RX_FLOW_CACHE_SIZE;
+    }
+
+    pub fn lookup(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) ?ConnHandle {
+        const idx = flowHash(src_ip, dst_ip, src_port, dst_port);
+        const entry = &self.entries[idx];
+        if (entry.src_ip == src_ip and entry.dst_ip == dst_ip and entry.src_port == src_port and entry.dst_port == dst_port) {
+            return entry.conn;
+        }
+        return null;
+    }
+
+    pub fn insert(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, conn: ConnHandle) void {
+        const idx = flowHash(src_ip, dst_ip, src_port, dst_port);
+        self.entries[idx] = .{
+            .src_ip = src_ip,
+            .dst_ip = dst_ip,
+            .src_port = src_port,
+            .dst_port = dst_port,
+            .conn = conn,
+        };
+    }
+
+    pub fn invalidate(self: *TcpRxFlowCache, conn: ConnHandle) void {
+        for (&self.entries) |*entry| {
+            if (entry.conn.slot == conn.slot) {
+                entry.* = .{};
+            }
+        }
+    }
 };
 
 /// 借用的输入帧视图
@@ -126,7 +169,7 @@ pub const PacketView = struct {
     data: []const u8,
 };
 
-const MAX_PENDING_EVENTS = 64;
+const MAX_PENDING_EVENTS = 8192;
 /// 协议核心引擎
 /// Protocol core engine
 pub const Engine = struct {

@@ -18,7 +18,7 @@ pub const Event = event_mod.Event;
 pub const Config = config_mod.Config;
 
 /// 事件队列最大容量
-pub const MAX_PENDING_EVENTS: usize = 64;
+pub const MAX_PENDING_EVENTS: usize = 8192;
 
 /// 事件队列上下文（用于操作队列）
 pub const EventQueueCtx = struct {

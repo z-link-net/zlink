@@ -24,11 +24,7 @@ pub fn countActiveUdpSessions(sessions: *const session_table_mod.SessionTable) u
 /// 统计活跃 TCP 连接数（不包括监听器）
 /// Count active TCP connections (excluding listeners)
 pub fn countActiveTcpConnections(sessions: *const session_table_mod.SessionTable) u32 {
-    var count: u32 = 0;
-    for (sessions.sessions) |session| {
-        if (session.in_use and session.key.proto == .tcp and session.state != .listening) count += 1;
-    }
-    return count;
+    return sessions.tcp_conn_count;
 }
 
 /// 统计活跃监听器数

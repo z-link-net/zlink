@@ -103,8 +103,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
             try tcp_mod.write(&buf, .{
                 .src_port = meta.src_port,
                 .dst_port = meta.dst_port,
-                .seq_num = 0,
-                .ack_num = 0,
+                .seq_num = meta.tcp_seq_num,
+                .ack_num = meta.tcp_ack_num,
                 .data_offset_flags = tcp_mod.buildOffsetFlags(5, meta.tcp_flags),
                 .window = 65535,
                 .checksum = 0,

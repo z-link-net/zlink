@@ -203,6 +203,8 @@ pub const TxFrameMeta = struct {
     dst_ip: ?core.Ipv4Addr = null,
     dst_ip6: ?core.Ipv6Addr = null,
     tcp_flags: u8 = 0,
+    tcp_seq_num: u32 = 0,
+    tcp_ack_num: u32 = 0,
 };
 
 /// 协议核心统计信息

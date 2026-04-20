@@ -248,6 +248,8 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
 
 pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    var data_released = false;
+    errdefer if (!data_released) self.pool.free(data_buf);
 
     const l3_proto = sessionL3Proto(session);
     const l4_proto = sessionL4Proto(session);
@@ -256,7 +258,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
     const payload_len = data_buf.data_len;
     const frame_len = header_len + payload_len;
 
-    var hdr_buf = self.pool.alloc(0, header_len) catch {
+    var hdr_buf = self.pool.alloc(0, frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };
@@ -271,17 +273,24 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         .dst_port = session.key.remote_port,
         .dst_ip = session.key.remote_ip,
         .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
-        .tcp_flags = 0,
+        .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
+        .tcp_seq_num = session.tcp_ctrl.snd_nxt,
+        .tcp_ack_num = session.tcp_ctrl.rcv_nxt,
         .tx_ol_flags = data_buf.ol_flags,
     };
+
+    if (l3_proto == .ipv4 and l4_proto == .tcp and session.key.remote_ip != 0 and !std.mem.eql(u8, &session.tcp_ctrl.dst_mac, &([_]u8{0} ** 6))) {
+        self.arp_cache.insert(session.key.remote_ip, session.tcp_ctrl.dst_mac, self.last_now_ns);
+    }
 
     const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + data_buf.data_len], self.cfg, &self.arp_cache);
     hdr_buf.data_off = 0;
     hdr_buf.data_len = @intCast(written);
-    hdr_buf.next = data_buf;
+    hdr_buf.next = null;
+    self.pool.free(data_buf);
+    data_released = true;
 
     if (!self.tx_ring.push(hdr_buf)) {
-        self.pool.free(data_buf);
         self.stats.tx_dropped_queue_full += 1;
         return types.Error.NoMem;
     }
@@ -352,7 +361,9 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         .dst_port = session.key.remote_port,
         .dst_ip = session.key.remote_ip,
         .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
-        .tcp_flags = 0,
+        .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
+        .tcp_seq_num = session.tcp_ctrl.snd_nxt,
+        .tcp_ack_num = session.tcp_ctrl.rcv_nxt,
     }, conn, data[0..payload_len]);
     try pushEvent(self, .{
         .typ = .send_ready,

@@ -466,6 +466,14 @@ fn processMatchedSession(
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
         session.tcp_state = .established;
+        session.tcp_ctrl.snd_una = tcp.ack_num;
+        session.tcp_ctrl.snd_nxt = tcp.ack_num;
+        session.tcp_ctrl.rcv_nxt = tcp.seq_num;
+        if (tcp.wscale) |ws| {
+            session.tcp_ctrl.snd_wscale = ws;
+            session.tcp_ctrl.rcv_wscale = 7;
+            session.tcp_ctrl.wscale_ok = true;
+        }
         if (!has_payload) outcome.event_type = .connected;
     }
 
@@ -626,11 +634,35 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
             }
         }
 
+        var accepted_conn: ?session_types.ConnHandle = null;
+        if (session_api.countActiveTcpConnections(self) < self.cfg.tables.max_tcp_conn) {
+            accepted_conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port) catch null;
+            if (accepted_conn) |conn| {
+                if (self.sessions.getByConnHandle(conn)) |session| {
+                    session.tcp_state = .syn_received;
+                    session.last_rx_ns = self.last_now_ns;
+                    session.key.local_ip = dst_ip;
+                    session.key.remote_ip = src_ip;
+                    session.key.remote_port = tcp.hdr.src_port;
+                    session.tcp_ctrl.rcv_nxt = tcp.seq_num +% 1;
+                    session.tcp_ctrl.dst_mac = peer_mac;
+                    if (tcp.wscale) |ws| {
+                        session.tcp_ctrl.snd_wscale = ws;
+                        session.tcp_ctrl.rcv_wscale = 7;
+                        session.tcp_ctrl.wscale_ok = true;
+                    }
+                    self.cc.init(self.cc.ctx);
+                }
+            }
+        } else {
+            self.stats.dropped_frames += 1;
+        }
+
         self.pool.free(buf);
 
         try session_api.pushEvent(self, .{
             .typ = .accept_ready,
-            .conn = null,
+            .conn = accepted_conn,
             .listener = result.matched_listener,
             .l3_proto = l3_proto,
             .l4_proto = .tcp,

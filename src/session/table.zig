@@ -327,6 +327,19 @@ pub const SessionTable = struct {
         return self.findTcpListenerByLocalPortFamily(local_port, .ipv4);
     }
 
+    /// 预取会话桶到缓存
+    /// Prefetch session bucket to cache
+    pub fn prefetchBucket(self: *SessionTable, key: types.PcbKey) void {
+        const h = self.hashKey(key);
+        if (self.buckets[h]) |idx| {
+            @prefetch(&self.sessions[idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+        }
+        const lh = self.listenerHashKey(key.proto, 0, key.local_port);
+        if (self.listener_buckets[lh]) |idx| {
+            @prefetch(&self.sessions[idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+        }
+    }
+
     /// 根据完整连接键查找已存在TCP连接
     /// Find active TCP connection by exact tuple and address family
     pub fn findTcpConnByTupleFamily(

@@ -333,17 +333,25 @@ pub const SockOpt = struct {
 /// 计算会话键的哈希值
 /// Calculate hash value for session key
 pub fn hashKey(key: PcbKey) u32 {
-    var h: u32 = @intFromEnum(key.proto);
-    h ^= key.local_ip;
-    h ^= @as(u32, key.local_port) << 16;
-    h ^= key.remote_ip;
-    h ^= @as(u32, key.remote_port);
-    // Simple mixing
-    h = h ^ (h >> 16);
+    var h: u32 = @as(u32, @intFromEnum(key.proto)) *% 0xcc9e2d51;
+    h = std.math.rotl(u32, h, 15);
+    h = h *% 0x1b873593;
+
+    inline for (.{ key.local_ip, key.remote_ip, (@as(u32, key.local_port) << 16) | key.remote_port }) |val| {
+        var k = val *% 0xcc9e2d51;
+        k = std.math.rotl(u32, k, 15);
+        k = k *% 0x1b873593;
+        h ^= k;
+        h = std.math.rotl(u32, h, 13);
+        h = h *% 5 +% 0xe6546b64;
+    }
+
+    h ^= 5;
+    h ^= h >> 16;
     h = h *% 0x85ebca6b;
-    h = h ^ (h >> 13);
+    h ^= h >> 13;
     h = h *% 0xc2b2ae35;
-    h = h ^ (h >> 16);
+    h ^= h >> 16;
     return h;
 }
 

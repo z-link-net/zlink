@@ -16,7 +16,7 @@ pub const TimerId = u32;
 
 /// 最大定时器数量
 /// Maximum number of timers
-pub const MAX_TIMERS = 4096;
+pub const MAX_TIMERS = 65536;
 
 /// 定时器事件类型
 /// Timer event type
@@ -70,7 +70,7 @@ pub const Timer = struct {
     /// wheel 回调上下文
     wheel_ctx: []WheelCtx,
     /// wheel 触发队列
-    wheel_fired: [MAX_TIMERS]u32,
+    wheel_fired: []u32,
     wheel_fired_head: u32,
     wheel_fired_count: u32,
     wheel_next_deadline: ?u64,
@@ -98,8 +98,16 @@ pub const Timer = struct {
             return core.Error.NoMem;
         };
 
+        const wheel_fired = allocator.alloc(u32, MAX_TIMERS) catch {
+            allocator.free(wheel_ctx);
+            allocator.free(wheel_nodes);
+            allocator.free(entries);
+            return core.Error.NoMem;
+        };
+
         var id_to_idx = std.AutoHashMap(TimerId, u32).init(allocator);
         id_to_idx.ensureTotalCapacity(MAX_TIMERS) catch {
+            allocator.free(wheel_fired);
             allocator.free(wheel_ctx);
             allocator.free(wheel_nodes);
             allocator.free(entries);
@@ -129,7 +137,7 @@ pub const Timer = struct {
             .wheel = wheel_mod.TimerWheel.init(0),
             .wheel_nodes = wheel_nodes,
             .wheel_ctx = wheel_ctx,
-            .wheel_fired = [_]u32{0} ** MAX_TIMERS,
+            .wheel_fired = wheel_fired,
             .wheel_fired_head = 0,
             .wheel_fired_count = 0,
             .wheel_next_deadline = null,
@@ -140,6 +148,7 @@ pub const Timer = struct {
     /// Deinitialize timer
     pub fn deinit(self: *Timer) void {
         self.id_to_idx.deinit();
+        self.allocator.free(self.wheel_fired);
         self.allocator.free(self.wheel_ctx);
         self.allocator.free(self.wheel_nodes);
         self.allocator.free(self.entries);

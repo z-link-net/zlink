@@ -83,7 +83,7 @@ pub fn deinitEngine(self: anytype) void {
     }
     self.allocator.free(self.rx_rings);
     self.allocator.free(self.partial_rx);
-    deliver_mod.clearAllQueues(self.allocator, self.conn_rx_queues);
+    deliver_mod.clearAllQueues(&self.pool, self.conn_rx_queues);
     self.allocator.free(self.conn_rx_queues);
     self.timer.deinit();
     self.sessions.deinit();
@@ -452,18 +452,34 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
     }
 
     const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
-    defer self.allocator.free(entry.data);
+    return entry.pkt;
+}
 
-    const pkt = self.pool.alloc(0, @intCast(entry.data.len)) catch {
-        self.stats.pool_alloc_failures += 1;
-        return types.Error.NoMem;
-    };
-    errdefer self.pool.free(pkt);
-    pkt.data_off = helpers.packetHeadroom(self.cfg);
-    if (entry.data.len > pkt.buf_len - pkt.data_off) return types.Error.NoMem;
-    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + entry.data.len], entry.data);
-    pkt.data_len = @intCast(entry.data.len);
-    return pkt;
+pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize {
+    _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    var count: usize = 0;
+
+    // 优先从高性能环拉取
+    if (conn.slot < self.rx_rings.len) {
+        if (self.rx_rings[conn.slot]) |ring| {
+            while (count < out.len) {
+                if (ring.pop()) |pkt| {
+                    out[count] = pkt;
+                    count += 1;
+                } else break;
+            }
+        }
+    }
+
+    // 其次从标准分发队列补充
+    while (count < out.len) {
+        const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse break;
+        out[count] = entry.pkt;
+        count += 1;
+    }
+
+    if (count == 0) return types.Error.WouldBlock;
+    return count;
 }
 
 pub fn releaseRxPacket(self: anytype, pkt: *buffer_mod.PacketBuf) void {
@@ -500,7 +516,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
         if (conn.slot < self.rx_rings.len) {
             if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
         }
-        deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
+        deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
 
         try pushEvent(self, .{
             .typ = .closed,
@@ -517,7 +533,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
     }
-    deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
+    deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
 
     try pushEvent(self, .{
         .typ = .closed,
@@ -561,7 +577,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
     }
-    deliver_mod.clearConnQueue(self.allocator, self.conn_rx_queues, conn);
+    deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
 
     try pushEvent(self, .{
         .typ = .reset,

@@ -103,7 +103,7 @@ pub const PerfProbe = struct {
     packets: u64 = 0,
 };
 
-const TCP_RX_FLOW_CACHE_SIZE = 2048;
+const TCP_RX_FLOW_CACHE_SIZE = 16384;
 
 const TcpRxFlowCacheEntry = struct {
     src_ip: u32 = 0,
@@ -350,13 +350,15 @@ pub const Engine = struct {
     fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf) types.Error!void {
         const debug_mode = self.cfg.debug_mode;
         const batch_t0 = probeNow(debug_mode);
-        // 第一阶段：预取 L2 首部
+
+        // 第一阶段：预取所有报文首部到 L1
+        // Stage 1: Prefetch all packet headers to L1
         for (frames) |pkt| {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
         }
 
-        // 目前简化：由于协议栈涉及大量异构分支，第一步向量化改造为分组预取。
-        // 将来可进一步拆分为 L2 阶段、L3 阶段等真正的流水线。
+        // 第二阶段：全功能协议栈处理
+        // Stage 2: Full-stack processing
         for (frames) |pkt| {
             self.processFrame(pkt) catch {
                 self.stats.dropped_frames += 1;
@@ -644,6 +646,11 @@ pub const Engine = struct {
     /// Receive one PacketBuf for application consumption
     pub fn recvPacket(self: *Engine, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
         return session_api.recvPacket(self, conn);
+    }
+
+    /// 批量接收应用报文（零拷贝 PacketBuf 语义）
+    pub fn recvBatch(self: *Engine, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize {
+        return session_api.recvBatch(self, conn, out);
     }
 
     pub fn releaseRxPacket(self: *Engine, pkt: *buffer_mod.PacketBuf) void {

@@ -9,8 +9,10 @@ const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
 
+const buffer_mod = @import("../mem/buffer.zig");
+
 pub const RxEntry = struct {
-    data: []u8,
+    pkt: *buffer_mod.PacketBuf,
     src_ip: core.Ipv4Addr,
     src_port: core.Port,
 };
@@ -60,9 +62,9 @@ pub const RxQueue = struct {
         return self.count == 0;
     }
 
-    pub fn clear(self: *RxQueue, allocator: std.mem.Allocator) void {
+    pub fn clear(self: *RxQueue, pool: anytype) void {
         while (self.pop()) |entry| {
-            allocator.free(entry.data);
+            pool.free(entry.pkt);
         }
         self.head = 0;
         self.tail = 0;
@@ -77,44 +79,29 @@ fn validSock(queues: []ConnRxQueue, sock: types.SocketId) bool {
     return sock != types.SOCKET_ID_INVALID and sock < queues.len;
 }
 
-fn enqueue(
-    allocator: std.mem.Allocator,
+pub fn enqueuePacket(
     queues: []ConnRxQueue,
     sock: types.SocketId,
-    payload: []const u8,
+    pkt: *buffer_mod.PacketBuf,
     src_ip: core.Ipv4Addr,
     src_port: core.Port,
 ) core.Error!void {
     if (!validSock(queues, sock)) return;
 
-    const owned = allocator.alloc(u8, payload.len) catch return core.Error.NoMem;
-    errdefer allocator.free(owned);
-    @memcpy(owned, payload);
-
     try queues[sock].pushOwned(.{
-        .data = owned,
+        .pkt = pkt,
         .src_ip = src_ip,
         .src_port = src_port,
     });
 }
 
-pub fn enqueueToSocket(
-    allocator: std.mem.Allocator,
-    queues: []ConnRxQueue,
-    sock: types.SocketId,
-    payload: []const u8,
-) core.Error!void {
-    return enqueue(allocator, queues, sock, payload, 0, 0);
-}
-
-pub fn enqueueToConn(
-    allocator: std.mem.Allocator,
+pub fn enqueuePacketToConn(
     queues: []ConnRxQueue,
     handle: types.ConnHandle,
-    payload: []const u8,
+    pkt: *buffer_mod.PacketBuf,
 ) core.Error!void {
     if (!handle.isValid()) return;
-    return enqueue(allocator, queues, @intCast(handle.slot), payload, 0, 0);
+    return enqueuePacket(queues, @intCast(handle.slot), pkt, 0, 0);
 }
 
 pub fn recvFromQueue(queues: []ConnRxQueue, sock: types.SocketId) ?RxEntry {
@@ -147,19 +134,19 @@ pub fn queueLenConn(queues: []ConnRxQueue, handle: types.ConnHandle) u16 {
     return queueLen(queues, @intCast(handle.slot));
 }
 
-pub fn clearQueue(allocator: std.mem.Allocator, queues: []ConnRxQueue, sock: types.SocketId) void {
+pub fn clearQueue(pool: anytype, queues: []ConnRxQueue, sock: types.SocketId) void {
     if (!validSock(queues, sock)) return;
-    queues[sock].clear(allocator);
+    queues[sock].clear(pool);
 }
 
-pub fn clearConnQueue(allocator: std.mem.Allocator, queues: []ConnRxQueue, handle: types.ConnHandle) void {
+pub fn clearConnQueue(pool: anytype, queues: []ConnRxQueue, handle: types.ConnHandle) void {
     if (!handle.isValid()) return;
-    clearQueue(allocator, queues, @intCast(handle.slot));
+    clearQueue(pool, queues, @intCast(handle.slot));
 }
 
-pub fn clearAllQueues(allocator: std.mem.Allocator, queues: []ConnRxQueue) void {
+pub fn clearAllQueues(pool: anytype, queues: []ConnRxQueue) void {
     for (queues) |*queue| {
-        queue.clear(allocator);
+        queue.clear(pool);
     }
 }
 
@@ -170,9 +157,26 @@ test "rx queue operations" {
     try testing.expect(queue.isEmpty());
     try testing.expectEqual(@as(u16, 0), queue.len());
 
-    const owned = try testing.allocator.dupe(u8, "hello");
+    const pkt = try testing.allocator.create(buffer_mod.PacketBuf);
+    defer testing.allocator.destroy(pkt);
+    pkt.* = .{
+        .buf_addr = @constCast("hello".ptr),
+        .buf_len = 5,
+        .data_off = 0,
+        .data_len = 5,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+        .tx_time_ns = 0,
+    };
+
     try queue.pushOwned(.{
-        .data = owned,
+        .pkt = pkt,
         .src_ip = 0xC0A80101,
         .src_port = 80,
     });
@@ -183,7 +187,6 @@ test "rx queue operations" {
 
     const popped = queue.pop();
     try testing.expect(popped != null);
-    defer testing.allocator.free(popped.?.data);
-    try testing.expectEqualStrings("hello", popped.?.data);
+    try testing.expectEqualStrings("hello", popped.?.pkt.head());
     try testing.expect(queue.isEmpty());
 }

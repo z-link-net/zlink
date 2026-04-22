@@ -316,15 +316,6 @@ pub const SessionTable = struct {
             idx = session.next_listener;
         }
 
-        // Fallback linear probe for resilience across process lifecycle edge cases.
-        var i: usize = 0;
-        while (i < self.sessions.len) : (i += 1) {
-            const session = &self.sessions[i];
-            if (session.in_use and session.key.proto == .tcp and session.state == .listening and session.key.local_port == local_port and session.addr_family == family) {
-                if (self.collect_lookup_stats) self.listener_lookup_hits += 1;
-                return session;
-            }
-        }
 
         if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;

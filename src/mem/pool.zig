@@ -60,6 +60,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                     .l4_len = 0,
                     .seq = 0,
                     .tx_time_ns = 0,
+                    .free_cb = null,
+                    .free_ctx = null,
                 };
                 slot.next_free = if (i < pool_size - 1) @as(u32, @intCast(i + 1)) else null;
             }
@@ -97,6 +99,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             slot.meta.l4_len = 0;
             slot.meta.seq = 0;
             slot.meta.tx_time_ns = 0;
+            slot.meta.free_cb = null;
+            slot.meta.free_ctx = null;
 
             return &slot.meta;
         }
@@ -193,6 +197,11 @@ pub const Pool = struct {
     pub fn free(self: *Pool, buf: *buffer.Buffer) void {
         if (buf.refcnt > 1) {
             buf.refcnt -= 1;
+            return;
+        }
+
+        if (buf.free_cb) |cb| {
+            cb(buf);
             return;
         }
 

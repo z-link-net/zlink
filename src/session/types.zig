@@ -333,19 +333,18 @@ pub const SockOpt = struct {
 /// 计算会话键的哈希值
 /// Calculate hash value for session key
 pub fn hashKey(key: PcbKey) u32 {
-    const SipHash = std.crypto.auth.siphash.SipHash128(1, 3);
-    var hasher = SipHash.init(getSessionHashSeed());
-
-    const proto_u8 = @as(u8, @intFromEnum(key.proto));
-    hasher.update(&[_]u8{proto_u8});
-    hasher.update(std.mem.asBytes(&key.local_ip));
-    hasher.update(std.mem.asBytes(&key.local_port));
-    hasher.update(std.mem.asBytes(&key.remote_ip));
-    hasher.update(std.mem.asBytes(&key.remote_port));
-
-    var result: [16]u8 = undefined;
-    hasher.final(&result);
-    return std.mem.readInt(u32, result[0..4], .little);
+    var h: u32 = @intFromEnum(key.proto);
+    h ^= key.local_ip;
+    h ^= @as(u32, key.local_port) << 16;
+    h ^= key.remote_ip;
+    h ^= @as(u32, key.remote_port);
+    // Simple mixing
+    h = h ^ (h >> 16);
+    h = h *% 0x85ebca6b;
+    h = h ^ (h >> 13);
+    h = h *% 0xc2b2ae35;
+    h = h ^ (h >> 16);
+    return h;
 }
 
 /// 比较两个会话键是否相等

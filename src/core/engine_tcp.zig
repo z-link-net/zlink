@@ -195,6 +195,7 @@ pub fn buildTcpControlPacket(
     src_ip: u32,
     dst_ip: u32,
     peer_mac: types.MacAddr,
+    seq_num: u32,
     ack_num: u32,
     flags: u8,
     packet_headroom: u16,
@@ -206,7 +207,7 @@ pub fn buildTcpControlPacket(
     tcp_mod.write(ctrl, .{
         .src_port = src_port,
         .dst_port = dst_port,
-        .seq_num = 0,
+        .seq_num = seq_num,
         .ack_num = ack_num + 1,
         .data_offset_flags = tcp_mod.buildOffsetFlags(5, flags),
         .window = cfg.tcp.default_ctrl_window,
@@ -219,7 +220,7 @@ pub fn buildTcpControlPacket(
 
     switch (l3_proto) {
         .ipv4 => {
-            ipv4_mod.write(ctrl, ipv4_mod.buildHeader(dst_ip, src_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE)) catch {
+            ipv4_mod.write(ctrl, ipv4_mod.buildHeader(src_ip, dst_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE)) catch {
                 pool.free(ctrl);
                 return null;
             };
@@ -296,6 +297,7 @@ pub fn enqueueTcpControlPacket(
     src_ip: u32,
     dst_ip: u32,
     peer_mac: types.MacAddr,
+    seq_num: u32,
     ack_num: u32,
     flags: u8,
 ) void {
@@ -308,6 +310,7 @@ pub fn enqueueTcpControlPacket(
         src_ip,
         dst_ip,
         peer_mac,
+        seq_num,
         ack_num,
         flags,
         helpers.packetHeadroom(self.cfg),
@@ -419,7 +422,7 @@ fn processMatchedSession(
 
     if (shouldDropForPaws(session, tcp)) {
         self.pool.free(buf);
-        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
         probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         outcome.free_buf = false;
         return outcome;
@@ -461,14 +464,17 @@ fn processMatchedSession(
     if (session.tcp_state == .syn_sent) {
         if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and has_ack) {
             session.tcp_state = .established;
-            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
+            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
             outcome.event_type = .connected;
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
         session.tcp_state = .established;
         session.tcp_ctrl.snd_una = tcp.ack_num;
         session.tcp_ctrl.snd_nxt = tcp.ack_num;
-        session.tcp_ctrl.rcv_nxt = tcp.seq_num;
+        // Preserve pre-seeded rcv_nxt (tests and pre-accepted conn path may set it explicitly).
+        if (session.tcp_ctrl.rcv_nxt == 0) {
+            session.tcp_ctrl.rcv_nxt = tcp.seq_num;
+        }
         if (tcp.wscale) |ws| {
             session.tcp_ctrl.snd_wscale = ws;
             session.tcp_ctrl.rcv_wscale = 7;
@@ -492,7 +498,7 @@ fn processMatchedSession(
     advanceTcpStateOnFin(session, tcp);
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
-        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
     }
 
     if (has_ack) {
@@ -625,41 +631,15 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
             }
         }
 
-        var accepted_conn: ?session_types.ConnHandle = null;
-        if (session_api.countActiveTcpConnections(self) < self.cfg.tables.max_tcp_conn) {
-            accepted_conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port) catch null;
-            if (accepted_conn) |conn| {
-                if (self.sessions.getByConnHandle(conn)) |session| {
-                    session.tcp_state = .syn_received;
-                    session.last_rx_ns = self.last_now_ns;
-                    session.key.local_ip = dst_ip;
-                    session.key.remote_ip = src_ip;
-                    session.key.remote_port = tcp.hdr.src_port;
-                    session.tcp_ctrl.rcv_nxt = tcp.seq_num +% 1;
-                    session.tcp_ctrl.dst_mac = peer_mac;
-                    if (tcp.wscale) |ws| {
-                        session.tcp_ctrl.snd_wscale = ws;
-                        session.tcp_ctrl.rcv_wscale = 7;
-                        session.tcp_ctrl.wscale_ok = true;
-                    }
-                    self.cc.init(self.cc.ctx);
-                }
-            }
-        } else {
-            self.stats.dropped_frames += 1;
-        }
-
         self.pool.free(buf);
-
         try session_api.pushEvent(self, .{
             .typ = .accept_ready,
-            .conn = accepted_conn,
+            .conn = null,
             .listener = result.matched_listener,
             .l3_proto = l3_proto,
             .l4_proto = .tcp,
             .readable_bytes = tcp.payload_len,
         });
-
         return;
     }
 

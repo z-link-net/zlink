@@ -103,7 +103,7 @@ pub const PerfProbe = struct {
     packets: u64 = 0,
 };
 
-const TCP_RX_FLOW_CACHE_SIZE = 64;
+const TCP_RX_FLOW_CACHE_SIZE = 2048;
 
 const TcpRxFlowCacheEntry = struct {
     src_ip: u32 = 0,
@@ -328,6 +328,7 @@ pub const Engine = struct {
             // 如果只有以太网头 (14 字节) 和 IP 头 (20 字节) 至少 34 字节。这里做最宽容的硬限。
             if (pkt.data_len < 14 + 20) {
                 self.stats.rx_dropped_invalid_frame += 1;
+                self.pool.free(pkt);
                 continue;
             }
 

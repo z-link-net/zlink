@@ -31,6 +31,11 @@ pub const PacketBuf = struct {
     // 发送时间戳，用于 RTT 估算
     tx_time_ns: u64,
 
+    /// 释放回调 (用于零拷贝对接)
+    free_cb: ?*const fn (*PacketBuf) void = null,
+    /// 释放回调上下文
+    free_ctx: ?*anyopaque = null,
+
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];
     }

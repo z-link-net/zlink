@@ -441,14 +441,11 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 }
 
 pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
-    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| {
             if (ring.pop()) |pkt| {
-                if (session.key.proto == .tcp) {
-                    _ = @import("../l4/tcp/tcp_ooo.zig");
-                }
                 return pkt;
             }
         }
@@ -492,6 +489,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             session.key.local_ip,
             session.key.remote_ip,
             session.tcp_ctrl.dst_mac,
+            session.tcp_ctrl.snd_nxt,
             session.tcp_ctrl.rcv_nxt,
             tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
         );
@@ -543,6 +541,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             session.key.local_ip,
             session.key.remote_ip,
             session.tcp_ctrl.dst_mac,
+            session.tcp_ctrl.snd_nxt,
             session.tcp_ctrl.rcv_nxt,
             tcp_mod.TCP_FLAG_RST,
         );

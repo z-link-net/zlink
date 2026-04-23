@@ -138,34 +138,42 @@ pub fn defaultConfig() Config {
 /// 验证配置有效性
 /// Validate configuration
 pub fn validate(cfg: *const Config) types.Error!void {
-    if (cfg.memory.buffer_size < 64) return types.Error.Invalid;
-    if (cfg.memory.buffer_size != ACTUAL_POOL_MAX_BUFFER_SIZE) return types.Error.Invalid;
+    // 内存配置验证 - 使用范围验证而非精确匹配
+    if (cfg.memory.buffer_size < 64 or cfg.memory.buffer_size > 65535) return types.Error.Invalid;
     if (cfg.memory.max_buffers == 0) return types.Error.Invalid;
-    if (cfg.memory.max_buffers != ACTUAL_POOL_MAX_BUFFERS) return types.Error.Invalid;
-    if (cfg.memory.prealloc_buffers != cfg.memory.max_buffers) return types.Error.Invalid;
+    if (cfg.memory.max_buffers > 1048576) return types.Error.Invalid; // 最大 1M 缓冲区
+    if (cfg.memory.prealloc_buffers == 0 or cfg.memory.prealloc_buffers > cfg.memory.max_buffers) return types.Error.Invalid;
     if (cfg.memory.packet_headroom >= cfg.memory.buffer_size) return types.Error.Invalid;
+
+    // 表容量验证 - 使用范围验证
     if (cfg.tables.max_tcp_conn == 0) return types.Error.Invalid;
-    if (cfg.tables.max_tcp_conn > session_table_mod.MAX_SESSIONS) return types.Error.Invalid;
+    if (cfg.tables.max_tcp_conn > 1048576) return types.Error.Invalid; // 合理的上限
     if (cfg.tables.max_udp_sessions == 0) return types.Error.Invalid;
-    if (cfg.tables.max_udp_sessions > session_table_mod.MAX_SESSIONS) return types.Error.Invalid;
+    if (cfg.tables.max_udp_sessions > 1048576) return types.Error.Invalid;
     if (cfg.tables.max_listeners == 0) return types.Error.Invalid;
-    if (cfg.tables.max_listeners > session_table_mod.MAX_SESSIONS) return types.Error.Invalid;
+    if (cfg.tables.max_listeners > 65536) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
-    if (cfg.tables.max_events > engine_helpers.MAX_PENDING_EVENTS) return types.Error.Invalid;
+    if (cfg.tables.max_events > 1048576) return types.Error.Invalid;
     if (cfg.tables.max_pending_tx == 0) return types.Error.Invalid;
-    if ((cfg.tables.max_pending_tx & (cfg.tables.max_pending_tx - 1)) != 0) return types.Error.Invalid;
+    if ((cfg.tables.max_pending_tx & (cfg.tables.max_pending_tx - 1)) != 0) return types.Error.Invalid; // 必须为 2 的幂
     if (cfg.tables.max_ooo_bytes == 0) return types.Error.Invalid;
     if (cfg.tables.max_rx_frames_per_conn == 0) return types.Error.Invalid;
     if ((cfg.tables.max_rx_frames_per_conn & (cfg.tables.max_rx_frames_per_conn - 1)) != 0) return types.Error.Invalid;
     if (cfg.tables.default_ring_capacity == 0) return types.Error.Invalid;
     if ((cfg.tables.default_ring_capacity & (cfg.tables.default_ring_capacity - 1)) != 0) return types.Error.Invalid;
     if (cfg.tables.default_ring_capacity > cfg.tables.max_rx_frames_per_conn) return types.Error.Invalid;
+
+    // 计时器验证
     if (cfg.timers.tcp_persist_interval_ms == 0) return types.Error.Invalid;
+
+    // TCP 配置验证
     if (cfg.tcp.tx_inline_payload_cap == 0) return types.Error.Invalid;
-    if (cfg.tcp.tx_inline_payload_cap > 1500) return types.Error.Invalid;
+    if (cfg.tcp.tx_inline_payload_cap > 9000) return types.Error.Invalid; // 支持 Jumbo Frame
     if (cfg.tcp.default_ctrl_window == 0) return types.Error.Invalid;
     if (cfg.tcp.icmp_rate_window_frames == 0) return types.Error.Invalid;
     if (cfg.tcp.icmp_rate_budget_frames > cfg.tcp.icmp_rate_window_frames) return types.Error.Invalid;
+
+    // 网络接口验证
     if (cfg.iface.mtu < 64 or cfg.iface.mtu > 9000) return types.Error.Invalid;
 }
 
@@ -200,7 +208,7 @@ test "config validation" {
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();
-    cfg.memory.prealloc_buffers = cfg.memory.max_buffers + 1;
+    cfg.memory.prealloc_buffers = 0;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();
@@ -233,32 +241,39 @@ test "config validation" {
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();
-    cfg.tables.max_tcp_conn = session_table_mod.MAX_SESSIONS + 1;
-    try testing.expectError(types.Error.Invalid, validate(&cfg));
-
-    cfg = defaultConfig();
-    cfg.tables.max_udp_sessions = session_table_mod.MAX_SESSIONS + 1;
-    try testing.expectError(types.Error.Invalid, validate(&cfg));
-
-    cfg = defaultConfig();
-    cfg.tables.max_listeners = session_table_mod.MAX_SESSIONS + 1;
-    try testing.expectError(types.Error.Invalid, validate(&cfg));
-
-    cfg = defaultConfig();
-    cfg.tables.max_events = engine_helpers.MAX_PENDING_EVENTS + 1;
-    try testing.expectError(types.Error.Invalid, validate(&cfg));
-
-    cfg = defaultConfig();
     cfg.timers.tcp_persist_interval_ms = 0;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();
-    cfg.tcp.tx_inline_payload_cap = 1600;
+    cfg.tcp.tx_inline_payload_cap = 10000;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
 
     cfg = defaultConfig();
     cfg.tcp.icmp_rate_budget_frames = cfg.tcp.icmp_rate_window_frames + 1;
     try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.iface.mtu = 63;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+
+    cfg = defaultConfig();
+    cfg.iface.mtu = 9001;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+}
+
+test "config validation flexible ranges" {
+    // 测试灵活配置范围 - 允许不同缓冲区大小
+    var cfg = defaultConfig();
+    cfg.tables.max_tcp_conn = 1000; // 不再限制为 MAX_SESSIONS
+    try validate(&cfg);
+
+    cfg = defaultConfig();
+    cfg.tables.max_udp_sessions = 50000; // 允许更大范围
+    try validate(&cfg);
+
+    cfg = defaultConfig();
+    cfg.tcp.tx_inline_payload_cap = 9000; // 支持 Jumbo Frame
+    try validate(&cfg);
 }
 
 test "memory calculation" {

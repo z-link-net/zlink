@@ -49,14 +49,6 @@ const timer_mod = @import("../timer/timer.zig");
 const traits_mod = @import("traits.zig");
 const session_table_mod = @import("../session/table.zig");
 const deliver_mod = @import("../session/deliver.zig");
-
-var rx_diag_budget: usize = 512;
-
-fn logRxDiag(comptime fmt: []const u8, args: anytype) void {
-    _ = fmt;
-    _ = args;
-    _ = &rx_diag_budget;
-}
 const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
@@ -116,8 +108,12 @@ const TcpRxFlowCacheEntry = struct {
 const TcpRxFlowCache = struct {
     entries: [TCP_RX_FLOW_CACHE_SIZE]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** TCP_RX_FLOW_CACHE_SIZE,
     cursor: usize = 0,
+    // 反向映射表：conn.slot -> 缓存索引，用于 O(1) invalidate
+    conn_to_index: [session_table_mod.MAX_SESSIONS]usize = [_]usize{TCP_RX_FLOW_CACHE_SIZE} ** session_table_mod.MAX_SESSIONS,
 
-    fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) usize {
+    /// 计算流哈希（内联优化）
+    /// Calculate flow hash (inline optimization)
+    inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) usize {
         var h: usize = @as(usize, src_ip) *% 2654435761;
         h ^= @as(usize, dst_ip) *% 2246822519;
         h ^= @as(usize, src_port) *% 3266489917;
@@ -125,6 +121,8 @@ const TcpRxFlowCache = struct {
         return h % TCP_RX_FLOW_CACHE_SIZE;
     }
 
+    /// 查找流缓存条目
+    /// Lookup flow cache entry
     pub fn lookup(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) ?ConnHandle {
         const idx = flowHash(src_ip, dst_ip, src_port, dst_port);
         const entry = &self.entries[idx];
@@ -136,6 +134,13 @@ const TcpRxFlowCache = struct {
 
     pub fn insert(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, conn: ConnHandle) void {
         const idx = flowHash(src_ip, dst_ip, src_port, dst_port);
+        // 清除旧的反向映射（如果存在）
+        if (self.entries[idx].conn.slot != ConnHandle.invalid().slot) {
+            const old_slot = self.entries[idx].conn.slot;
+            if (old_slot < self.conn_to_index.len) {
+                self.conn_to_index[old_slot] = TCP_RX_FLOW_CACHE_SIZE;
+            }
+        }
         self.entries[idx] = .{
             .src_ip = src_ip,
             .dst_ip = dst_ip,
@@ -143,13 +148,20 @@ const TcpRxFlowCache = struct {
             .dst_port = dst_port,
             .conn = conn,
         };
+        // 更新反向映射
+        if (conn.slot < self.conn_to_index.len) {
+            self.conn_to_index[conn.slot] = idx;
+        }
     }
 
+    /// 使指定连接的缓存条目失效（O(1) 时间复杂度）
+    /// Invalidate cache entries for a given connection in O(1) time
     pub fn invalidate(self: *TcpRxFlowCache, conn: ConnHandle) void {
-        for (&self.entries) |*entry| {
-            if (entry.conn.slot == conn.slot) {
-                entry.* = .{};
-            }
+        if (conn.slot >= self.conn_to_index.len) return;
+        const idx = self.conn_to_index[conn.slot];
+        if (idx < TCP_RX_FLOW_CACHE_SIZE) {
+            self.entries[idx] = .{};
+            self.conn_to_index[conn.slot] = TCP_RX_FLOW_CACHE_SIZE;
         }
     }
 };
@@ -284,6 +296,8 @@ pub const Engine = struct {
         return self.perf_probe;
     }
 
+    /// 获取当前单调时钟时间戳（纳秒）
+    /// Get current monotonic clock timestamp in nanoseconds
     pub fn perfNowNs() u64 {
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
@@ -336,13 +350,17 @@ pub const Engine = struct {
             valid_count += 1;
 
             if (valid_count == batch_mod.BATCH_SIZE) {
-                self.processFrameBatch(valid_frames[0..valid_count]) catch {};
+                self.processFrameBatch(valid_frames[0..valid_count]) catch {
+                    self.stats.dropped_frames += 1;
+                };
                 valid_count = 0;
             }
         }
 
         if (valid_count > 0) {
-            self.processFrameBatch(valid_frames[0..valid_count]) catch {};
+            self.processFrameBatch(valid_frames[0..valid_count]) catch {
+                self.stats.dropped_frames += 1;
+            };
         }
     }
 
@@ -405,25 +423,31 @@ pub const Engine = struct {
                 l2_buf.data_off += ip4.payload_offset;
                 l2_buf.data_len = ip4.payload_len;
                 switch (ip4.hdr.proto) {
+                    @intFromEnum(types.Proto.tcp) => {
+                        @branchHint(.likely);
+                        const tcp_dispatch_t0 = probeNow(debug_mode);
+                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf) catch |err| {
+                            // handleTcpRx 失败时需释放缓冲区（所有权未转移）
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
+                        return;
+                    },
                     @intFromEnum(types.Proto.udp) => {
+                        @branchHint(.likely);
                         self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst) catch |err| {
                             self.pool.free(l2_buf);
                             return err;
                         };
                         return self.handleUdpRx(.ipv4, l2_buf);
                     },
-                    @intFromEnum(types.Proto.tcp) => {
-                        const tcp_dispatch_t0 = probeNow(debug_mode);
-                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf) catch |err| {
-                            return err;
-                        };
-                        return;
-                    },
                     1 => {
+                        @branchHint(.unlikely);
                         return self.handleIcmpv4Rx(l2_buf, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src);
                     },
                     else => {
+                        @branchHint(.unlikely);
                         self.pool.free(l2_buf);
                         try self.pushEvent(.{
                             .typ = .err,
@@ -445,22 +469,31 @@ pub const Engine = struct {
                 l2_buf.data_off += ip6.payload_offset;
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
+                    ipv6_mod.IPV6_NEXT_TCP => {
+                        @branchHint(.likely);
+                        const tcp_dispatch_t0 = probeNow(debug_mode);
+                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf) catch |err| {
+                            // handleTcpRx 失败时需释放缓冲区（所有权未转移）
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
+                        return;
+                    },
                     ipv6_mod.IPV6_NEXT_UDP => {
+                        @branchHint(.likely);
                         self.validateUdpChecksumIpv6(l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
                             self.pool.free(l2_buf);
                             return err;
                         };
                         return self.handleUdpRx(.ipv6, l2_buf);
                     },
-                    ipv6_mod.IPV6_NEXT_TCP => {
-                        const tcp_dispatch_t0 = probeNow(debug_mode);
-                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        return self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf);
-                    },
                     ipv6_mod.IPV6_NEXT_ICMPV6 => {
+                        @branchHint(.unlikely);
                         return self.handleIcmpv6Rx(l2_buf);
                     },
                     else => {
+                        @branchHint(.unlikely);
                         self.pool.free(l2_buf);
                         try self.pushEvent(.{
                             .typ = .err,
@@ -493,38 +526,53 @@ pub const Engine = struct {
         }
     }
 
-    fn validateUdpChecksumIpv4(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr) types.Error!void {
+    /// 验证 UDP 校验和（通用实现）
+    /// Validate UDP checksum with generic implementation
+    fn validateUdpChecksum(self: *Engine, l4_buf: *buffer_mod.PacketBuf, l3_proto: EventL3Proto, src_ip_v4: ?types.Ipv4Addr, src_ip_v6: ?types.Ipv6Addr, dst_ip_v4: ?types.Ipv4Addr, dst_ip_v6: ?types.Ipv6Addr) types.Error!void {
+        // 硬件已验证校验和
         if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
+
         const udp = try udp_mod.parse(l4_buf);
+        // UDP checksum 为 0 表示未计算（IPv4 允许）
         if (udp.hdr.checksum == 0) return;
+
         const payload = l4_buf.buf_addr[l4_buf.data_off + udp.payload_offset .. l4_buf.data_off + udp.payload_offset + udp.payload_len];
-        const expected = udp_mod.checksumIpv4(src_ip, dst_ip, udp.hdr.length, payload);
-        if (expected == udp.hdr.checksum) return;
+
+        const checksum_valid = switch (l3_proto) {
+            .ipv4 => blk: {
+                const expected = udp_mod.checksumIpv4(src_ip_v4.?, dst_ip_v4.?, udp.hdr.length, payload);
+                break :blk expected == udp.hdr.checksum;
+            },
+            .ipv6 => blk: {
+                const expected = udp_mod.checksumIpv6(src_ip_v6.?, dst_ip_v6.?, udp.hdr.length, payload);
+                break :blk expected == udp.hdr.checksum;
+            },
+            else => true,
+        };
+
+        if (checksum_valid) return;
+
+        // 校验和失败
         self.stats.rx_dropped_checksum_fail += 1;
         try self.pushEvent(.{
             .typ = .err,
-            .l3_proto = .ipv4,
+            .l3_proto = l3_proto,
             .l4_proto = .udp,
             .err = types.Error.Invalid,
         });
         return types.Error.Invalid;
     }
 
+    /// 验证 IPv4 UDP 校验和
+    /// Validate IPv4 UDP checksum
+    fn validateUdpChecksumIpv4(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr) types.Error!void {
+        return validateUdpChecksum(self, l4_buf, .ipv4, src_ip, null, dst_ip, null);
+    }
+
+    /// 验证 IPv6 UDP 校验和
+    /// Validate IPv6 UDP checksum
     fn validateUdpChecksumIpv6(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
-        if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
-        const udp = try udp_mod.parse(l4_buf);
-        if (udp.hdr.checksum == 0) return;
-        const payload = l4_buf.buf_addr[l4_buf.data_off + udp.payload_offset .. l4_buf.data_off + udp.payload_offset + udp.payload_len];
-        const expected = udp_mod.checksumIpv6(src_ip, dst_ip, udp.hdr.length, payload);
-        if (expected == udp.hdr.checksum) return;
-        self.stats.rx_dropped_checksum_fail += 1;
-        try self.pushEvent(.{
-            .typ = .err,
-            .l3_proto = .ipv6,
-            .l4_proto = .udp,
-            .err = types.Error.Invalid,
-        });
-        return types.Error.Invalid;
+        return validateUdpChecksum(self, l4_buf, .ipv6, null, src_ip, null, dst_ip);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

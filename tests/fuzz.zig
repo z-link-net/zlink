@@ -2,7 +2,7 @@ const std = @import("std");
 const zlink = @import("zlink");
 
 var engine_instance: ?*zlink.Engine = null;
-var fuzzer_allocator_state: std.heap.GeneralPurposeAllocator(.{}) = undefined;
+var fuzzer_allocator = std.heap.page_allocator;
 var tick_counter: u64 = 0;
 
 fn initFuzzEngine(allocator: std.mem.Allocator) !zlink.Engine {
@@ -95,11 +95,9 @@ fn fuzzOneSequence(engine: *zlink.Engine, data: []const u8) void {
 export fn LLVMFuzzerInitialize(argc: *c_int, argv: ***u8) c_int {
     _ = argc;
     _ = argv;
-    fuzzer_allocator_state = std.heap.GeneralPurposeAllocator(.{}){};
-    const allocator = fuzzer_allocator_state.allocator();
 
-    engine_instance = allocator.create(zlink.Engine) catch return -1;
-    engine_instance.?.* = initFuzzEngine(allocator) catch return -1;
+    engine_instance = fuzzer_allocator.create(zlink.Engine) catch return -1;
+    engine_instance.?.* = initFuzzEngine(fuzzer_allocator) catch return -1;
     return 0;
 }
 

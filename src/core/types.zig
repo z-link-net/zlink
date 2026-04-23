@@ -350,3 +350,76 @@ test "ipv6 string conversion" {
     try testing.expect(addr3 != null);
     try testing.expectEqual(@as(u8, 0xfe), addr3.?[0]);
 }
+
+test "ipv4FromString edge cases" {
+    const testing = @import("std").testing;
+
+    // 空字符串
+    try testing.expect(ipv4FromString("") == null);
+
+    // 缺少部分
+    try testing.expect(ipv4FromString("192.168.1") == null);
+    try testing.expect(ipv4FromString("192.168") == null);
+    try testing.expect(ipv4FromString("192") == null);
+
+    // 超过范围
+    try testing.expect(ipv4FromString("256.1.1.1") == null);
+    try testing.expect(ipv4FromString("1.256.1.1") == null);
+    try testing.expect(ipv4FromString("1.1.256.1") == null);
+    try testing.expect(ipv4FromString("1.1.1.256") == null);
+
+    // 负数
+    try testing.expect(ipv4FromString("-1.1.1.1") == null);
+
+    // 多余点号
+    try testing.expect(ipv4FromString("192.168.1.1.") == null);
+    try testing.expect(ipv4FromString(".192.168.1.1") == null);
+    try testing.expect(ipv4FromString("192..168.1.1") == null);
+
+    // 非法字符
+    try testing.expect(ipv4FromString("192.168.1.a") == null);
+    try testing.expect(ipv4FromString("192.168.1.1 ") == null);
+    try testing.expect(ipv4FromString(" 192.168.1.1") == null);
+
+    // 边界值
+    const addr0 = ipv4FromString("0.0.0.0");
+    try testing.expect(addr0 != null);
+    try testing.expectEqual(@as(u32, 0), addr0.?);
+
+    const addr255 = ipv4FromString("255.255.255.255");
+    try testing.expect(addr255 != null);
+    try testing.expectEqual(@as(u32, 0xFFFFFFFF), addr255.?);
+}
+
+test "ipv6FromString edge cases" {
+    const testing = @import("std").testing;
+
+    // 空字符串
+    try testing.expect(ipv6FromString("") == null);
+
+    // 过多双冒号
+    try testing.expect(ipv6FromString("2001::db8::1") == null);
+
+    // 过多组
+    try testing.expect(ipv6FromString("2001:db8:1:2:3:4:5:6:7") == null);
+
+    // 非法字符
+    try testing.expect(ipv6FromString("2001:db8::g") == null);
+    try testing.expect(ipv6FromString("2001:db8::1::") == null);
+
+    // 组超过4位十六进制
+    try testing.expect(ipv6FromString("20011:db8::1") == null);
+
+    // 全零地址
+    const addr0 = ipv6FromString("::");
+    try testing.expect(addr0 != null);
+    for (addr0.?) |byte| {
+        try testing.expectEqual(@as(u8, 0), byte);
+    }
+
+    // 回环地址
+    const loopback = ipv6FromString("::1");
+    try testing.expect(loopback != null);
+    try testing.expectEqual(@as(u8, 0), loopback.?[15]);
+    try testing.expectEqual(@as(u8, 1), loopback.?[15]);
+}

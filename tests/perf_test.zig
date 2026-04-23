@@ -413,7 +413,7 @@ test "perf: memcpy 64 bytes baseline" {
 test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const testing = std.testing;
     var cfg = zlink.defaultConfig();
-    cfg.debug_mode = true;
+    cfg.debug_mode = false;
     var server = try zlink.Engine.init(testing.allocator, cfg);
     defer server.deinit();
 

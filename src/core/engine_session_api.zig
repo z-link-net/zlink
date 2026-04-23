@@ -616,8 +616,11 @@ pub fn sessionL4Proto(session: anytype) EventL4Proto {
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     if (ev.typ == .recv_ready and ev.conn != null and self.pending_event_count > 0) {
         var i: usize = 0;
-        while (i < self.pending_event_count) : (i += 1) {
-            const idx = (self.pending_event_head + i) % event_q.MAX_PENDING_EVENTS;
+        const max_search = @min(self.pending_event_count, 16); // 限制搜索深度，防止高负载下的 O(N) 性能塌缩
+        while (i < max_search) : (i += 1) {
+            // 从队尾向队头搜索，因为最近推入的事件最有可能属于同一连接
+            const rev_idx = (self.pending_event_count - 1 - i);
+            const idx = (self.pending_event_head + rev_idx) % event_q.MAX_PENDING_EVENTS;
             const pending = &self.pending_events[idx];
             if (pending.typ == .recv_ready and pending.conn != null and pending.conn.?.slot == ev.conn.?.slot and pending.conn.?.generation == ev.conn.?.generation) {
                 pending.readable_bytes +|= ev.readable_bytes;

@@ -72,6 +72,29 @@ pub fn deliverOoo(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing)
     return delivered;
 }
 
+/// 处理接收到的 TCP 数据包 (整合 In-order 极速路径与 OOO 逻辑)
+pub fn processRxData(
+    session: *table_mod.TcpSession,
+    pkt: *buffer_mod.PacketBuf,
+    seq: u32,
+    ring: *spsc_ring_mod.SpscRing,
+    pool: *pool_mod.Pool,
+    max_ooo_bytes: u32,
+) u32 {
+    // 1. In-order 极速路径: 无空洞且 Ring 有空间
+    // 此时完全绕过 OOO 链表操作
+    if (session.ooo_list == null and seq == session.rcv_nxt) {
+        if (ring.push(pkt)) {
+            session.rcv_nxt += pkt.data_len;
+            return pkt.data_len;
+        }
+    }
+
+    // 2. 慢速路径: 乱序报文或 Ring 暂时满
+    insertOoo(session, pkt, seq, pool, max_ooo_bytes);
+    return deliverOoo(session, ring);
+}
+
 test "ooo insert drops packet when max_ooo_bytes is reached" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);

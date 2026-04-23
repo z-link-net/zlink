@@ -181,8 +181,7 @@ pub fn insertAndDeliverOoo(
     max_ooo_bytes: u32,
 ) u32 {
     const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
-    tcp_ooo.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, pool, max_ooo_bytes);
-    return tcp_ooo.deliverOoo(&session.tcp_ctrl, ring);
+    return tcp_ooo.processRxData(&session.tcp_ctrl, buf, tcp.seq_num, ring, pool, max_ooo_bytes);
 }
 
 /// 构造 TCP 控制包
@@ -380,8 +379,7 @@ inline fn isAckOnlyEstablishedHotPath(session: *const session_table_mod.Session,
         !tcp.sack_permitted and
         tcp.sack_blocks_len == 0 and
         session.tcp_ctrl.rtx_list == null and
-        session.tcp_ctrl.snd_una == 0 and
-        session.tcp_ctrl.snd_nxt == 0;
+        tcp.ack_num == session.tcp_ctrl.snd_una;
 }
 
 fn processMatchedSession(
@@ -449,10 +447,9 @@ fn processMatchedSession(
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
         const tcp_ooo_hot = @import("../l4/tcp/tcp_ooo.zig");
-        tcp_ooo_hot.insertOoo(&session.tcp_ctrl, buf, tcp.seq_num, &self.pool, max_ooo_bytes);
-        outcome.free_buf = false;
         const ring = try self.ensureRxRing(conn.slot);
-        outcome.delivered = tcp_ooo_hot.deliverOoo(&session.tcp_ctrl, ring);
+        outcome.delivered = tcp_ooo_hot.processRxData(&session.tcp_ctrl, buf, tcp.seq_num, ring, &self.pool, max_ooo_bytes);
+        outcome.free_buf = false;
         probeAdd(debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         if (outcome.delivered > 0) outcome.event_type = .recv_ready;

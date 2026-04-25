@@ -394,6 +394,70 @@ pub const Engine = struct {
         probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
 
+/// 高级硬件加速解析器
+/// Advanced hardware-accelerated parsers
+const FastParser = struct {
+    /// 使用 AVX-512 指令集的一键式报文解析
+    inline fn parseTcpIpv4AVX512(data: [*]const u8) ?struct { meta: tcp_impl.TcpParsedMeta, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr } {
+        // 编译时/运行时检查 CPU 特性
+        if (!builtin.cpu.arch.isX86() or !std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) return null;
+
+        // 一次性装载 64 字节到 ZMM 寄存器
+        const header = @as(@Vector(64, u8), data[0..64].*);
+
+        // 协议特征比对 (使用 @shuffle 在寄存器内并行移动数据)
+        const eth_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 12, 13 });
+        const eth_type = @as(u16, @bitCast(eth_v));
+        if (eth_type != 0x0008) return null; 
+
+        if (header[14] != 0x45) return null; 
+        if (header[23] != 0x06) return null; 
+
+        const tcp_off_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 46, 47 });
+        const tcp_off_raw = @as(u16, @bitCast(tcp_off_v));
+        const tcp_hlen = @as(u8, @intCast((@byteSwap(tcp_off_raw) >> 12) & 0xF)) * 4;
+        if (tcp_hlen != 20) return null; 
+
+        const tcp_flags = @as(u8, @intCast(@byteSwap(tcp_off_raw) & 0x3F));
+        if ((tcp_flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return null;
+
+        // 提取 5 元组相关字段
+        const src_ip = std.mem.readInt(u32, data[26..30], .big);
+        const dst_ip = std.mem.readInt(u32, data[30..34], .big);
+        const src_port = std.mem.readInt(u16, data[34..36], .big);
+        const dst_port = std.mem.readInt(u16, data[36..38], .big);
+
+        const seq_num = std.mem.readInt(u32, data[38..42], .big);
+        const ack_num = std.mem.readInt(u32, data[42..46], .big);
+        const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
+
+        var peer_mac: types.MacAddr = undefined;
+        @memcpy(&peer_mac, data[6..12]);
+
+        return .{
+            .src_ip = src_ip,
+            .dst_ip = dst_ip,
+            .peer_mac = peer_mac,
+            .meta = tcp_impl.TcpParsedMeta{
+                .src_port = src_port,
+                .dst_port = dst_port,
+                .seq_num = seq_num,
+                .ack_num = ack_num,
+                .flags = tcp_flags,
+                .hlen = 20,
+                .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
+                .flow_hash = @import("../session/types.zig").hashKey(.{
+                    .proto = .tcp,
+                    .local_ip = dst_ip,
+                    .local_port = dst_port,
+                    .remote_ip = src_ip,
+                    .remote_port = src_port,
+                }),
+            },
+        };
+    }
+};
+
     /// 处理单帧（内部）
     fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
         const debug_mode = self.cfg.debug_mode;
@@ -403,8 +467,22 @@ pub const Engine = struct {
         if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
 
         const data_ptr = l2_buf.buf_addr + l2_buf.data_off;
+        
+        // Stage 0: AVX-512 Hardware Fast Path (Optional)
+        if (l2_buf.data_len >= 64) {
+            if (FastParser.parseTcpIpv4AVX512(data_ptr)) |res| {
+                const l3_t0 = probeNow(debug_mode);
+                tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta) catch |err| {
+                    self.pool.free(l2_buf);
+                    return err;
+                };
+                probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                return;
+            }
+        }
+
         if (l2_buf.data_len >= 54) {
-            // Unified Fast Path: Pre-parse Eth/IP/TCP in one go
+            // Stage 1: Generic Unified Fast Path
             const eth_type = std.mem.readInt(u16, data_ptr[12..14], .big);
             if (eth_type == 0x0800) { // IPv4
                 const ip_ver_ihl = data_ptr[14];

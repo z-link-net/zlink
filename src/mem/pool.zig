@@ -40,6 +40,13 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             meta: buffer.Buffer,
             data: [size]u8 align(BUFFER_ALIGN),
             next_free: ?u32,
+            _padding: [computePadding(size)]u8 = undefined,
+            
+            fn computePadding(comptime s: u16) usize {
+                const total = @sizeOf(buffer.Buffer) + s + 4;
+                const aligned = ((total + BUFFER_ALIGN - 1) / BUFFER_ALIGN) * BUFFER_ALIGN;
+                return aligned - total;
+            }
         };
 
         pub fn init(allocator: std.mem.Allocator, owner: core.CoreId) core.Error!Self {

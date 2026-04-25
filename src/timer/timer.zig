@@ -81,6 +81,7 @@ pub const Timer = struct {
     wheel_fired_head: u32,
     wheel_fired_count: u32,
     wheel_next_deadline: ?u64,
+    active_count: u32,
 
     const WheelCtx = struct {
         timer: *Timer,
@@ -148,6 +149,7 @@ pub const Timer = struct {
             .wheel_fired_head = 0,
             .wheel_fired_count = 0,
             .wheel_next_deadline = null,
+            .active_count = 0,
         };
     }
 
@@ -188,6 +190,7 @@ pub const Timer = struct {
         if (self.wheel_next_deadline == null or deadline_ns < self.wheel_next_deadline.?) {
             self.wheel_next_deadline = deadline_ns;
         }
+        self.active_count += 1;
 
         return timer_id;
     }
@@ -201,11 +204,13 @@ pub const Timer = struct {
             if (entry.active and entry.id == id) {
                 const deadline_ns = entry.deadline_ns;
                 entry.active = false;
+                self.active_count -= 1;
                 _ = self.id_to_idx.remove(id);
                 self.releaseEntry(idx);
                 if (self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
                     self.recomputeWheelNextDeadline();
                 }
+                return;
             }
         }
     }
@@ -226,9 +231,14 @@ pub const Timer = struct {
     /// - 使用位运算替代模运算
     /// - 减少函数调用开销
     pub fn pollBatch(self: *Timer, now_ns: u64, out: []Event) usize {
+        const now_tick = nsToTickFloor(now_ns);
+        if (self.active_count == 0) {
+            self.wheel.current_tick = now_tick;
+            return 0;
+        }
+
         var count: usize = 0;
         var need_recompute_wheel_deadline = false;
-        const now_tick = nsToTickFloor(now_ns);
         self.wheel.advance(now_tick);
 
         // 批处理：尽可能填满 out 数组
@@ -255,6 +265,7 @@ pub const Timer = struct {
                 need_recompute_wheel_deadline = true;
             }
             entry.active = false;
+            self.active_count -= 1;
             _ = self.id_to_idx.remove(entry.id);
             self.releaseEntry(idx);
         }
@@ -295,12 +306,19 @@ pub const Timer = struct {
     }
 
     fn recomputeWheelNextDeadline(self: *Timer) void {
+        if (self.active_count == 0) {
+            self.wheel_next_deadline = null;
+            return;
+        }
         var min_deadline: ?u64 = null;
+        var found: u32 = 0;
         for (self.entries) |entry| {
             if (!entry.active) continue;
             if (min_deadline == null or entry.deadline_ns < min_deadline.?) {
                 min_deadline = entry.deadline_ns;
             }
+            found += 1;
+            if (found >= self.active_count) break;
         }
         self.wheel_next_deadline = min_deadline;
     }

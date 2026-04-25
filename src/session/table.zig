@@ -101,6 +101,11 @@ pub const TcpSession = struct {
     // 覆盖 rcv_nxt 之后的 8 个 MSS 窗口，实现乱序 O(1) 处理
     ooo_slots: [8]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 8,
 
+    // OOO 分段位图 (方案 3: Segmented Bitmap)
+    // 覆盖 rcv_nxt 之后的 64 个段，每个 bit 对应一个 slot
+    ooo_bitmap: u64 = 0,
+    ooo_bitmap_slots: [64]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 64,
+
     // Fast Path 路由缓存
     dst_mac: [6]u8 = [_]u8{0} ** 6,
 };

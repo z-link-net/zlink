@@ -179,9 +179,10 @@ pub fn insertAndDeliverOoo(
     pool: *pool_mod.Pool,
     ring: *@import("../mem/spsc_ring.zig").SpscRing,
     max_ooo_bytes: u32,
+    mode: @import("config.zig").OooMode,
 ) u32 {
     const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
-    return tcp_ooo.processRxData(&session.tcp_ctrl, buf, tcp.seq_num, ring, pool, max_ooo_bytes);
+    return tcp_ooo.processRxData(&session.tcp_ctrl, buf, tcp.seq_num, ring, pool, max_ooo_bytes, mode);
 }
 
 /// 构造 TCP 控制包
@@ -494,9 +495,8 @@ fn processMatchedSession(
         const ring_t0 = probeNow(debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const tcp_ooo_hot = @import("../l4/tcp/tcp_ooo.zig");
         const ring = try self.ensureRxRing(conn.slot);
-        outcome.delivered = tcp_ooo_hot.processRxData(&session.tcp_ctrl, buf, tcp.seq_num, ring, &self.pool, max_ooo_bytes);
+        outcome.delivered = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -566,7 +566,7 @@ fn processMatchedSession(
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
         const ring = try self.ensureRxRing(conn.slot);
-        outcome.delivered = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, max_ooo_bytes);
+        outcome.delivered = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {

@@ -90,6 +90,16 @@ pub const Config = struct {
     debug_mode: bool = false,
 };
 
+/// TCP 乱序重组模式
+pub const OooMode = enum {
+    /// 传统单链表 (O(N) 复杂度，适合轻量级环境)
+    list,
+    /// 方案 1: 快速插槽 (O(1) 快速处理微乱序)
+    fast_slots,
+    /// 方案 3: 分段位图 (高性能零拷贝，适合重负载)
+    bitmap_segmented,
+};
+
 /// TCP 相关协议参数配置
 pub const TcpConfig = struct {
     /// 初始拥塞窗口大小 (MSS倍数)
@@ -106,6 +116,8 @@ pub const TcpConfig = struct {
     default_ctrl_window: u16 = 65535,
     /// 是否启用 RX fast path
     rx_fastpath_enabled: bool = true,
+    /// TCP 乱序重组模式选择
+    ooo_mode: OooMode = .list,
     /// TX 内联 payload 上限（字节）
     tx_inline_payload_cap: u16 = 1500,
     /// ICMPv4 Echo 回复限速窗口大小（每 window_frames 帧采样一次）

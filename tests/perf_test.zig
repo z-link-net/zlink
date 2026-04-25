@@ -154,21 +154,10 @@ test "perf: ethernet frame parse" {
     raw[12] = 0x08;
     raw[13] = 0x00;
 
-    var buf = zlink.buffer.Buffer{
-        .buf_addr = &raw,
-        .data_off = 0,
-        .data_len = 64,
-        .buf_len = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .ol_flags = 0,
-        .next = null,
-        .l2_len = 0,
-        .l3_len = 0,
-        .l4_len = 0,
-        .seq = 0,
-        .tx_time_ns = 0,
-    };
+    var buf = zlink.buffer.Buffer.init(&raw);
+    buf.data_len = 64;
+    buf.buf_len = 64;
+    buf.refcnt = 1;
 
     const Ctx = struct { buf: *zlink.buffer.Buffer };
     const ctx = Ctx{ .buf = &buf };
@@ -209,21 +198,10 @@ test "perf: ipv4 header parse" {
     raw[18] = 0x01;
     raw[19] = 0x02; // dst
 
-    var buf = zlink.buffer.Buffer{
-        .buf_addr = &raw,
-        .data_off = 0,
-        .data_len = 64,
-        .buf_len = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .ol_flags = 0,
-        .next = null,
-        .l2_len = 0,
-        .l3_len = 0,
-        .l4_len = 0,
-        .seq = 0,
-        .tx_time_ns = 0,
-    };
+    var buf = zlink.buffer.Buffer.init(&raw);
+    buf.data_len = 64;
+    buf.buf_len = 64;
+    buf.refcnt = 1;
 
     const Ctx = struct { buf: *zlink.buffer.Buffer };
     const ctx = Ctx{ .buf = &buf };
@@ -248,21 +226,11 @@ test "perf: tcp write+parse roundtrip" {
 
     const result = runProbe("TCP 头写入+解析往返", 500_000, ctx, struct {
         fn run(c: Ctx) void {
-            var buf = zlink.buffer.Buffer{
-                .buf_addr = c.storage.ptr,
-                .data_off = @intCast(c.storage.len),
-                .data_len = 0,
-                .buf_len = @intCast(c.storage.len),
-                .owner_core = 0,
-                .refcnt = 1,
-                .ol_flags = 0,
-                .next = null,
-                .l2_len = 0,
-                .l3_len = 0,
-                .l4_len = 0,
-                .seq = 0,
-                .tx_time_ns = 0,
-            };
+            var buf = zlink.buffer.Buffer.init(c.storage.ptr);
+            buf.data_off = @intCast(c.storage.len);
+            buf.data_len = 0;
+            buf.buf_len = @intCast(c.storage.len);
+            buf.refcnt = 1;
             const offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK);
             zlink.tcp.write(&buf, .{
                 .src_port = 12345,
@@ -432,7 +400,6 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     var out_buf: [2048]u8 = undefined;
     server.resetPerfProbe();
 
-
     // Pre-allocate and pre-build packets to remove build overhead from timing
     const prebuilt_count = 4096;
     var prebuilt_pkts = try testing.allocator.alloc(*zlink.buffer.PacketBuf, prebuilt_count);
@@ -444,21 +411,11 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         pkt.data_off = pkt.buf_len;
         pkt.data_len = 0;
 
-        var buf = zlink.buffer.Buffer{
-            .buf_addr = pkt.buf_addr,
-            .data_off = pkt.buf_len,
-            .data_len = 0,
-            .buf_len = pkt.buf_len,
-            .owner_core = 0,
-            .refcnt = 1,
-            .ol_flags = 0,
-            .next = null,
-            .l2_len = 0,
-            .l3_len = 0,
-            .l4_len = 0,
-            .seq = 0,
-            .tx_time_ns = 0,
-        };
+        var buf = zlink.buffer.Buffer.init(pkt.buf_addr);
+        buf.data_off = pkt.buf_len;
+        buf.data_len = 0;
+        buf.buf_len = pkt.buf_len;
+        buf.refcnt = 1;
 
         try zlink.buffer.copyFrom(&buf, &payload);
         const offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK);
@@ -486,7 +443,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
 
     const batch_size = 32;
     var i: usize = 0;
-    
+
     // Start timing ONLY the protocol processing
     const start_ns = PerfTimer.nowNs();
 
@@ -499,7 +456,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
 
         while (i < prebuilt_count) {
             const current_batch = @min(batch_size, prebuilt_count - i);
-            
+
             // 注意：ingestBatch 会在处理完后释放 PacketBuf
             // 但在我们的测试中，由于我们是循环复用，我们需要手动增加引用计数或者重新分配
             // 为了最纯粹的测试协议栈，我们在这里简单的重新 ref 它们 (模拟从驱动环里拿出来)
@@ -508,7 +465,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
             }
 
             server.ingestBatch(prebuilt_pkts[i .. i + current_batch], 0);
-            
+
             _ = server.pollEvent();
 
             while (true) {
@@ -586,7 +543,7 @@ test "perf: tcp rx ooo stress" {
 
     const iterations = 4096; // 必须小于 pool size
     const payload: [1400]u8 = [_]u8{'X'} ** 1400;
-    
+
     const prebuilt_pkts = try testing.allocator.alloc(*zlink.buffer.PacketBuf, iterations);
     defer testing.allocator.free(prebuilt_pkts);
 
@@ -595,28 +552,27 @@ test "perf: tcp rx ooo stress" {
         const base_seq = 1000;
         const reorder_idx = if (idx % 2 == 0) idx + 1 else idx - 1;
         const seq = base_seq + @as(u32, @intCast(reorder_idx)) * 1400;
-        
+
         const pkt = try server.pool.alloc(0, 1500);
         pkt.data_off = pkt.buf_len;
         pkt.data_len = 0;
 
-        var buf = zlink.buffer.Buffer{
-            .buf_addr = pkt.buf_addr,
-            .data_off = pkt.buf_len,
-            .data_len = 0,
-            .buf_len = pkt.buf_len,
-            .owner_core = 0,
-            .refcnt = 1,
-            .ol_flags = 0,
-            .next = null,
-            .l2_len = 0, .l3_len = 0, .l4_len = 0, .seq = 0, .tx_time_ns = 0,
-        };
+        var buf = zlink.buffer.Buffer.init(pkt.buf_addr);
+        buf.data_off = pkt.buf_len;
+        buf.data_len = 0;
+        buf.buf_len = pkt.buf_len;
+        buf.refcnt = 1;
 
         try zlink.buffer.copyFrom(&buf, &payload);
         try zlink.tcp.write(&buf, .{
-            .src_port = 12345, .dst_port = 8080, .seq_num = seq, .ack_num = 1,
+            .src_port = 12345,
+            .dst_port = 8080,
+            .seq_num = seq,
+            .ack_num = 1,
             .data_offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK),
-            .window = 65535, .checksum = 0, .urgent_ptr = 0,
+            .window = 65535,
+            .checksum = 0,
+            .urgent_ptr = 0,
         });
         try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.tcp), @intCast(buf.data_len)));
         try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
@@ -627,10 +583,10 @@ test "perf: tcp rx ooo stress" {
 
     var out_buf: [2048]u8 = undefined;
     const start_ns = PerfTimer.nowNs();
-    
+
     server.ingestBatch(prebuilt_pkts, 0);
     _ = server.pollEvent();
-    
+
     while (true) {
         const n = recvInto(&server, conn, out_buf[0..]) catch |err| {
             if (err == error.WouldBlock) break;
@@ -674,18 +630,23 @@ test "perf: tcp rx multi-conn stress" {
         pkt.data_off = pkt.buf_len;
         pkt.data_len = 0;
 
-        var buf = zlink.buffer.Buffer{
-            .buf_addr = pkt.buf_addr, .data_off = pkt.buf_len, .data_len = 0, .buf_len = pkt.buf_len,
-            .owner_core = 0, .refcnt = 1, .ol_flags = 0, .next = null,
-            .l2_len = 0, .l3_len = 0, .l4_len = 0, .seq = 0, .tx_time_ns = 0,
-        };
+        var buf = zlink.buffer.Buffer.init(pkt.buf_addr);
+        buf.data_off = pkt.buf_len;
+        buf.data_len = 0;
+        buf.buf_len = pkt.buf_len;
+        buf.refcnt = 1;
 
         try zlink.buffer.copyFrom(&buf, &payload);
         // 为了模拟真实 lookup，我们需要不同的 IP/Port
         try zlink.tcp.write(&buf, .{
-            .src_port = @as(u16, @intCast(10000 + conn_idx)), .dst_port = 8080, .seq_num = 1000, .ack_num = 1,
+            .src_port = @as(u16, @intCast(10000 + conn_idx)),
+            .dst_port = 8080,
+            .seq_num = 1000,
+            .ack_num = 1,
             .data_offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK),
-            .window = 65535, .checksum = 0, .urgent_ptr = 0,
+            .window = 65535,
+            .checksum = 0,
+            .urgent_ptr = 0,
         });
         try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0x01020304 + @as(u32, @intCast(conn_idx)), 0xC0A80102, @intFromEnum(zlink.Proto.tcp), @intCast(buf.data_len)));
         try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
@@ -697,18 +658,18 @@ test "perf: tcp rx multi-conn stress" {
         if (server.sessions.findTcpConnForPacketFamily(0xC0A80102, 8080, 0x01020304 + @as(u32, @intCast(conn_idx)), @as(u16, @intCast(10000 + conn_idx)), .ipv4)) |session| {
             _ = session;
         } else {
-             // 如果没找到，手动设置 key (这在真实场景中是通过 SYN 握手完成的)
-             if (server.sessions.getByConnHandle(conns[conn_idx])) |session| {
-                 session.key.remote_ip = 0x01020304 + @as(u32, @intCast(conn_idx));
-                 session.key.remote_port = @as(u16, @intCast(10000 + conn_idx));
-                 session.tcp_state = .established;
-             }
+            // 如果没找到，手动设置 key (这在真实场景中是通过 SYN 握手完成的)
+            if (server.sessions.getByConnHandle(conns[conn_idx])) |session| {
+                session.key.remote_ip = 0x01020304 + @as(u32, @intCast(conn_idx));
+                session.key.remote_port = @as(u16, @intCast(10000 + conn_idx));
+                session.tcp_state = .established;
+            }
         }
     }
 
     var out_buf: [2048]u8 = undefined;
     const start_ns = PerfTimer.nowNs();
-    
+
     var i: usize = 0;
     while (i < total_iterations) {
         const batch = @min(32, total_iterations - i);

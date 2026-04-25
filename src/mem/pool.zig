@@ -46,23 +46,11 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             const slots = allocator.alloc(BufferSlot, pool_size) catch return core.Error.NoMem;
 
             for (slots, 0..) |*slot, i| {
-                slot.meta = buffer.Buffer{
-                    .buf_addr = @ptrCast(&slot.data),
-                    .data_off = size,
-                    .data_len = 0,
-                    .buf_len = size,
-                    .owner_core = owner,
-                    .refcnt = 0,
-                    .ol_flags = 0,
-                    .next = null,
-                    .l2_len = 0,
-                    .l3_len = 0,
-                    .l4_len = 0,
-                    .seq = 0,
-                    .tx_time_ns = 0,
-                    .free_cb = null,
-                    .free_ctx = null,
-                };
+                slot.meta = buffer.Buffer.init(@ptrCast(&slot.data));
+                slot.meta.data_off = size;
+                slot.meta.buf_len = size;
+                slot.meta.owner_core = owner;
+                slot.meta.refcnt = 0;
                 slot.next_free = if (i < pool_size - 1) @as(u32, @intCast(i + 1)) else null;
             }
 

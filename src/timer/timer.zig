@@ -14,9 +14,16 @@ const wheel_mod = @import("wheel.zig");
 /// Timer ID type
 pub const TimerId = u32;
 
-/// 最大定时器数量
-/// Maximum number of timers
+/// 最大定时器数量（必须是 2 的幂次）
+/// 65536 = 2^16，支持位运算优化
 pub const MAX_TIMERS = 65536;
+comptime {
+    std.debug.assert(MAX_TIMERS > 0);
+    std.debug.assert((MAX_TIMERS & (MAX_TIMERS - 1)) == 0);
+}
+
+/// 定时器触发队列掩码：用于替代模运算
+pub const TIMER_FIRED_MASK: u32 = MAX_TIMERS - 1;
 
 /// 定时器事件类型
 /// Timer event type
@@ -203,20 +210,33 @@ pub const Timer = struct {
         }
     }
 
-    /// 轮询到期事件
-    /// Poll expired events
+    /// 轮询到期事件（批处理优化版）
+    /// Poll expired events (batch optimized)
     /// 参数 now_ns: 当前时间 (纳秒时间戳)
     /// 参数 out: 输出事件数组
     /// 返回: 到期事件数量
     pub fn poll(self: *Timer, now_ns: u64, out: []Event) usize {
+        return pollBatch(self, now_ns, out);
+    }
+
+    /// 批量轮询到期事件
+    /// Batch poll expired events
+    /// 核心优化：
+    /// - 一次推进时间轮，批量处理所有到期事件
+    /// - 使用位运算替代模运算
+    /// - 减少函数调用开销
+    pub fn pollBatch(self: *Timer, now_ns: u64, out: []Event) usize {
         var count: usize = 0;
         var need_recompute_wheel_deadline = false;
         const now_tick = nsToTickFloor(now_ns);
         self.wheel.advance(now_tick);
 
-        while (count < out.len and self.wheel_fired_count > 0) {
+        // 批处理：尽可能填满 out 数组
+        const batch_size = @min(out.len, self.wheel_fired_count);
+        var i: usize = 0;
+        while (i < batch_size) : (i += 1) {
             const idx = self.wheel_fired[self.wheel_fired_head];
-            self.wheel_fired_head = (self.wheel_fired_head + 1) % MAX_TIMERS;
+            self.wheel_fired_head = (self.wheel_fired_head + 1) & TIMER_FIRED_MASK;
             self.wheel_fired_count -= 1;
 
             const entry = &self.entries[idx];
@@ -264,7 +284,7 @@ pub const Timer = struct {
 
     fn enqueueWheelFired(self: *Timer, entry_idx: u32) void {
         if (self.wheel_fired_count >= MAX_TIMERS) return;
-        const tail = (self.wheel_fired_head + self.wheel_fired_count) % MAX_TIMERS;
+        const tail = (self.wheel_fired_head + self.wheel_fired_count) & TIMER_FIRED_MASK;
         self.wheel_fired[tail] = entry_idx;
         self.wheel_fired_count += 1;
     }

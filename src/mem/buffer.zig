@@ -5,27 +5,105 @@
 /// - 管理网络数据包的内存缓冲区
 /// - 支持高效的头部添加和数据裁剪
 /// - 支持引用计数实现零拷贝
+///
+/// 性能优化：
+/// - Hot/Cold 数据分离，Hot 数据严格对齐到 64 字节 Cache Line
+/// - 减少 Cache Miss，提升包处理性能
+const std = @import("std");
 const core = @import("../core/types.zig");
 
-pub const PacketBuf = struct {
-    // --- Cache Line 1 (Hot Data) ---
-    buf_addr: [*]u8, // 预分配的底层物理内存起始指针
-    ol_flags: u64, // 硬件卸载标志
-    data_off: u16, // 有效数据偏移
-    data_len: u16, // 有效数据长度
-    buf_len: u16, // 缓冲区总大小
-    refcnt: u16, // 引用计数
-    owner_core: core.CoreId, // 核心 ID
-    l2_len: u8,
-    l3_len: u8,
-    l4_len: u8,
-    // --- Cache Line 2 (Control & Metadata) ---
+/// Cache Line 大小（x86_64 典型值）
+const CACHE_LINE_SIZE = 64;
+
+/// Hot 数据：包处理快速路径频繁访问的字段
+/// 严格对齐到 64 字节 Cache Line，避免伪共享
+pub const PacketBufHot = extern struct {
+    // 8 + 8 + 2 + 2 + 2 + 2 + 2 + 1 + 1 + 1 = 29 bytes
+    buf_addr: [*]u8, // 8 bytes - 数据指针
+    ol_flags: u64, // 8 bytes - 硬件卸载标志
+    data_off: u16, // 2 bytes - 有效数据偏移
+    data_len: u16, // 2 bytes - 有效数据长度
+    buf_len: u16, // 2 bytes - 缓冲区总大小
+    refcnt: u16, // 2 bytes - 引用计数
+    owner_core: core.CoreId, // 2 bytes - 核心 ID
+    l2_len: u8, // 1 byte
+    l3_len: u8, // 1 byte
+    l4_len: u8, // 1 byte
+    // 填充到 64 字节 Cache Line
+    _padding: [35]u8 = [_]u8{0} ** 35,
+
+    comptime {
+        if (@sizeOf(PacketBufHot) != CACHE_LINE_SIZE) {
+            @compileError("PacketBufHot must be exactly 64 bytes (one cache line)");
+        }
+    }
+};
+
+/// Cold 数据：包处理慢路径或控制路径访问的字段
+pub const PacketBufCold = struct {
     next: ?*PacketBuf, // 链表指针
     seq: u32, // TCP 序列号
     tx_time_ns: u64, // 发送时间戳
     free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
     free_ctx: ?*anyopaque = null, // 释放上下文
+};
 
+/// 完整的包缓冲区：Hot + Cold 分离
+/// Hot 字段在前，严格对齐到 64 字节 Cache Line
+/// Cold 字段在后，用于慢路径访问
+/// 保持字段直接暴露以兼容现有代码
+/// 使用 extern struct 防止 Zig 编译器重排字段
+pub const PacketBuf = extern struct {
+    // Hot 数据：包处理快速路径频繁访问的字段 (64 bytes)
+    buf_addr: [*]u8, // 8 bytes - 数据指针
+    ol_flags: u64, // 8 bytes - 硬件卸载标志
+    data_off: u16, // 2 bytes - 有效数据偏移
+    data_len: u16, // 2 bytes - 有效数据长度
+    buf_len: u16, // 2 bytes - 缓冲区总大小
+    refcnt: u16, // 2 bytes - 引用计数
+    owner_core: core.CoreId, // 2 bytes - 核心 ID
+    l2_len: u8, // 1 byte
+    l3_len: u8, // 1 byte
+    l4_len: u8, // 1 byte
+    _padding: [35]u8 = [_]u8{0} ** 35, // 填充到 64 字节 Cache Line
+
+    // Cold 数据：包处理慢路径或控制路径访问的字段
+    next: ?*PacketBuf = null, // 链表指针
+    seq: u32 = 0, // TCP 序列号
+    tx_time_ns: u64 = 0, // 发送时间戳
+    free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
+    free_ctx: ?*anyopaque = null, // 释放上下文
+
+    comptime {
+        // 验证 Hot 数据大小 (8+8+2+2+2+2+2+1+1+1+35 = 64)
+        if (@offsetOf(PacketBuf, "next") != CACHE_LINE_SIZE) {
+            @compileError("Hot data must be exactly 64 bytes (one cache line), got " ++ @typeName(@offsetOf(PacketBuf, "next")));
+        }
+    }
+
+    /// 初始化 Buffer
+    pub fn init(addr: [*]u8) PacketBuf {
+        return PacketBuf{
+            .buf_addr = addr,
+            .ol_flags = 0,
+            .data_off = 0,
+            .data_len = 0,
+            .buf_len = 0,
+            .refcnt = 1,
+            .owner_core = 0,
+            .l2_len = 0,
+            .l3_len = 0,
+            .l4_len = 0,
+            ._padding = [_]u8{0} ** 35,
+            .next = null,
+            .seq = 0,
+            .tx_time_ns = 0,
+            .free_cb = null,
+            .free_ctx = null,
+        };
+    }
+
+    // --- 便捷方法 ---
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];
     }
@@ -127,20 +205,9 @@ test "buffer prepend and trim" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
-    var buf = Buffer{
-        .buf_addr = &data,
-        .data_off = 32,
-        .data_len = 0,
-        .buf_len = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .ol_flags = 0,
-        .next = null,
-        .l2_len = 0,
-        .l3_len = 0,
-        .l4_len = 0,
-        .seq = 0,
-    };
+    var buf = Buffer.init(&data);
+    buf.data_off = 32;
+    buf.buf_len = 64;
 
     _ = try prepend(&buf, 14);
     try testing.expectEqual(@as(u16, 18), buf.data_off);
@@ -154,20 +221,9 @@ test "buffer append and pull" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
-    var buf = Buffer{
-        .buf_addr = &data,
-        .data_off = 32,
-        .data_len = 0,
-        .buf_len = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .ol_flags = 0,
-        .next = null,
-        .l2_len = 0,
-        .l3_len = 0,
-        .l4_len = 0,
-        .seq = 0,
-    };
+    var buf = Buffer.init(&data);
+    buf.data_off = 32;
+    buf.buf_len = 64;
 
     try append(&buf, "hello");
     try testing.expectEqual(@as(u16, 5), buf.data_len);
@@ -181,20 +237,9 @@ test "buffer copy and slice" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
-    var buf = Buffer{
-        .buf_addr = &data,
-        .data_off = 64,
-        .data_len = 0,
-        .buf_len = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .ol_flags = 0,
-        .next = null,
-        .l2_len = 0,
-        .l3_len = 0,
-        .l4_len = 0,
-        .seq = 0,
-    };
+    var buf = Buffer.init(&data);
+    buf.data_off = 64;
+    buf.buf_len = 64;
 
     try copyFrom(&buf, "test data");
     try testing.expectEqual(@as(u16, 9), buf.data_len);
@@ -205,20 +250,9 @@ test "buffer ol_flags keeps offload and tcp payload metadata separated" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
-    var buf = Buffer{
-        .buf_addr = &data,
-        .data_off = 64,
-        .data_len = 0,
-        .buf_len = 64,
-        .owner_core = 0,
-        .refcnt = 1,
-        .ol_flags = 0,
-        .next = null,
-        .l2_len = 0,
-        .l3_len = 0,
-        .l4_len = 0,
-        .seq = 0,
-    };
+    var buf = Buffer.init(&data);
+    buf.data_off = 64;
+    buf.buf_len = 64;
 
     buf.ol_flags = OL_RX_CSUM_OK | OL_TX_CSUM | OL_TX_TSO;
     setTcpPayloadLenFlag(&buf, 1460);

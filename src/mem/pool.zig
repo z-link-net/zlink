@@ -15,9 +15,9 @@ const core = @import("../core/types.zig");
 const buffer = @import("buffer.zig");
 
 /// 内存池配置常量
-pub const POOL_SIZE_2048 = 4096; // 默认数据包缓冲池大小
-pub const POOL_SIZE_512 = 4096; // 小包缓冲池大小
-pub const POOL_SIZE_256 = 8192; // 控制报文缓冲池大小
+pub const POOL_SIZE_2048 = 131072; // 默认数据包缓冲池大小
+pub const POOL_SIZE_512 = 131072; // 小包缓冲池大小
+pub const POOL_SIZE_256 = 131072; // 控制报文缓冲池大小
 
 pub const BUFFER_SIZE_2048 = 2048;
 pub const BUFFER_SIZE_512 = 512;

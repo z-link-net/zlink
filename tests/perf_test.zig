@@ -603,30 +603,40 @@ test "perf: tcp rx ooo stress" {
 }
 
 test "perf: tcp rx multi-conn stress" {
-    const testing = std.testing;
     var cfg = zlink.defaultConfig();
-    cfg.debug_mode = false;
-    var server = try zlink.Engine.init(testing.allocator, cfg);
+    cfg.tables.max_tcp_conn = 20000;
+    cfg.tables.max_events = 65536;
+    var server = try zlink.Engine.init(std.heap.page_allocator, cfg);
     defer server.deinit();
 
-    const conn_count = 1024;
-    const conns = try testing.allocator.alloc(zlink.ConnHandle, conn_count);
-    defer testing.allocator.free(conns);
+    const conn_count = 10000;
+    const conns = try std.heap.page_allocator.alloc(zlink.ConnHandle, conn_count);
+    defer std.heap.page_allocator.free(conns);
 
     _ = try server.listen(8080);
-    for (conns) |*c| {
-        c.* = try server.createAcceptedTcp(8080);
+    for (conns, 0..) |*c, idx| {
+        c.* = server.createAcceptedTcp(8080) catch |err| {
+            std.debug.print("\n[debug] Failed to create conn {d}: {s}\n", .{idx, @errorName(err)});
+            return err;
+        };
         try server.setTcpRecvNext(c.*, 1000);
+        if (idx % 1000 == 0) {
+            while (server.pollEvent()) |_| {}
+        }
     }
+    std.debug.print("\n[debug] Created {d} conns successfully\n", .{conn_count});
 
-    const total_iterations = 4096;
+    const total_iterations = 20000;
     const payload: [100]u8 = [_]u8{'X'} ** 100;
-    const pkts = try testing.allocator.alloc(*zlink.buffer.PacketBuf, total_iterations);
-    defer testing.allocator.free(pkts);
+    const pkts = try std.heap.page_allocator.alloc(*zlink.buffer.PacketBuf, total_iterations);
+    defer std.heap.page_allocator.free(pkts);
 
     for (pkts, 0..) |*pkt_ptr, idx| {
         const conn_idx = idx % conn_count;
-        const pkt = try server.pool.alloc(0, 512);
+        const pkt = server.pool.alloc(0, 512) catch |err| {
+            std.debug.print("\n[debug] Failed to alloc pkt {d}: {s}\n", .{idx, @errorName(err)});
+            return err;
+        };
         pkt.data_off = pkt.buf_len;
         pkt.data_len = 0;
 
@@ -655,7 +665,7 @@ test "perf: tcp rx multi-conn stress" {
         pkt_ptr.* = pkt;
 
         // 手动绑定 session 关系 (模拟已建立连接)
-        if (server.sessions.findTcpConnForPacketFamily(0xC0A80102, 8080, 0x01020304 + @as(u32, @intCast(conn_idx)), @as(u16, @intCast(10000 + conn_idx)), .ipv4)) |session| {
+        if (server.sessions.findTcpConnForPacketFamily(0xC0A80102, 8080, 0x01020304 + @as(u32, @intCast(conn_idx)), @as(u16, @intCast(10000 + conn_idx)), .ipv4, null)) |session| {
             _ = session;
         } else {
             // 如果没找到，手动设置 key (这在真实场景中是通过 SYN 握手完成的)
@@ -689,7 +699,7 @@ test "perf: tcp rx multi-conn stress" {
     }
 
     const total_ns = PerfTimer.nowNs() - start_ns;
-    std.debug.print("\n[perf] TCP RX Multi-Conn Stress (1024 conns)\n", .{});
+    std.debug.print("\n[perf] TCP RX Multi-Conn Stress (10000 conns)\n", .{});
     std.debug.print("  iterations : {d}\n", .{total_iterations});
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});

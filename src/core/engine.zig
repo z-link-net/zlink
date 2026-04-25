@@ -184,7 +184,7 @@ pub const PacketView = struct {
     data: []const u8,
 };
 
-const MAX_PENDING_EVENTS = 8192;
+const MAX_PENDING_EVENTS = 32768;
 /// 协议核心引擎
 /// Protocol core engine
 pub const Engine = struct {
@@ -579,6 +579,9 @@ const FastParser = struct {
                             return err;
                         };
                         return;
+                    },
+                    @intFromEnum(types.Proto.udp) => {
+                        return self.handleUdpRx(.ipv4, l2_buf);
                     },
                     1 => {
                         @branchHint(.unlikely);

@@ -23,7 +23,7 @@ pub const Config = config_mod.Config;
 
 /// 事件队列最大容量（必须是 2 的幂次）
 /// 8192 = 2^13，支持位运算优化
-pub const MAX_PENDING_EVENTS: usize = 8192;
+pub const MAX_PENDING_EVENTS: usize = 32768;
 comptime {
     // 编译时验证是 2 的幂次
     std.debug.assert(MAX_PENDING_EVENTS > 0);

@@ -360,6 +360,7 @@ pub const SessionTable = struct {
         remote_ip: core.Ipv4Addr,
         remote_port: core.Port,
         family: types.AddressFamily,
+        opt_hash: ?u32,
     ) ?*Session {
         const key = types.PcbKey{
             .proto = .tcp,
@@ -369,7 +370,7 @@ pub const SessionTable = struct {
             .remote_port = remote_port,
         };
 
-        const hash = self.hashKey(key);
+        const hash = if (opt_hash) |h| h % TABLE_SIZE else self.hashKey(key);
         var idx = self.buckets[hash];
 
         while (idx) |i| {
@@ -393,8 +394,9 @@ pub const SessionTable = struct {
         remote_ip: core.Ipv4Addr,
         remote_port: core.Port,
         family: types.AddressFamily,
+        opt_hash: ?u32,
     ) ?*Session {
-        if (findTcpConnByTupleFamily(self, local_ip, local_port, remote_ip, remote_port, family)) |exact| {
+        if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |exact| {
             return exact;
         }
 

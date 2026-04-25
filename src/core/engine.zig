@@ -58,6 +58,7 @@ const icmpv6_mod = @import("../l3/icmpv6.zig");
 const batch_mod = @import("batch.zig");
 const route_mod = @import("../l3/route.zig");
 const arp_mod = @import("../l2/arp.zig");
+const tcp_mod = @import("../l4/tcp/tcp.zig");
 
 // ─── 内部子模块（私有，不通过 lib.zig 暴露） ──────────────────────────────────
 const rx_impl = @import("engine_rx.zig");
@@ -93,6 +94,8 @@ pub const PerfProbe = struct {
     tcp_state_path_ns: u64 = 0,
     ring_ops_ns: u64 = 0,
     packets: u64 = 0,
+    last_flow_hash: u32 = 0,
+    last_conn_handle: ConnHandle = ConnHandle.invalid(),
 };
 
 const TCP_RX_FLOW_CACHE_SIZE = 16384;
@@ -203,6 +206,7 @@ pub const Engine = struct {
     stats: Stats = .{},
     perf_probe: PerfProbe = .{},
     tcp_rx_flow_cache: TcpRxFlowCache = .{},
+    dirty_bitmap_ptr: ?*@import("std").bit_set.StaticBitSet(65536) = null,
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
     pending_event_count: usize = 0,
@@ -398,6 +402,65 @@ pub const Engine = struct {
         self.stats.rx_frames += 1;
         if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
 
+        const data_ptr = l2_buf.buf_addr + l2_buf.data_off;
+        if (l2_buf.data_len >= 54) {
+            // Unified Fast Path: Pre-parse Eth/IP/TCP in one go
+            const eth_type = std.mem.readInt(u16, data_ptr[12..14], .big);
+            if (eth_type == 0x0800) { // IPv4
+                const ip_ver_ihl = data_ptr[14];
+                const ip_proto = data_ptr[23];
+                if (ip_ver_ihl == 0x45 and ip_proto == 6) { // IPv4 (No Options) + TCP
+                    const ip_total_len = std.mem.readInt(u16, data_ptr[16..18], .big);
+                    if (14 + ip_total_len <= l2_buf.data_len) {
+                        const tcp_off = 14 + 20;
+                        const tcp_flags_raw = std.mem.readInt(u16, data_ptr[tcp_off+12..tcp_off+14], .big);
+                        const tcp_hlen = @as(u8, @intCast((tcp_flags_raw >> 12) & 0xF)) * 4;
+                        const tcp_flags = @as(u8, @intCast(tcp_flags_raw & 0x3F));
+                        const has_ctrl = (tcp_flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
+
+                        if (!has_ctrl and tcp_hlen == 20) {
+                            const src_ip = std.mem.readInt(u32, data_ptr[26..30], .big);
+                            const dst_ip = std.mem.readInt(u32, data_ptr[30..34], .big);
+                            const src_port = std.mem.readInt(u16, data_ptr[tcp_off..tcp_off+2], .big);
+                            const dst_port = std.mem.readInt(u16, data_ptr[tcp_off+2..tcp_off+4], .big);
+                            const seq_num = std.mem.readInt(u32, data_ptr[tcp_off+4..tcp_off+8], .big);
+                            const ack_num = std.mem.readInt(u32, data_ptr[tcp_off+8..tcp_off+12], .big);
+                            
+                            var peer_mac: types.MacAddr = undefined;
+                            @memcpy(&peer_mac, data_ptr[6..12]);
+
+                            const flow_hash = @import("../session/types.zig").hashKey(.{
+                                .proto = .tcp,
+                                .local_ip = dst_ip,
+                                .local_port = dst_port,
+                                .remote_ip = src_ip,
+                                .remote_port = src_port,
+                            });
+
+                            const l3_t0 = probeNow(debug_mode);
+                            const meta = tcp_impl.TcpParsedMeta{
+                                .src_port = src_port,
+                                .dst_port = dst_port,
+                                .seq_num = seq_num,
+                                .ack_num = ack_num,
+                                .flags = tcp_flags,
+                                .hlen = 20,
+                                .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
+                                .flow_hash = flow_hash,
+                            };
+
+                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta) catch |err| {
+                                self.pool.free(l2_buf);
+                                return err;
+                            };
+                            probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         const l2_t0 = probeNow(debug_mode);
         const eth_view = ethernet.parse(l2_buf) catch |err| {
             self.pool.free(l2_buf);
@@ -432,7 +495,7 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = probeNow(debug_mode);
                         defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf) catch |err| {
+                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
                             return err;
@@ -470,7 +533,7 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = probeNow(debug_mode);
                         defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf) catch |err| {
+                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
                             return err;
@@ -827,8 +890,8 @@ pub const Engine = struct {
         }
     }
 
-    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
-        return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf);
+    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf, meta: ?tcp_impl.TcpParsedMeta) types.Error!void {
+        return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf, meta);
     }
 
     fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf) types.Error!void {

@@ -614,11 +614,15 @@ pub fn sessionL4Proto(session: anytype) EventL4Proto {
 }
 
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
-    if (ev.typ == .recv_ready and ev.conn != null and self.pending_event_count > 0) {
+    if (ev.typ == .recv_ready and ev.conn != null) {
+        if (self.dirty_bitmap_ptr) |bitmap| {
+            bitmap.set(ev.conn.?.slot);
+            return;
+        }
+
         var i: usize = 0;
-        const max_search = @min(self.pending_event_count, 16); // 限制搜索深度，防止高负载下的 O(N) 性能塌缩
+        const max_search = @min(self.pending_event_count, 16); 
         while (i < max_search) : (i += 1) {
-            // 从队尾向队头搜索，因为最近推入的事件最有可能属于同一连接
             const rev_idx = (self.pending_event_count - 1 - i);
             const idx = (self.pending_event_head + rev_idx) % event_q.MAX_PENDING_EVENTS;
             const pending = &self.pending_events[idx];

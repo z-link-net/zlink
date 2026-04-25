@@ -135,7 +135,7 @@ pub fn handleTcpParsed(
     };
 
     const exact_match = if (family == .ipv4)
-        ctx.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)
+        ctx.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)
     else
         ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
 

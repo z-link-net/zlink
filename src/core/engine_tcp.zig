@@ -578,20 +578,82 @@ fn processMatchedSession(
     return outcome;
 }
 
-pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf) types.Error!void {
+pub const TcpParsedMeta = struct {
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    hlen: u8,
+    payload_len: u16,
+    flow_hash: u32,
+};
+
+pub fn handleTcpRx(
+    self: anytype,
+    l3_proto: EventL3Proto,
+    src_ip: u32,
+    dst_ip: u32,
+    peer_mac: types.MacAddr,
+    buf: *buffer_mod.PacketBuf,
+    meta: ?TcpParsedMeta,
+) types.Error!void {
     const debug_mode = self.cfg.debug_mode;
     const packet_headroom = helpers.packetHeadroom(self.cfg);
     const persist_interval_ns = helpers.persistIntervalNs(self.cfg);
     const max_ooo_bytes = self.cfg.tables.max_ooo_bytes;
     const rx_fastpath_enabled = self.cfg.tcp.rx_fastpath_enabled;
-
-    const tcp_parse_t0 = if (debug_mode) perfNowNs() else 0;
-    const tcp = try tcp_mod.parse(buf);
-    if (debug_mode) self.perf_probe.tcp_parse_ns += perfNowNs() - tcp_parse_t0;
     const family: session_types.AddressFamily = switch (l3_proto) {
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
     };
+
+    var tcp: tcp_mod.TcpView = undefined;
+    var fast_session: ?*session_table_mod.Session = null;
+
+    if (meta) |m| {
+        // Fast path candidate from Engine
+        if (m.flow_hash == self.perf_probe.last_flow_hash) {
+            fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
+        } else if (family == .ipv4) {
+            if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |session| {
+                if (session.tcp_state == .established) {
+                    fast_session = session;
+                    self.perf_probe.last_flow_hash = m.flow_hash;
+                    self.perf_probe.last_conn_handle = session.connHandle();
+                }
+            }
+        }
+
+        if (fast_session != null) {
+            buf.data_off += 14 + 20 + m.hlen;
+            buf.data_len = m.payload_len;
+            tcp = .{
+                .hdr = .{
+                    .src_port = m.src_port,
+                    .dst_port = m.dst_port,
+                    .seq_num = m.seq_num,
+                    .ack_num = m.ack_num,
+                    .data_offset_flags = 0,
+                    .window = 0,
+                    .checksum = 0,
+                    .urgent_ptr = 0,
+                },
+                .seq_num = m.seq_num,
+                .ack_num = m.ack_num,
+                .data_offset = m.hlen,
+                .flags = m.flags,
+                .window = 0,
+                .payload_offset = m.hlen,
+                .payload_len = m.payload_len,
+                .options = &[_]u8{},
+            };
+        } else {
+            tcp = try tcp_mod.parse(buf);
+        }
+    } else {
+        tcp = try tcp_mod.parse(buf);
+    }
 
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
     const has_payload = tcp.payload_len > 0;
@@ -599,21 +661,17 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
 
     if (rx_fastpath_enabled and !has_control_flags) {
         const lookup_t0 = probeNow(debug_mode);
-        const cached_conn = if (family == .ipv4) self.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port) else null;
-        const cache_hit = cached_conn != null;
-        const matched_fast = if (cached_conn) |conn|
-            self.sessions.getByConnHandle(conn)
-        else if (family == .ipv4)
-            self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)
-        else
-            self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+        const matched_fast = if (fast_session) |s| s else blk: {
+            const flow_hash = if (meta) |m| m.flow_hash else null;
+            break :blk if (family == .ipv4)
+                self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)
+            else
+                self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+        };
         probeAdd(debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
 
         if (matched_fast) |session| {
             const conn = session.connHandle();
-            if (family == .ipv4 and !cache_hit and session.tcp_state == .established) {
-                self.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
-            }
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, has_payload, has_ack, max_ooo_bytes, persist_interval_ns, true);
             if (outcome.free_buf) self.pool.free(buf);
             if (outcome.event_type) |event_type| {
@@ -637,7 +695,8 @@ pub fn handleTcpRx(self: anytype, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u
     var matched_conn = result.matched_conn;
     if (matched_conn == null and family == .ipv4) {
         const lookup_t0 = probeNow(debug_mode);
-        if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family)) |session| {
+        const flow_hash = if (meta) |m| m.flow_hash else null;
+        if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
             matched_conn = session.connHandle();
         } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
             matched_conn = session.connHandle();

@@ -8,33 +8,23 @@
 const core = @import("../core/types.zig");
 
 pub const PacketBuf = struct {
-    buf_addr: [*]u8, // 预分配的底层物理内存起始指针 (如 2048 字节)
+    // --- Cache Line 1 (Hot Data) ---
+    buf_addr: [*]u8, // 预分配的底层物理内存起始指针
+    ol_flags: u64, // 硬件卸载标志
+    data_off: u16, // 有效数据偏移
+    data_len: u16, // 有效数据长度
     buf_len: u16, // 缓冲区总大小
-
-    data_off: u16, // 真实有效数据的偏移量 (发包预留 128 字节 headroom)
-    data_len: u16, // 真实有效数据长度
-
-    owner_core: core.CoreId, // 保留为了兼容旧的 core id 概念
-    refcnt: u16, // 引用计数。当 = 0 时，由 pool 回收
-    ol_flags: u64, // 硬件卸载标志 (TX_CSUM, TSO 等)
-
-    next: ?*PacketBuf, // 链表指针，用于处理超过 MTU 的大包 (Scatter/Gather) 或队列
-
-    // L2-L4 头部偏移辅助字段，解析时填充
+    refcnt: u16, // 引用计数
+    owner_core: core.CoreId, // 核心 ID
     l2_len: u8,
     l3_len: u8,
     l4_len: u8,
-
-    // TCP/UDP 辅助状态，用于传输层队列管理
-    seq: u32,
-
-    // 发送时间戳，用于 RTT 估算
-    tx_time_ns: u64,
-
-    /// 释放回调 (用于零拷贝对接)
-    free_cb: ?*const fn (*PacketBuf) void = null,
-    /// 释放回调上下文
-    free_ctx: ?*anyopaque = null,
+    // --- Cache Line 2 (Control & Metadata) ---
+    next: ?*PacketBuf, // 链表指针
+    seq: u32, // TCP 序列号
+    tx_time_ns: u64, // 发送时间戳
+    free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
+    free_ctx: ?*anyopaque = null, // 释放上下文
 
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];

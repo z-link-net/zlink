@@ -81,6 +81,9 @@ pub const TcpSession = struct {
     rttvar: u32 = 0,
     rto: u64 = 0,
 
+    // 累计确认相关
+    unacked_pkts: u8 = 0,
+
     // SACK 相关
     sack_permitted: bool = false,
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
@@ -93,6 +96,10 @@ pub const TcpSession = struct {
     ts_enabled: bool = false,
     ts_recent: u32 = 0,
     ts_recent_update: u64 = 0,
+
+    // OOO 极速插槽 (方案 1: Hybrid Slot Array)
+    // 覆盖 rcv_nxt 之后的 8 个 MSS 窗口，实现乱序 O(1) 处理
+    ooo_slots: [8]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 8,
 
     // Fast Path 路由缓存
     dst_mac: [6]u8 = [_]u8{0} ** 6,
@@ -315,7 +322,6 @@ pub const SessionTable = struct {
             }
             idx = session.next_listener;
         }
-
 
         if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;

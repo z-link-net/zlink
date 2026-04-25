@@ -382,6 +382,20 @@ inline fn isAckOnlyEstablishedHotPath(session: *const session_table_mod.Session,
         tcp.ack_num == session.tcp_ctrl.snd_una;
 }
 
+inline fn isDataOnlyEstablishedHotPath(session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    return session.tcp_state == .established and
+        has_ack and
+        has_payload and
+        (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0 and
+        !session.tcp_ctrl.ts_enabled and
+        tcp.tsval == null and
+        !tcp.sack_permitted and
+        tcp.sack_blocks_len == 0 and
+        session.tcp_ctrl.rtx_list == null and
+        tcp.ack_num == session.tcp_ctrl.snd_una and
+        tcp.seq_num == session.tcp_ctrl.rcv_nxt;
+}
+
 fn processMatchedSession(
     self: anytype,
     session: *session_table_mod.Session,
@@ -415,6 +429,40 @@ fn processMatchedSession(
         self.pool.free(buf);
         probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         outcome.free_buf = false;
+        return outcome;
+    }
+
+    if (isDataOnlyEstablishedHotPath(session, tcp, has_payload, has_ack)) {
+        session.tcp_ctrl.snd_wnd = if (session.tcp_ctrl.wscale_ok)
+            @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+        else
+            @as(u32, tcp.window);
+
+        const ring_t0 = probeNow(debug_mode);
+        buf.data_off += tcp.payload_offset;
+        buf.data_len = tcp.payload_len;
+        const ring = try self.ensureRxRing(conn.slot);
+
+        // In-order fast path deliver
+        if (ring.push(buf)) {
+            session.tcp_ctrl.rcv_nxt += buf.data_len;
+            outcome.delivered = buf.data_len;
+            outcome.free_buf = false;
+
+            // Cumulative ACK: every 2 packets send an ACK
+            session.tcp_ctrl.unacked_pkts += 1;
+            if (session.tcp_ctrl.unacked_pkts >= 2) {
+                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+                session.tcp_ctrl.unacked_pkts = 0;
+            }
+        } else {
+            self.stats.dropped_frames += 1;
+            outcome.free_buf = true;
+        }
+
+        probeAdd(debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+        probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+        if (outcome.delivered > 0) outcome.event_type = .recv_ready;
         return outcome;
     }
 

@@ -81,6 +81,22 @@ pub fn build(b: *std.Build) void {
     const perf_test_step = b.step("test-perf", "Run performance tests");
     perf_test_step.dependOn(&run_perf_tests.step);
 
+    const udp_perf_root = b.createModule(.{
+        .root_source_file = b.path("tests/udp_perf_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    udp_perf_root.addImport("zlink", zlink_mod);
+
+    const udp_perf_exe = b.addExecutable(.{
+        .name = "udp_perf_bench",
+        .root_module = udp_perf_root,
+    });
+    const run_udp_perf = b.addRunArtifact(udp_perf_exe);
+    const udp_perf_step = b.step("run-udp-perf", "Run the UDP performance benchmark");
+    udp_perf_step.dependOn(&run_udp_perf.step);
+
     const perf_release_cmd = b.addSystemCommand(&[_][]const u8{
         b.graph.zig_exe,
         "test",

@@ -135,8 +135,6 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv4View {
     if (buf.data_len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
 
     const data = mem.slice(buf);
-    if (data.len < IPV4_HDR_MIN_SIZE) return core.Error.Invalid;
-
     const ver_ihl = data[0];
     const dscp_ecn = data[1];
     const total_len = std.mem.readInt(u16, data[2..4], .big);

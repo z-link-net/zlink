@@ -23,11 +23,6 @@ pub fn checksumIpv4(proto: u8, src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, len
     sum += @as(u32, length);
 
     var i: usize = 0;
-    while (i + 3 < payload.len) : (i += 4) {
-        sum += @as(u32, readU16Be(payload[i .. i + 2]));
-        sum += @as(u32, readU16Be(payload[i + 2 .. i + 4]));
-    }
-
     while (i + 1 < payload.len) : (i += 2) {
         sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
     }

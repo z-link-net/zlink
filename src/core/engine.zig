@@ -375,12 +375,17 @@ pub const Engine = struct {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
         }
 
-        // 第二阶段：全功能协议栈处理
-        // Stage 2: Full-stack processing
-        for (frames) |pkt| {
-            self.processFrame(pkt) catch {
-                self.stats.dropped_frames += 1;
-            };
+        // 第二阶段：全功能协议栈处理 (4-Way Unrolled)
+        // Stage 2: Full-stack processing (4-Way Unrolled)
+        var i: usize = 0;
+        while (i + 4 <= frames.len) : (i += 4) {
+            self.processFrame(frames[i + 0]) catch { self.stats.dropped_frames += 1; };
+            self.processFrame(frames[i + 1]) catch { self.stats.dropped_frames += 1; };
+            self.processFrame(frames[i + 2]) catch { self.stats.dropped_frames += 1; };
+            self.processFrame(frames[i + 3]) catch { self.stats.dropped_frames += 1; };
+        }
+        while (i < frames.len) : (i += 1) {
+            self.processFrame(frames[i]) catch { self.stats.dropped_frames += 1; };
         }
         probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
@@ -433,14 +438,6 @@ pub const Engine = struct {
                             return err;
                         };
                         return;
-                    },
-                    @intFromEnum(types.Proto.udp) => {
-                        @branchHint(.likely);
-                        self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst) catch |err| {
-                            self.pool.free(l2_buf);
-                            return err;
-                        };
-                        return self.handleUdpRx(.ipv4, l2_buf);
                     },
                     1 => {
                         @branchHint(.unlikely);

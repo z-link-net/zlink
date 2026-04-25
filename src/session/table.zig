@@ -39,6 +39,31 @@ fn getListenerHashSeed() *const [16]u8 {
 pub const TABLE_SIZE = 131072;
 pub const MAX_SESSIONS = 65536;
 
+/// 会话表模式
+pub const TableMode = enum {
+    /// 模式 1: 基础位图探测 (减少无效内存读取)
+    basic_bitmap,
+    /// 模式 2: 位图 + 角度分组 (SIMD 并行查找)
+    grouped_simd,
+    /// 模式 3: 位图 + 角度 + 三维分层 (超大规模总量扩展)
+    hierarchical_3d,
+};
+
+/// 维度 2: 角度分组 (16 字节对齐，适合 L1/L2 Cache Line)
+const SessionGroup = struct {
+    /// 元数据位图: 存储哈希特征值 (H2)
+    /// 0x80: Empty, 0xFE: Deleted, 0x00-0x7F: H2
+    control: [16]u8,
+    /// 槽位索引 (指向实际的 Session 数组)
+    slots: [16]u32,
+};
+
+/// 维度 3: 溢出/备份层 (处理冲突的深度维度)
+const OverflowWay = struct {
+    slots: [8]u32,
+    count: u8,
+};
+
 /// 会话状态
 /// Session state
 pub const SessionState = enum {
@@ -162,6 +187,21 @@ pub const SessionTable = struct {
     allocator: std.mem.Allocator,
     /// 会话条目数组
     sessions: []Session,
+    /// 当前优化的维度模式
+    mode: TableMode = .grouped_simd,
+
+    /// 模式 1: 占用位图 (维度 1 增强)
+    /// 每个 bit 代表 sessions 中的一个槽位是否在使用
+    occupancy_bitmap: ?[]u64 = null,
+
+    /// 模式 2: 角度分组 (维度 2)
+    /// 将哈希寻址平面划分为 16 字节对齐的 SIMD 组
+    groups: ?[]SessionGroup = null,
+
+    /// 模式 3: 溢出层 (维度 3)
+    /// 处理 Y 轴冲突的额外深度空间
+    overflow_tiers: ?[]OverflowWay = null,
+
     /// 哈希桶 (精确 5-tuple)
     buckets: []?u32,
     /// 监听器哈希桶 (泛型 3-tuple: proto, local_ip, local_port)
@@ -235,6 +275,28 @@ pub const SessionTable = struct {
             session.next_listener = null;
         }
 
+        // 分配模式 1 所需的位图 (可选)
+        const occupancy_bitmap = allocator.alloc(u64, (MAX_SESSIONS + 63) / 64) catch null;
+        if (occupancy_bitmap) |bm| @memset(bm, 0);
+
+        // 分配模式 2/3 所需的分组 (可选)
+        const groups = allocator.alloc(SessionGroup, TABLE_SIZE / 16) catch null;
+        if (groups) |gs| {
+            for (gs) |*g| {
+                @memset(&g.control, 0x80); // 0x80 表示 Empty
+                @memset(&g.slots, 0);
+            }
+        }
+
+        // 分配模式 3 所需的溢出层 (可选)
+        const overflow_tiers = allocator.alloc(OverflowWay, TABLE_SIZE / 32) catch null;
+        if (overflow_tiers) |ots| {
+            for (ots) |*ot| {
+                @memset(&ot.slots, 0);
+                ot.count = 0;
+            }
+        }
+
         return SessionTable{
             .allocator = allocator,
             .sessions = sessions,
@@ -242,6 +304,9 @@ pub const SessionTable = struct {
             .listener_buckets = listener_buckets,
             .socket_index = socket_index,
             .pcb_index = pcb_index,
+            .occupancy_bitmap = occupancy_bitmap,
+            .groups = groups,
+            .overflow_tiers = overflow_tiers,
             .free_head = 0,
             .next_socket_id = 1,
             .next_pcb_id = 1,
@@ -266,6 +331,9 @@ pub const SessionTable = struct {
         self.allocator.free(self.listener_buckets);
         self.allocator.free(self.socket_index);
         self.allocator.free(self.pcb_index);
+        if (self.occupancy_bitmap) |bm| self.allocator.free(bm);
+        if (self.groups) |gs| self.allocator.free(gs);
+        if (self.overflow_tiers) |ots| self.allocator.free(ots);
     }
 
     /// 查找会话
@@ -370,9 +438,35 @@ pub const SessionTable = struct {
             .remote_port = remote_port,
         };
 
-        const hash = if (opt_hash) |h| h % TABLE_SIZE else self.hashKey(key);
-        var idx = self.buckets[hash];
+        const hash_val = if (opt_hash) |h| h else self.hashKeyRaw(key);
+        const bucket_idx = hash_val % TABLE_SIZE;
 
+        // 根据当前的维度模式进行查找分发
+        // Dispatch lookup based on current dimensionality mode
+        switch (self.mode) {
+            .basic_bitmap => {
+                // 模式 1: 位图过滤 (维度 1 增强)
+                // 如果位图显示对应槽位为空，直接返回
+                if (self.occupancy_bitmap) |bm| {
+                    if ((bm[bucket_idx / 64] & (@as(u64, 1) << @as(u6, @intCast(bucket_idx % 64)))) == 0) {
+                        return null;
+                    }
+                }
+            },
+            .grouped_simd => {
+                // 模式 2: 位图 + 角度分组 (维度 2)
+                if (self.findInGroupSIMD(hash_val, key, family)) |s| return s;
+                // 如果分组未中，作为容错回退到基础桶查找
+            },
+            .hierarchical_3d => {
+                // 模式 3: 位图 + 角度 + 三维
+                if (self.findInGroupSIMD(hash_val, key, family)) |s| return s;
+                if (self.findInOverflowTier(hash_val, key, family)) |s| return s;
+            },
+        }
+
+        // 基础路径：链地址法 (维度 1)
+        var idx = self.buckets[bucket_idx];
         while (idx) |i| {
             const session = &self.sessions[i];
             if (session.in_use and session.addr_family == family and keyEquals(session.key, key)) {
@@ -381,7 +475,50 @@ pub const SessionTable = struct {
             }
             idx = session.next;
         }
+
         if (self.collect_lookup_stats) self.lookup_misses += 1;
+        return null;
+    }
+
+    /// 模式 2/3: SIMD 组查找实现
+    /// Mode 2/3: SIMD Group lookup implementation
+    inline fn findInGroupSIMD(self: *SessionTable, hash_val: u32, key: types.PcbKey, family: types.AddressFamily) ?*Session {
+        const groups = self.groups orelse return null;
+        const g_idx = (hash_val / 16) % groups.len;
+        const group = &groups[g_idx];
+        const h2 = @as(u8, @intCast(hash_val & 0x7F));
+
+        // 将数组转换为 Vector 进行并行匹配
+        const control_vec: @Vector(16, u8) = group.control;
+        const target: @Vector(16, u8) = @splat(h2);
+        const cmp = control_vec == target;
+        const mask = @as(u16, @bitCast(cmp));
+
+        if (mask != 0) {
+            var m = mask;
+            while (m != 0) {
+                const bit = @ctz(m);
+                const s_idx = group.slots[bit];
+                const s = &self.sessions[s_idx];
+                if (s.in_use and s.addr_family == family and keyEquals(s.key, key)) return s;
+                m &= m - 1;
+            }
+        }
+        return null;
+    }
+
+    /// 模式 3: 三维溢出层查找实现
+    /// Mode 3: 3D Overflow tier lookup implementation
+    inline fn findInOverflowTier(self: *SessionTable, hash_val: u32, key: types.PcbKey, family: types.AddressFamily) ?*Session {
+        const tiers = self.overflow_tiers orelse return null;
+        const t_idx = hash_val % tiers.len;
+        const tier = &tiers[t_idx];
+
+        var i: usize = 0;
+        while (i < tier.count) : (i += 1) {
+            const s = &self.sessions[tier.slots[i]];
+            if (s.in_use and s.addr_family == family and keyEquals(s.key, key)) return s;
+        }
         return null;
     }
 
@@ -525,6 +662,52 @@ pub const SessionTable = struct {
         return session.connHandle();
     }
 
+    /// 获取键的原始哈希值
+    inline fn hashKeyRaw(self: *const SessionTable, key: types.PcbKey) u32 {
+        _ = self;
+        return types.hashKey(key);
+    }
+
+    /// 同步多维索引数据
+    /// Sync multidimensional index data for a new session
+    fn syncMultidimensionalData(self: *SessionTable, idx: u32, key: types.PcbKey) void {
+        const hash = self.hashKeyRaw(key);
+
+        // 模式 1: 更新占用位图 (维度 1 增强)
+        if (self.occupancy_bitmap) |bm| {
+            const b_idx = hash % TABLE_SIZE;
+            bm[b_idx / 64] |= (@as(u64, 1) << @as(u6, @intCast(b_idx % 64)));
+        }
+
+        // 模式 2: 更新 SIMD 分组 (维度 2)
+        if (self.groups) |gs| {
+            const g_idx = (hash / 16) % gs.len;
+            const h2 = @as(u8, @intCast(hash & 0x7F));
+            var group = &gs[g_idx];
+
+            // 使用 SIMD 瞬间寻找第一个空余槽位 (标记为 0x80)
+            const control_vec: @Vector(16, u8) = group.control;
+            const empty_vec: @Vector(16, u8) = @splat(@as(u8, 0x80));
+            const empty_mask = @as(u16, @bitCast(control_vec == empty_vec));
+
+            if (empty_mask != 0) {
+                const free_idx = @ctz(empty_mask);
+                group.control[free_idx] = h2;
+                group.slots[free_idx] = idx;
+            } else {
+                // 模式 3: 溢出层 (如果组已满且启用了维度 3)
+                if (self.overflow_tiers) |ots| {
+                    const t_idx = hash % ots.len;
+                    var tier = &ots[t_idx];
+                    if (tier.count < 8) {
+                        tier.slots[tier.count] = idx;
+                        tier.count += 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// 创建TCP监听器
     /// Create TCP listener
     /// 参数 local: 本地端口
@@ -570,6 +753,9 @@ pub const SessionTable = struct {
         const exact_hash = self.hashKey(key);
         session.next = self.buckets[exact_hash];
         self.buckets[exact_hash] = idx;
+
+        // 核心：同步到多维索引
+        self.syncMultidimensionalData(idx, key);
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
@@ -644,6 +830,9 @@ pub const SessionTable = struct {
         const hash = self.hashKey(key);
         session.next = self.buckets[hash];
         self.buckets[hash] = idx;
+
+        // 核心：同步到多维索引
+        self.syncMultidimensionalData(idx, key);
 
         const listener_hash = self.listenerHashKey(.tcp, 0, local_port);
         session.next_listener = self.listener_buckets[listener_hash];
@@ -732,6 +921,9 @@ pub const SessionTable = struct {
         const hash = self.hashKey(key);
         session.next = self.buckets[hash];
         self.buckets[hash] = idx;
+
+        // 核心：同步到多维索引
+        self.syncMultidimensionalData(idx, key);
 
         const listener_hash = self.listenerHashKey(.tcp, 0, local_port);
         session.next_listener = self.listener_buckets[listener_hash];

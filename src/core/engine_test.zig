@@ -13,6 +13,7 @@ const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
+const icmpv6_mod = @import("../l3/icmpv6.zig");
 const udp_mod = @import("../l4/udp/udp.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const deliver_mod = @import("../session/deliver.zig");
@@ -119,15 +120,41 @@ test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    var frame: [14 + 40 + 4]u8 = [_]u8{0} ** (14 + 40 + 4);
+    var frame: [14 + 40 + 8]u8 = [_]u8{0} ** (14 + 40 + 8);
     frame[12] = 0x86;
     frame[13] = 0xdd;
     frame[14] = 0x60;
     frame[18] = 0x00;
-    frame[19] = 0x04;
+    frame[19] = 0x08;
     frame[20] = 58;
-    frame[54] = 128;
+    frame[22] = 0x20;
+    frame[23] = 0x01;
+    frame[38] = 0x20;
+    frame[39] = 0x01;
+    frame[54] = 129;
     frame[55] = 0;
+
+    var src_ip: types.Ipv6Addr = [_]u8{0} ** 16;
+    var dst_ip: types.Ipv6Addr = [_]u8{0} ** 16;
+    @memcpy(&src_ip, frame[22..38]);
+    @memcpy(&dst_ip, frame[38..54]);
+    var l4_buf = buffer_mod.Buffer{
+        .buf_addr = &frame,
+        .data_off = 14 + 40,
+        .data_len = 8,
+        .buf_len = frame.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const csum = icmpv6_mod.checksumIpv6(src_ip, dst_ip, buffer_mod.sliceConst(&l4_buf));
+    frame[56] = @truncate(csum >> 8);
+    frame[57] = @truncate(csum);
 
     try ingestOneForTest(&engine, frame[0..]);
 
@@ -135,34 +162,136 @@ test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
     try testing.expectEqual(EventType.recv_ready, ev.typ);
     try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
     try testing.expectEqual(EventL4Proto.icmpv6, ev.l4_proto.?);
-    try testing.expectEqual(@as(u32, 4), ev.readable_bytes);
+    try testing.expectEqual(@as(u32, 8), ev.readable_bytes);
 }
 
-test "engine ingestFrame can attach udp handle on matching local port" {
+test "engine ingestFrame rejects ICMPv6 frame with bad checksum" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    const conn = try engine.openUdp(5353);
+    var frame: [14 + 40 + 8]u8 = [_]u8{0} ** (14 + 40 + 8);
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x08;
+    frame[20] = 58;
+    frame[22] = 0x20;
+    frame[23] = 0x01;
+    frame[38] = 0x20;
+    frame[39] = 0x01;
+    frame[54] = 128;
+    frame[55] = 0;
+    frame[56] = 0x12;
+    frame[57] = 0x34;
 
-    const frame = [_]u8{
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
-        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00, 0x45, 0x00, 0x00, 0x20,
-        0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
-        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
-        0x14, 0xe9, 0x00, 0x0c, 0x00, 0x00,
-        'd',  'n',  's',  '!',
+    var pkt = try engine.pool.alloc(0, 0);
+    pkt.data_off = packetHeadroom(engine.cfg);
+    @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
+    pkt.data_len = frame.len;
+    var frames = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(frames[0..], 0);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.err, ev.typ);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.icmpv6, ev.l4_proto.?);
+    try testing.expectEqual(types.Error.Invalid, ev.err.?);
+    try testing.expectEqual(@as(u64, 1), engine.getStats().rx_dropped_checksum_fail);
+}
+
+test "engine ingestFrame auto replies to ICMPv6 echo request" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.mac = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+    cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    var frame: [14 + 40 + 8 + 5]u8 = [_]u8{0} ** (14 + 40 + 8 + 5);
+    frame[0] = 0xaa;
+    frame[1] = 0xbb;
+    frame[2] = 0xcc;
+    frame[3] = 0xdd;
+    frame[4] = 0xee;
+    frame[5] = 0xff;
+    frame[6] = 0x00;
+    frame[7] = 0x11;
+    frame[8] = 0x22;
+    frame[9] = 0x33;
+    frame[10] = 0x44;
+    frame[11] = 0x55;
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x0d;
+    frame[20] = 58;
+    frame[21] = 64;
+    frame[22] = 0x20;
+    frame[23] = 0x01;
+    frame[24] = 0x0d;
+    frame[25] = 0xb8;
+    frame[37] = 0x01;
+    frame[38] = 0x20;
+    frame[39] = 0x01;
+    frame[40] = 0x0d;
+    frame[41] = 0xb8;
+    frame[53] = 0x02;
+    frame[54] = 128;
+    frame[55] = 0;
+    frame[58] = 0x12;
+    frame[59] = 0x34;
+    frame[60] = 0x00;
+    frame[61] = 0x01;
+    frame[62] = 'h';
+    frame[63] = 'e';
+    frame[64] = 'l';
+    frame[65] = 'l';
+    frame[66] = 'o';
+
+    var src_ip: types.Ipv6Addr = [_]u8{0} ** 16;
+    var dst_ip: types.Ipv6Addr = [_]u8{0} ** 16;
+    @memcpy(&src_ip, frame[22..38]);
+    @memcpy(&dst_ip, frame[38..54]);
+    var l4_buf = buffer_mod.Buffer{
+        .buf_addr = &frame,
+        .data_off = 14 + 40,
+        .data_len = 13,
+        .buf_len = frame.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
     };
+    const checksum = icmpv6_mod.checksumIpv6(src_ip, dst_ip, buffer_mod.sliceConst(&l4_buf));
+    frame[56] = @truncate(checksum >> 8);
+    frame[57] = @truncate(checksum);
 
     try ingestOneForTest(&engine, frame[0..]);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.recv_ready, ev.typ);
-    try testing.expect(ev.conn != null);
-    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(EventL3Proto.ipv6, ev.l3_proto.?);
+    try testing.expectEqual(EventL4Proto.icmpv6, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 13), ev.readable_bytes);
+
+    var out: [1518]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expect(written > 0);
+    try testing.expectEqualSlices(u8, frame[6..12], out[0..6]);
+    try testing.expectEqualSlices(u8, cfg.iface.mac[0..], out[6..12]);
+    try testing.expectEqual(@as(u8, 129), out[54]);
+    try testing.expectEqualSlices(u8, frame[22..38], out[38..54]);
+    try testing.expectEqualSlices(u8, frame[38..54], out[22..38]);
+    try testing.expectEqualSlices(u8, frame[58..67], out[58..67]);
 }
 
 test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {

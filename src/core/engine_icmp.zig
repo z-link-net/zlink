@@ -19,6 +19,7 @@ const pool_mod = @import("../mem/pool.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ethernet = @import("../l2/ethernet.zig");
 const event_mod = @import("event.zig");
+const ipv6_mod = @import("../l3/ipv6.zig");
 
 /// ICMP 处理上下文（engine.zig 传入的最小字段集合）
 pub const IcmpCtx = struct {
@@ -69,6 +70,48 @@ pub fn handleIcmpv4Echo(
     };
 
     ethernet.buildFrame(reply, peer_mac, ctx.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4) catch {
+        ctx.pool.free(reply);
+        return null;
+    };
+
+    return reply;
+}
+
+/// 处理 ICMPv6 Echo Request
+/// 如果是 Echo Request，构造并返回 Echo Reply；否则返回 null
+pub fn handleIcmpv6Echo(
+    ctx: IcmpCtx,
+    buf: *buffer_mod.PacketBuf,
+    src_ip: types.Ipv6Addr,
+    dst_ip: types.Ipv6Addr,
+    peer_mac: types.MacAddr,
+) ?*buffer_mod.PacketBuf {
+    const icmp_mod = @import("../l3/icmpv6.zig");
+    const msg = icmp_mod.parseEcho(buf) catch return null;
+
+    if (msg.hdr.msg_type != icmp_mod.ICMPV6_ECHO_REQUEST) {
+        return null;
+    }
+
+    const payload_offset = 8;
+    const payload_len = buf.data_len - payload_offset;
+    const payload = buf.buf_addr[buf.data_off + payload_offset .. buf.data_off + payload_offset + payload_len];
+
+    var reply = ctx.pool.alloc(0, 0) catch return null;
+    reply.data_off = ctx.packet_headroom;
+    reply.data_len = 0;
+
+    icmp_mod.buildEchoReply(dst_ip, src_ip, msg.identifier, msg.sequence, payload, reply) catch {
+        ctx.pool.free(reply);
+        return null;
+    };
+
+    ipv6_mod.write(reply, ipv6_mod.buildHeader(dst_ip, src_ip, ipv6_mod.IPV6_NEXT_ICMPV6, @intCast(reply.data_len))) catch {
+        ctx.pool.free(reply);
+        return null;
+    };
+
+    ethernet.buildFrame(reply, peer_mac, ctx.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6) catch {
         ctx.pool.free(reply);
         return null;
     };

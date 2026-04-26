@@ -17,6 +17,7 @@ const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 const ipv6 = @import("../l3/ipv6.zig");
+const checksum_mod = @import("../l4/checksum.zig");
 
 /// ICMPv6消息类型
 /// ICMPv6 message types
@@ -47,6 +48,25 @@ pub const EchoMsg = struct {
     /// 序列号
     sequence: u16,
 };
+
+pub fn parseEcho(buf: *mem.Buffer) core.Error!EchoMsg {
+    const data = mem.sliceConst(buf);
+    if (data.len < 8) return core.Error.Invalid;
+
+    return EchoMsg{
+        .hdr = Icmpv6Hdr{
+            .msg_type = data[0],
+            .code = data[1],
+            .checksum = std.mem.readInt(u16, data[2..4], .big),
+        },
+        .identifier = std.mem.readInt(u16, data[4..6], .big),
+        .sequence = std.mem.readInt(u16, data[6..8], .big),
+    };
+}
+
+pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, payload: []const u8) u16 {
+    return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_ICMPV6, src_ip, dst_ip, @intCast(payload.len), payload);
+}
 
 /// 邻居请求消息
 /// Neighbor Solicitation message
@@ -203,27 +223,33 @@ pub fn write(buf: *mem.Buffer, hdr: Icmpv6Hdr) core.Error!void {
 }
 
 /// 构建Echo Request消息
-pub fn buildEchoRequest(identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
+pub fn buildEchoRequest(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
     try mem.copyFrom(buf, payload);
 
     const hdr_space = try mem.prepend(buf, 8);
     hdr_space[0] = ICMPV6_ECHO_REQUEST;
     hdr_space[1] = 0;
-    std.mem.writeInt(u16, hdr_space[2..4], 0, .big); // checksum
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
     std.mem.writeInt(u16, hdr_space[4..6], identifier, .big);
     std.mem.writeInt(u16, hdr_space[6..8], sequence, .big);
+
+    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
 /// 构建Echo Reply消息
-pub fn buildEchoReply(identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
+pub fn buildEchoReply(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
     try mem.copyFrom(buf, payload);
 
     const hdr_space = try mem.prepend(buf, 8);
     hdr_space[0] = ICMPV6_ECHO_REPLY;
     hdr_space[1] = 0;
-    std.mem.writeInt(u16, hdr_space[2..4], 0, .big); // checksum
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
     std.mem.writeInt(u16, hdr_space[4..6], identifier, .big);
     std.mem.writeInt(u16, hdr_space[6..8], sequence, .big);
+
+    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
 /// 构建邻居请求消息
@@ -332,11 +358,15 @@ test "icmpv6 echo request" {
         .seq = 0,
     };
 
+    const src_ip = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const dst_ip = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
     const payload = "hello";
-    try buildEchoRequest(1234, 1, payload, &buf);
+    try buildEchoRequest(src_ip, dst_ip, 1234, 1, payload, &buf);
 
     try testing.expect(buf.data_len >= @sizeOf(EchoMsg) + payload.len);
 
-    const view = try parse(&buf);
-    try testing.expectEqual(ICMPV6_ECHO_REQUEST, view.msg_type);
+    const msg = try parseEcho(&buf);
+    try testing.expectEqual(ICMPV6_ECHO_REQUEST, msg.hdr.msg_type);
+    try testing.expect(msg.hdr.checksum != 0);
+    try testing.expectEqual(checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)), msg.hdr.checksum);
 }

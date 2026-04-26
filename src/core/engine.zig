@@ -683,7 +683,11 @@ const FastParser = struct {
                     },
                     ipv6_mod.IPV6_NEXT_ICMPV6 => {
                         @branchHint(.unlikely);
-                        return self.handleIcmpv6Rx(l2_buf);
+                        self.validateIcmpv6Checksum(l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
+                        return self.handleIcmpv6Rx(l2_buf, ip6.hdr.src, ip6.hdr.dst, eth_view.hdr.src);
                     },
                     else => {
                         @branchHint(.unlikely);
@@ -766,6 +770,34 @@ const FastParser = struct {
     /// Validate IPv6 UDP checksum
     fn validateUdpChecksumIpv6(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
         return validateUdpChecksum(self, l4_buf, .ipv6, null, src_ip, null, dst_ip);
+    }
+
+    fn validateIcmpv6Checksum(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
+        if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
+
+        const hdr = try icmpv6_mod.parse(l4_buf);
+        if (hdr.checksum == 0) {
+            self.stats.rx_dropped_checksum_fail += 1;
+            try self.pushEvent(.{
+                .typ = .err,
+                .l3_proto = .ipv6,
+                .l4_proto = .icmpv6,
+                .err = types.Error.Invalid,
+            });
+            return types.Error.Invalid;
+        }
+
+        const expected = icmpv6_mod.checksumIpv6(src_ip, dst_ip, buffer_mod.sliceConst(l4_buf));
+        if (expected == hdr.checksum) return;
+
+        self.stats.rx_dropped_checksum_fail += 1;
+        try self.pushEvent(.{
+            .typ = .err,
+            .l3_proto = .ipv6,
+            .l4_proto = .icmpv6,
+            .err = types.Error.Invalid,
+        });
+        return types.Error.Invalid;
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -1027,14 +1059,41 @@ const FastParser = struct {
         return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf, meta);
     }
 
-    fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf) types.Error!void {
+    fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr, peer_mac: types.MacAddr) types.Error!void {
         defer self.pool.free(buf);
-        const result = try rx_impl.handleIcmpv6(buf);
+        const msg = icmpv6_mod.parseEcho(buf) catch |err| {
+            return err;
+        };
+
+        if (msg.hdr.msg_type == icmpv6_mod.ICMPV6_ECHO_REQUEST) {
+            if (icmp_impl.shouldRateLimitIcmp(
+                self.stats.rx_frames,
+                self.cfg.tcp.icmp_rate_budget_frames,
+                self.cfg.tcp.icmp_rate_window_frames,
+            )) {
+                return;
+            }
+
+            const ctx = icmp_impl.IcmpCtx{
+                .pool = &self.pool,
+                .tx_ring = &self.tx_ring,
+                .cfg = self.cfg,
+                .stats = &self.stats,
+                .packet_headroom = packetHeadroom(self.cfg),
+            };
+
+            if (icmp_impl.handleIcmpv6Echo(ctx, buf, src_ip, dst_ip, peer_mac)) |reply| {
+                if (!self.tx_ring.push(reply)) {
+                    self.pool.free(reply);
+                }
+            }
+        }
+
         try self.pushEvent(.{
             .typ = .recv_ready,
             .l3_proto = .ipv6,
             .l4_proto = .icmpv6,
-            .readable_bytes = result.payload_len,
+            .readable_bytes = buf.data_len,
         });
     }
 

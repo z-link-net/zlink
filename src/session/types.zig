@@ -7,25 +7,9 @@
 /// - 定义 Engine / Event 边界使用的公共类型基础
 const std = @import("std");
 const builtin = @import("builtin");
-const c = @cImport({
-    @cInclude("sys/random.h");
-});
 const core = @import("../core/types.zig");
 
-var session_hash_seed_initialized = false;
-var session_hash_seed: [16]u8 = undefined;
-
-fn getSessionHashSeed() *const [16]u8 {
-    if (!session_hash_seed_initialized) {
-        if (builtin.is_test) {
-            session_hash_seed = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
-        } else {
-            _ = c.getrandom(&session_hash_seed, session_hash_seed.len, 0);
-        }
-        session_hash_seed_initialized = true;
-    }
-    return &session_hash_seed;
-}
+// 移除全局哈希种子逻辑，已迁移至 SessionTable 实例管理
 
 /// 句柄槽位索引
 /// Handle slot index

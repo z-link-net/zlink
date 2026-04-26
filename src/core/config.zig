@@ -23,6 +23,10 @@ pub const MemoryConfig = struct {
     max_buffers: u32 = ACTUAL_POOL_MAX_BUFFERS,
     /// 初始预分配数量（当前必须等于固定 slab 总量）
     prealloc_buffers: u32 = ACTUAL_POOL_MAX_BUFFERS,
+    /// 各级 Slab 的大小
+    pool_size_2048: u32 = pool_mod.POOL_SIZE_2048,
+    pool_size_512: u32 = pool_mod.POOL_SIZE_512,
+    pool_size_256: u32 = pool_mod.POOL_SIZE_256,
     /// 包头预留空间（headroom）
     packet_headroom: u16 = 128,
 };
@@ -84,6 +88,8 @@ pub const Config = struct {
     timers: TimerConfig = .{},
     /// 拥塞控制与 TCP 选项
     tcp: TcpConfig = .{},
+    /// 可选哈希种子 (如果为 null 则由平台随机生成)
+    hash_seed: ?[16]u8 = null,
     /// 启用统计信息收集
     enable_stats: bool = true,
     /// 启用调试模式
@@ -192,10 +198,10 @@ pub fn validate(cfg: *const Config) types.Error!void {
 /// 计算所需内存大小
 /// Calculate required memory size
 pub fn calculateMemorySize(cfg: *const Config) u64 {
-    const buffer_mem = @as(u64, pool_mod.BUFFER_SIZE_2048) * @as(u64, pool_mod.POOL_SIZE_2048) +
-        @as(u64, pool_mod.BUFFER_SIZE_512) * @as(u64, pool_mod.POOL_SIZE_512) +
-        @as(u64, pool_mod.BUFFER_SIZE_256) * @as(u64, pool_mod.POOL_SIZE_256);
-    const session_mem = @as(u64, session_table_mod.MAX_SESSIONS) * 1024;
+    const buffer_mem = @as(u64, pool_mod.BUFFER_SIZE_2048) * @as(u64, cfg.memory.pool_size_2048) +
+        @as(u64, pool_mod.BUFFER_SIZE_512) * @as(u64, cfg.memory.pool_size_512) +
+        @as(u64, pool_mod.BUFFER_SIZE_256) * @as(u64, cfg.memory.pool_size_256);
+    const session_mem = @as(u64, cfg.tables.max_tcp_conn) * 1024;
     const listener_mem = @as(u64, cfg.tables.max_listeners) * 128;
     const arp_mem = @as(u64, cfg.tables.max_arp_entries) * 64;
     const ndp_mem = @as(u64, cfg.tables.max_ndp_entries) * 96;

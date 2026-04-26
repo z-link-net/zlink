@@ -45,3 +45,49 @@ pub fn noop() CongestionControl {
         .cwnd = noopCwnd,
     };
 }
+
+/// 平台抽象层 (Platform Abstraction Layer)
+/// 用于解耦协议引擎与特定操作系统或运行环境
+pub const Platform = struct {
+    ctx: *anyopaque,
+    /// 获取随机字节 (用于哈希种子等)
+    random: *const fn (ctx: *anyopaque, buf: []u8) void,
+    /// 获取当前单调时间 (纳秒)
+    get_time_ns: *const fn (ctx: *anyopaque) u64,
+    /// 日志输出
+    log: *const fn (ctx: *anyopaque, level: std.log.Level, msg: []const u8) void,
+};
+
+fn defaultRandom(ctx: *anyopaque, buf: []u8) void {
+    _ = ctx;
+    _ = std.os.linux.getrandom(buf.ptr, buf.len, 0);
+}
+
+fn defaultGetTimeNs(ctx: *anyopaque) u64 {
+    _ = ctx;
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn defaultLog(ctx: *anyopaque, level: std.log.Level, msg: []const u8) void {
+    _ = ctx;
+    switch (level) {
+        .err => std.log.err("{s}", .{msg}),
+        .warn => std.log.warn("{s}", .{msg}),
+        .info => std.log.info("{s}", .{msg}),
+        .debug => std.log.debug("{s}", .{msg}),
+    }
+}
+
+var default_platform_ctx: u8 = 0;
+pub fn defaultPlatform() Platform {
+    return .{
+        .ctx = &default_platform_ctx,
+        .random = defaultRandom,
+        .get_time_ns = defaultGetTimeNs,
+        .log = defaultLog,
+    };
+}
+
+const std = @import("std");

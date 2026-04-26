@@ -11,28 +11,13 @@
 /// - 空间复杂度: O(n) n为会话数
 const std = @import("std");
 const builtin = @import("builtin");
-const c = @cImport({
-    @cInclude("sys/random.h");
-});
 const core = @import("../core/types.zig");
+const traits = @import("../core/traits.zig");
 const types = @import("types.zig");
 const tcp_state = @import("../l4/tcp/state.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 
-var listener_hash_seed_initialized = false;
-var listener_hash_seed: [16]u8 = undefined;
-
-fn getListenerHashSeed() *const [16]u8 {
-    if (!listener_hash_seed_initialized) {
-        if (builtin.is_test) {
-            listener_hash_seed = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00 };
-        } else {
-            _ = c.getrandom(&listener_hash_seed, listener_hash_seed.len, 0);
-        }
-        listener_hash_seed_initialized = true;
-    }
-    return &listener_hash_seed;
-}
+// 移除全局哈希种子，改为在 SessionTable 实例中持有
 
 /// 会话表配置
 /// Session table configuration
@@ -201,6 +186,8 @@ pub const SessionTable = struct {
     sock_opts: []types.SockOpt,
     /// 当前优化的维度模式
     mode: TableMode = .grouped_simd,
+    platform: traits.Platform,
+    hash_seed: [16]u8,
 
     /// 模式 1: 占用位图 (维度 1 增强)
     /// 每个 bit 代表 sessions 中的一个槽位是否在使用
@@ -250,10 +237,12 @@ pub const SessionTable = struct {
     /// Initialize session table
     /// 参数 allocator: 内存分配器
     /// 返回: 初始化后的会话表
-    pub fn init(allocator: std.mem.Allocator) core.Error!SessionTable {
-        const sessions = allocator.alloc(Session, MAX_SESSIONS) catch {
-            return core.Error.NoMem;
-        };
+    pub fn init(allocator: std.mem.Allocator, cfg: @import("../core/config.zig").Config) core.Error!SessionTable {
+        return initWithPlatform(allocator, cfg, traits.defaultPlatform());
+    }
+
+    pub fn initWithPlatform(allocator: std.mem.Allocator, cfg: @import("../core/config.zig").Config, platform: traits.Platform) core.Error!SessionTable {
+        const sessions = allocator.alloc(Session, MAX_SESSIONS) catch return core.Error.NoMem;
         errdefer allocator.free(sessions);
 
         const tcp_sessions = allocator.alloc(TcpSession, MAX_SESSIONS) catch {
@@ -289,6 +278,13 @@ pub const SessionTable = struct {
         @memset(buckets, INVALID_IDX);
         @memset(listener_buckets, INVALID_IDX);
         @memset(socket_index, INVALID_IDX);
+
+        var hash_seed: [16]u8 = undefined;
+        if (cfg.hash_seed) |s| {
+            hash_seed = s;
+        } else {
+            platform.random(platform.ctx, &hash_seed);
+        }
         @memset(pcb_index, INVALID_IDX);
 
         for (sock_opts) |*opt| {
@@ -318,6 +314,7 @@ pub const SessionTable = struct {
             };
         }
 
+        // 移除全局哈希种子逻辑，已迁移至 SessionTable 实例管理
         // 分配模式 1 所需的位图 (可选)
         const occupancy_bitmap = allocator.alloc(u64, (TABLE_SIZE + 63) / 64) catch null;
         if (occupancy_bitmap) |bm| @memset(bm, 0);
@@ -354,8 +351,11 @@ pub const SessionTable = struct {
             }
         }
 
+
         return SessionTable{
             .allocator = allocator,
+            .platform = platform,
+            .hash_seed = hash_seed,
             .sessions = sessions,
             .tcp_sessions = tcp_sessions,
             .sock_opts = sock_opts,
@@ -1279,9 +1279,8 @@ pub const SessionTable = struct {
     /// Calculate listener key hash
     /// 返回: 哈希值
     pub fn listenerHashKey(self: *const SessionTable, proto: core.Proto, local_ip: core.Ipv4Addr, local_port: core.Port) u32 {
-        _ = self;
         const SipHash = std.crypto.auth.siphash.SipHash128(1, 3);
-        var hasher = SipHash.init(getListenerHashSeed());
+        var hasher = SipHash.init(&self.hash_seed);
 
         const proto_u8 = @as(u8, @intFromEnum(proto));
         hasher.update(&[_]u8{proto_u8});
@@ -1316,7 +1315,7 @@ pub const SessionTable = struct {
 test "session table create and close" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator);
+    var table = try SessionTable.init(testing.allocator, @import("../core/config.zig").defaultConfig());
     defer table.deinit();
 
     const sock = try table.createUdp(8080);
@@ -1330,7 +1329,7 @@ test "session table create and close" {
 test "session table tcp listener" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator);
+    var table = try SessionTable.init(testing.allocator, @import("../core/config.zig").defaultConfig());
     defer table.deinit();
 
     const sock = try table.createTcpListener(80);
@@ -1343,7 +1342,7 @@ test "session table tcp listener" {
 test "session table getByPcbId uses maintained index" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator);
+    var table = try SessionTable.init(testing.allocator, @import("../core/config.zig").defaultConfig());
     defer table.deinit();
 
     const sock = try table.connectTcp(0xC0A80102, 443);

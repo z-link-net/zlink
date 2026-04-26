@@ -48,6 +48,7 @@ const deadline_mod = @import("deadline.zig");
 const timer_mod = @import("../timer/timer.zig");
 const traits_mod = @import("traits.zig");
 const session_table_mod = @import("../session/table.zig");
+const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
 const deliver_mod = @import("../session/deliver.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const ethernet = @import("../l2/ethernet.zig");
@@ -195,6 +196,7 @@ pub const Engine = struct {
 
     allocator: std.mem.Allocator,
     cfg: Config,
+    platform: traits_mod.Platform,
     sessions: SessionTable,
     routes: *route_mod.RouteTable,
     arp_cache: arp_mod.ArpCache,
@@ -206,7 +208,6 @@ pub const Engine = struct {
     stats: Stats = .{},
     perf_probe: PerfProbe = .{},
     tcp_rx_flow_cache: TcpRxFlowCache = .{},
-    dirty_bitmap_ptr: ?*@import("std").bit_set.StaticBitSet(65536) = null,
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
     pending_event_count: usize = 0,
@@ -216,17 +217,22 @@ pub const Engine = struct {
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
+    syn_cookie_key: [16]u8 = undefined,
 
     /// 初始化协议引擎
     /// Initialize protocol engine
     pub fn init(allocator: std.mem.Allocator, cfg: Config) types.Error!Engine {
-        if (!builtin.is_test) @compileError("Engine.init requires CongestionControl injection in non-test builds. Use Engine.initWithCc().");
-        return initWithCc(allocator, cfg, traits_mod.noop());
+        if (!builtin.is_test) @compileError("Engine.init requires CongestionControl and Platform injection in non-test builds. Use initWithFull().");
+        return initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     }
 
     pub fn initWithCc(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl) types.Error!Engine {
+        return initWithFull(allocator, cfg, cc, traits_mod.defaultPlatform());
+    }
+
+    pub fn initWithFull(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!Engine {
         try config_mod.validate(&cfg);
-        var sessions = try SessionTable.init(allocator);
+        var sessions = try session_table_mod.SessionTable.initWithPlatform(allocator, cfg, platform);
         errdefer sessions.deinit();
         sessions.setLookupStatsEnabled(cfg.debug_mode);
 
@@ -259,10 +265,17 @@ pub const Engine = struct {
         errdefer routes.deinit();
 
         const arp_cache = arp_mod.ArpCache.init();
+        var syn_cookie_key: [16]u8 = undefined;
+        if (builtin.is_test) {
+            @memcpy(&syn_cookie_key, "ZLinkSecretKey12");
+        } else {
+            platform.random(platform.ctx, &syn_cookie_key);
+        }
 
         return Engine{
             .allocator = allocator,
             .cfg = cfg,
+            .platform = platform,
             .sessions = sessions,
             .routes = routes,
             .arp_cache = arp_cache,
@@ -283,6 +296,7 @@ pub const Engine = struct {
             .pool = pool,
             .deadline = null,
             .last_now_ns = 0,
+            .syn_cookie_key = syn_cookie_key,
         };
     }
 
@@ -291,6 +305,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         session_api.deinitEngine(self);
     }
+
 
     pub fn resetPerfProbe(self: *Engine) void {
         self.perf_probe = .{};
@@ -302,23 +317,21 @@ pub const Engine = struct {
 
     /// 获取当前单调时钟时间戳（纳秒）
     /// Get current monotonic clock timestamp in nanoseconds
-    pub fn perfNowNs() u64 {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    pub fn perfNowNs(self: *const Engine) u64 {
+        return self.platform.get_time_ns(self.platform.ctx);
     }
 
     inline fn probeEnabled() bool {
         return builtin.mode == .Debug;
     }
 
-    inline fn probeNow(debug_mode: bool) u64 {
-        return if (probeEnabled() and debug_mode) perfNowNs() else 0;
+    inline fn probeNow(self: *const Engine, debug_mode: bool) u64 {
+        return if (probeEnabled() and debug_mode) self.perfNowNs() else 0;
     }
 
-    inline fn probeAdd(debug_mode: bool, bucket: *u64, started_ns: u64) void {
+    inline fn probeAdd(self: *const Engine, debug_mode: bool, bucket: *u64, started_ns: u64) void {
         if (probeEnabled() and debug_mode) {
-            bucket.* += perfNowNs() - started_ns;
+            bucket.* += self.perfNowNs() - started_ns;
         }
     }
 
@@ -371,7 +384,7 @@ pub const Engine = struct {
     /// 批量处理帧（向量化处理语义）
     fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf) types.Error!void {
         const debug_mode = self.cfg.debug_mode;
-        const batch_t0 = probeNow(debug_mode);
+        const batch_t0 = self.probeNow(debug_mode);
 
         // 第一阶段：预取所有报文首部到 L1
         // Stage 1: Prefetch all packet headers to L1
@@ -413,7 +426,7 @@ pub const Engine = struct {
         while (i < frames.len) : (i += 1) {
             self.processFrame(frames[i]) catch { self.stats.dropped_frames += 1; };
         }
-        probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
+        self.probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
 
 /// 高级硬件加速解析器
@@ -483,8 +496,8 @@ const FastParser = struct {
     /// 处理单帧（内部）
     fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
         const debug_mode = self.cfg.debug_mode;
-        const frame_t0 = probeNow(debug_mode);
-        defer probeAdd(debug_mode, &self.perf_probe.process_frame_ns, frame_t0);
+        const frame_t0 = self.probeNow(debug_mode);
+        defer self.probeAdd(debug_mode, &self.perf_probe.process_frame_ns, frame_t0);
         self.stats.rx_frames += 1;
         if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
 
@@ -493,12 +506,12 @@ const FastParser = struct {
         // Stage 0: AVX-512 Hardware Fast Path (Optional)
         if (l2_buf.data_len >= 64) {
             if (FastParser.parseTcpIpv4AVX512(data_ptr)) |res| {
-                const l3_t0 = probeNow(debug_mode);
+                const l3_t0 = self.probeNow(debug_mode);
                 tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
-                probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
                 return;
             }
         }
@@ -537,7 +550,7 @@ const FastParser = struct {
                                 .remote_port = src_port,
                             });
 
-                            const l3_t0 = probeNow(debug_mode);
+                            const l3_t0 = self.probeNow(debug_mode);
                             const meta = tcp_impl.TcpParsedMeta{
                                 .src_port = src_port,
                                 .dst_port = dst_port,
@@ -553,7 +566,7 @@ const FastParser = struct {
                                 self.pool.free(l2_buf);
                                 return err;
                             };
-                            probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                            self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
                             return;
                         }
                     }
@@ -563,7 +576,7 @@ const FastParser = struct {
                         const udp_off = 14 + 20;
                         
                         // 快速路径：直接分发 UDP
-                        const l3_t0 = probeNow(debug_mode);
+                        const l3_t0 = self.probeNow(debug_mode);
                         l2_buf.data_off += udp_off;
                         l2_buf.data_len = ip_total_len - 20;
                         
@@ -571,30 +584,30 @@ const FastParser = struct {
                             self.pool.free(l2_buf);
                             return err;
                         };
-                        probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                        self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
                         return;
                     }
                 }
             }
         }
 
-        const l2_t0 = probeNow(debug_mode);
+        const l2_t0 = self.probeNow(debug_mode);
         const eth_view = ethernet.parse(l2_buf) catch |err| {
             self.pool.free(l2_buf);
             return err;
         };
-        probeAdd(debug_mode, &self.perf_probe.l2_parse_ns, l2_t0);
+        self.probeAdd(debug_mode, &self.perf_probe.l2_parse_ns, l2_t0);
         l2_buf.data_off += eth_view.payload_offset;
         l2_buf.data_len = eth_view.payload_len;
 
         switch (eth_view.hdr.ether_type) {
             ethernet.ETHER_TYPE_IPV4 => {
-                const l3_t0 = probeNow(debug_mode);
+                const l3_t0 = self.probeNow(debug_mode);
                 const ip4 = ipv4_mod.parse(l2_buf) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
-                probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
 
                 // 分片包过滤
                 if (ipv4_mod.isFragmented(&ip4.hdr)) {
@@ -610,8 +623,8 @@ const FastParser = struct {
                 switch (ip4.hdr.proto) {
                     @intFromEnum(types.Proto.tcp) => {
                         @branchHint(.likely);
-                        const tcp_dispatch_t0 = probeNow(debug_mode);
-                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        const tcp_dispatch_t0 = self.probeNow(debug_mode);
+                        defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
                         self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
@@ -640,19 +653,19 @@ const FastParser = struct {
                 }
             },
             ethernet.ETHER_TYPE_IPV6 => {
-                const l3_t0 = probeNow(debug_mode);
+                const t_start = self.probeNow(self.cfg.debug_mode);
                 const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
-                probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                self.probeAdd(self.cfg.debug_mode, &self.perf_probe.l3_parse_ns, t_start);
                 l2_buf.data_off += ip6.payload_offset;
                 l2_buf.data_len = ip6.payload_len;
                 switch (ip6.hdr.next_header) {
                     ipv6_mod.IPV6_NEXT_TCP => {
                         @branchHint(.likely);
-                        const tcp_dispatch_t0 = probeNow(debug_mode);
-                        defer probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        const tcp_dispatch_t0 = self.probeNow(debug_mode);
+                        defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
                         self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);

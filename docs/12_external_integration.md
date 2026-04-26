@@ -3,7 +3,7 @@
 > 文档状态：draft  
 > 适用分支：main  
 > 校对范围：`src/lib.zig`、`src/core/engine.zig`、`tests/integration_test.zig`  
-> 最近校对时间：2026-04-11T00:00:00Z
+> 最近校对时间：2026-04-26T00:00:00Z
 
 ## 1. 这份文档解决什么问题
 
@@ -26,6 +26,7 @@
 - TX 下发
 - 时间推进（`now_ns`）
 - 应用事件处理循环
+- 平台适配层（`Platform`）：提供随机数、时钟、日志等基础服务
 
 ## 3. 外部引用（build 集成）
 
@@ -73,10 +74,11 @@ const zlink = @import("zlink");
 
 ```zig
 var cfg = zlink.defaultConfig();
-var engine = try zlink.Engine.initWithCc(
+var engine = try zlink.Engine.initWithFull(
     allocator,
     cfg,
-    zlink.traits.noop(),
+    zlink.traits.noop(), // 拥塞控制算法
+    zlink.traits.defaultPlatform(), // 平台适配层
 );
 defer engine.deinit();
 ```
@@ -207,6 +209,7 @@ while (running) {
 
 ```zig
 var cfg = zlink.defaultConfig();
+cfg.hash_seed = 0x12345678; // 手动指定哈希种子（可选）
 cfg.tables.max_pending_tx = 8192; // 2 的幂
 cfg.tables.default_ring_capacity = 2048; // 2 的幂
 cfg.timers.tcp_init_rto_ms = 300;
@@ -242,13 +245,21 @@ cfg.tcp.tx_inline_payload_cap = 1400; // <= 1500
 | `tcp` | `tx_inline_payload_cap` | `1500` | `1..1500` |
 | `tcp` | `icmp_rate_window_frames` | `1024` | 必须 `>0` |
 | `tcp` | `icmp_rate_budget_frames` | `512` | `<= window_frames` |
+| `common` | `hash_seed` | `0` | `0` 表示由平台自动生成随机种子 |
 | `common` | `enable_stats` | `true` | 统计开关 |
 | `common` | `debug_mode` | `false` | 调试/性能探针开关 |
 
-### 8.2 当前不建议外部暴露或暂不可调
+### 8.2 内存配置 (`MemoryConfig`)
 
-`memory.buffer_size`、`memory.max_buffers`、`memory.prealloc_buffers` 当前实现要求和内置池常量严格一致；如果改动这些值会在 `validate()` 失败。  
-建议外部只开放 `memory.packet_headroom`（且必须小于 `buffer_size`）。
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `memory.packet_headroom` | `128` | 包头预留空间，必须 `< buffer_size` |
+| `memory.pool_size_2048` | `16384` | 2048 字节 Slab 数量（主数据包） |
+| `memory.pool_size_512` | `4096` | 512 字节 Slab 数量（小包/ACK） |
+| `memory.pool_size_256` | `2048` | 256 字节 Slab 数量（控制消息） |
+
+> [!NOTE]
+> `memory.buffer_size`、`memory.max_buffers`、`memory.prealloc_buffers` 当前实现要求和内置池总量保持一致；如无特殊需求不建议修改。
 
 ### 8.3 Conn 级参数（`SockOpt`）说明
 
@@ -433,10 +444,11 @@ pub fn initEngineWithEnvProfile(
 ) !zlink.Engine {
     const p = detectProfile();
     const cfg = buildConfigByProfile(p);
-    return zlink.Engine.initWithCc(
+    return zlink.Engine.initWithFull(
         allocator,
         cfg,
         zlink.traits.noop(),
+        zlink.traits.defaultPlatform(),
     );
 }
 ```

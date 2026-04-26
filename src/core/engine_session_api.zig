@@ -616,10 +616,6 @@ pub fn sessionL4Proto(session: anytype) EventL4Proto {
 
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     if (ev.typ == .recv_ready and ev.conn != null) {
-        if (self.dirty_bitmap_ptr) |bitmap| {
-            bitmap.set(ev.conn.?.slot);
-            return;
-        }
 
         var i: usize = 0;
         const max_search = @min(self.pending_event_count, 16); 

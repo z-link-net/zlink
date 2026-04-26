@@ -30,6 +30,8 @@ const rx_impl = @import("engine_rx.zig");
 const helpers = @import("engine_helpers.zig");
 const session_api = @import("engine_session_api.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
+const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
+const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
@@ -118,6 +120,7 @@ pub fn verifySynCookieAck(
 
 /// 处理 TCP ACK（更新窗口和 RTT）
 pub fn processTcpAck(
+    session_table: *session_table_mod.SessionTable,
     session: *session_table_mod.Session,
     tcp: tcp_mod.TcpView,
     pool: *pool_mod.Pool,
@@ -129,32 +132,32 @@ pub fn processTcpAck(
     persist_interval_ns: u64,
     pcb_id: u32,
 ) ?u64 {
-    const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
-    const prev_snd_una = session.tcp_ctrl.snd_una;
-    const prev_snd_wnd = session.tcp_ctrl.snd_wnd;
+    const tcp_ctrl = session_table.getTcpCtrl(session);
+    const prev_snd_una = tcp_ctrl.snd_una;
+    const prev_snd_wnd = tcp_ctrl.snd_wnd;
 
-    const scaled_window = if (session.tcp_ctrl.wscale_ok)
-        @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+    const scaled_window = if (tcp_ctrl.wscale_ok)
+        @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
     else
         @as(u32, tcp.window);
-    session.tcp_ctrl.snd_wnd = scaled_window;
+    tcp_ctrl.snd_wnd = scaled_window;
 
     if (tcp.sack_permitted) {
-        session.tcp_ctrl.sack_permitted = true;
+        tcp_ctrl.sack_permitted = true;
     }
     if (tcp.sack_blocks_len > 0) {
-        session.tcp_ctrl.recv_sack_blocks_len = tcp.sack_blocks_len;
-        @memcpy(session.tcp_ctrl.recv_sack_blocks[0..tcp.sack_blocks_len], tcp.sack_blocks[0..tcp.sack_blocks_len]);
+        tcp_ctrl.recv_sack_blocks_len = tcp.sack_blocks_len;
+        @memcpy(tcp_ctrl.recv_sack_blocks[0..tcp.sack_blocks_len], tcp.sack_blocks[0..tcp.sack_blocks_len]);
     } else {
-        session.tcp_ctrl.recv_sack_blocks_len = 0;
+        tcp_ctrl.recv_sack_blocks_len = 0;
     }
 
     if (scaled_window == 0 and prev_snd_wnd > 0) {
         _ = timer.schedule(now_ns + persist_interval_ns, .{ .tcp_persist = pcb_id }) catch {};
     }
 
-    const rtt_ns = tcp_rtx.ackRtx(&session.tcp_ctrl, tcp.ack_num, pool, now_ns);
-    if (tcp_rtx.maybeFastRetransmit(&session.tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
+    const rtt_ns = tcp_rtx.ackRtx(tcp_ctrl, tcp.ack_num, pool, now_ns);
+    if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
         cc.on_loss(cc.ctx);
         pool.ref(rtx_pkt);
         if (!tx_ring.push(rtx_pkt)) {
@@ -173,6 +176,7 @@ pub fn processTcpAck(
 
 /// 插入 OOO 数据并尝试交付
 pub fn insertAndDeliverOoo(
+    session_table: *session_table_mod.SessionTable,
     session: *session_table_mod.Session,
     buf: *buffer_mod.PacketBuf,
     tcp: tcp_mod.TcpView,
@@ -181,8 +185,7 @@ pub fn insertAndDeliverOoo(
     max_ooo_bytes: u32,
     mode: @import("config.zig").OooMode,
 ) u32 {
-    const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
-    return tcp_ooo.processRxData(&session.tcp_ctrl, buf, tcp.seq_num, ring, pool, max_ooo_bytes, mode);
+    return tcp_ooo.processRxData(session_table.getTcpCtrl(session), buf, tcp.seq_num, ring, pool, max_ooo_bytes, mode);
 }
 
 /// 构造 TCP 控制包
@@ -241,26 +244,30 @@ pub fn buildTcpControlPacket(
 
 /// 更新 TCP PAWS 时间戳
 pub fn updatePawsTimestamp(
+    session_table: *session_table_mod.SessionTable,
     session: *session_table_mod.Session,
     tcp: tcp_mod.TcpView,
     now_ns: u64,
 ) void {
-    if (session.tcp_ctrl.ts_enabled and tcp.tsval != null and
-        tcp_mod.seqLe(tcp.seq_num, session.tcp_ctrl.rcv_nxt) and
-        tcp_mod.seqLe(session.tcp_ctrl.rcv_nxt, tcp.seq_num +% tcp.payload_len))
+    const tcp_ctrl = session_table.getTcpCtrl(session);
+    if (tcp_ctrl.ts_enabled and tcp.tsval != null and
+        tcp_mod.seqLe(tcp.seq_num, tcp_ctrl.rcv_nxt) and
+        tcp_mod.seqLe(tcp_ctrl.rcv_nxt, tcp.seq_num +% tcp.payload_len))
     {
-        session.tcp_ctrl.ts_recent = tcp.tsval.?;
-        session.tcp_ctrl.ts_recent_update = now_ns;
+        tcp_ctrl.ts_recent = tcp.tsval.?;
+        tcp_ctrl.ts_recent_update = now_ns;
     }
 }
 
 /// 检查 PAWS 是否需要丢弃
 pub fn shouldDropForPaws(
+    session_table: *const session_table_mod.SessionTable,
     session: *const session_table_mod.Session,
     tcp: tcp_mod.TcpView,
 ) bool {
-    if (session.tcp_ctrl.ts_enabled and tcp.tsval != null) {
-        if (tcp_mod.seqLt(tcp.tsval.?, session.tcp_ctrl.ts_recent) and
+    const tcp_ctrl = session_table.getTcpCtrlConst(session);
+    if (tcp_ctrl.ts_enabled and tcp.tsval != null) {
+        if (tcp_mod.seqLt(tcp.tsval.?, tcp_ctrl.ts_recent) and
             (tcp.flags & tcp_mod.TCP_FLAG_RST) == 0)
         {
             return true;
@@ -370,31 +377,33 @@ const SessionRxOutcome = struct {
     event_type: ?EventType = null,
 };
 
-inline fn isAckOnlyEstablishedHotPath(session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
     return session.tcp_state == .established and
         has_ack and
         !has_payload and
         (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0 and
-        !session.tcp_ctrl.ts_enabled and
+        !tcp_ctrl.ts_enabled and
         tcp.tsval == null and
         !tcp.sack_permitted and
         tcp.sack_blocks_len == 0 and
-        session.tcp_ctrl.rtx_list == null and
-        tcp.ack_num == session.tcp_ctrl.snd_una;
+        tcp_ctrl.rtx_list == null and
+        tcp.ack_num == tcp_ctrl.snd_una;
 }
 
-inline fn isDataOnlyEstablishedHotPath(session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
     return session.tcp_state == .established and
         has_ack and
         has_payload and
         (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0 and
-        !session.tcp_ctrl.ts_enabled and
+        !tcp_ctrl.ts_enabled and
         tcp.tsval == null and
-        !tcp.sack_permitted and
+        !tcp_ctrl.sack_permitted and
         tcp.sack_blocks_len == 0 and
-        session.tcp_ctrl.rtx_list == null and
-        tcp.ack_num == session.tcp_ctrl.snd_una and
-        tcp.seq_num == session.tcp_ctrl.rcv_nxt;
+        tcp_ctrl.rtx_list == null and
+        tcp.ack_num == tcp_ctrl.snd_una and
+        tcp.seq_num == tcp_ctrl.rcv_nxt;
 }
 
 fn processMatchedSession(
@@ -418,13 +427,13 @@ fn processMatchedSession(
     var outcome = SessionRxOutcome{};
     const state_t0 = probeNow(debug_mode);
 
-    session.tcp_ctrl.dst_mac = peer_mac;
+    self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
     session.last_rx_ns = self.last_now_ns;
     maybeBindTupleFromPacket(session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
-    if (isAckOnlyEstablishedHotPath(session, tcp, has_payload, has_ack)) {
-        session.tcp_ctrl.snd_wnd = if (session.tcp_ctrl.wscale_ok)
-            @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+    if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
+        self.sessions.getTcpCtrl(session).snd_wnd = if (self.sessions.getTcpCtrl(session).wscale_ok)
+            @as(u32, tcp.window) << @as(u5, @intCast(self.sessions.getTcpCtrl(session).snd_wscale))
         else
             @as(u32, tcp.window);
         self.pool.free(buf);
@@ -433,9 +442,9 @@ fn processMatchedSession(
         return outcome;
     }
 
-    if (isDataOnlyEstablishedHotPath(session, tcp, has_payload, has_ack)) {
-        session.tcp_ctrl.snd_wnd = if (session.tcp_ctrl.wscale_ok)
-            @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+    if (isDataOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
+        self.sessions.getTcpCtrl(session).snd_wnd = if (self.sessions.getTcpCtrl(session).wscale_ok)
+            @as(u32, tcp.window) << @as(u5, @intCast(self.sessions.getTcpCtrl(session).snd_wscale))
         else
             @as(u32, tcp.window);
 
@@ -446,15 +455,15 @@ fn processMatchedSession(
 
         // In-order fast path deliver
         if (ring.push(buf)) {
-            session.tcp_ctrl.rcv_nxt += buf.data_len;
+            self.sessions.getTcpCtrl(session).rcv_nxt += buf.data_len;
             outcome.delivered = buf.data_len;
             outcome.free_buf = false;
 
             // Cumulative ACK: every 2 packets send an ACK
-            session.tcp_ctrl.unacked_pkts += 1;
-            if (session.tcp_ctrl.unacked_pkts >= 2) {
-                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
-                session.tcp_ctrl.unacked_pkts = 0;
+            self.sessions.getTcpCtrl(session).unacked_pkts += 1;
+            if (self.sessions.getTcpCtrl(session).unacked_pkts >= 2) {
+                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+                self.sessions.getTcpCtrl(session).unacked_pkts = 0;
             }
         } else {
             self.stats.dropped_frames += 1;
@@ -467,28 +476,29 @@ fn processMatchedSession(
         return outcome;
     }
 
-    if (shouldDropForPaws(session, tcp)) {
+    if (shouldDropForPaws(&self.sessions, session, tcp)) {
         self.pool.free(buf);
-        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
         probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         outcome.free_buf = false;
         return outcome;
     }
 
-    updatePawsTimestamp(session, tcp, self.last_now_ns);
+    updatePawsTimestamp(&self.sessions, session, tcp, self.last_now_ns);
 
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
     if (fast_candidate and has_payload and has_ack and
-        !session.tcp_ctrl.ts_enabled and
+        !tcp_ctrl.ts_enabled and
         tcp.tsval == null and
         !tcp.sack_permitted and
         tcp.sack_blocks_len == 0 and
-        session.tcp_ctrl.rtx_list == null and
-        session.tcp_ctrl.snd_una == 0 and
-        session.tcp_ctrl.snd_nxt == 0 and
+        tcp_ctrl.rtx_list == null and
+        tcp_ctrl.snd_una == 0 and
+        tcp_ctrl.snd_nxt == 0 and
         session.tcp_state == .established)
     {
-        session.tcp_ctrl.snd_wnd = if (session.tcp_ctrl.wscale_ok)
-            @as(u32, tcp.window) << @as(u5, @intCast(session.tcp_ctrl.snd_wscale))
+        tcp_ctrl.snd_wnd = if (tcp_ctrl.wscale_ok)
+            @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
         else
             @as(u32, tcp.window);
 
@@ -496,7 +506,7 @@ fn processMatchedSession(
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
         const ring = try self.ensureRxRing(conn.slot);
-        outcome.delivered = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
+        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -509,21 +519,21 @@ fn processMatchedSession(
     if (session.tcp_state == .syn_sent) {
         if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and has_ack) {
             session.tcp_state = .established;
-            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
+            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
             outcome.event_type = .connected;
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
         session.tcp_state = .established;
-        session.tcp_ctrl.snd_una = tcp.ack_num;
-        session.tcp_ctrl.snd_nxt = tcp.ack_num;
+        self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
+        self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
         // Preserve pre-seeded rcv_nxt (tests and pre-accepted conn path may set it explicitly).
-        if (session.tcp_ctrl.rcv_nxt == 0) {
-            session.tcp_ctrl.rcv_nxt = tcp.seq_num;
+        if (self.sessions.getTcpCtrl(session).rcv_nxt == 0) {
+            self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
         }
         if (tcp.wscale) |ws| {
-            session.tcp_ctrl.snd_wscale = ws;
-            session.tcp_ctrl.rcv_wscale = 7;
-            session.tcp_ctrl.wscale_ok = true;
+            self.sessions.getTcpCtrl(session).snd_wscale = ws;
+            self.sessions.getTcpCtrl(session).rcv_wscale = 7;
+            self.sessions.getTcpCtrl(session).wscale_ok = true;
         }
         if (!has_payload) outcome.event_type = .connected;
     }
@@ -543,11 +553,12 @@ fn processMatchedSession(
     advanceTcpStateOnFin(session, tcp);
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
-        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, session.tcp_ctrl.snd_nxt, session.tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
     }
 
     if (has_ack) {
         _ = processTcpAck(
+            &self.sessions,
             session,
             tcp,
             &self.pool,
@@ -566,7 +577,7 @@ fn processMatchedSession(
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
         const ring = try self.ensureRxRing(conn.slot);
-        outcome.delivered = insertAndDeliverOoo(session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
+        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {
@@ -759,12 +770,12 @@ pub fn handleTcpRx(
                         session.last_rx_ns = self.last_now_ns;
                         session.key.remote_ip = src_ip;
                         session.key.remote_port = tcp.hdr.src_port;
-                        session.tcp_ctrl.rcv_nxt = tcp.seq_num;
-                        session.tcp_ctrl.dst_mac = peer_mac;
+                        self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
+                        self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
                         if (tcp.wscale) |ws| {
-                            session.tcp_ctrl.snd_wscale = ws;
-                            session.tcp_ctrl.rcv_wscale = 7;
-                            session.tcp_ctrl.wscale_ok = true;
+                            self.sessions.getTcpCtrl(session).snd_wscale = ws;
+                            self.sessions.getTcpCtrl(session).rcv_wscale = 7;
+                            self.sessions.getTcpCtrl(session).wscale_ok = true;
                         }
                         self.cc.init(self.cc.ctx);
                     }

@@ -379,8 +379,30 @@ pub const Engine = struct {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
         }
 
-        // 第二阶段：全功能协议栈处理 (4-Way Unrolled)
-        // Stage 2: Full-stack processing (4-Way Unrolled)
+        // 第二阶段：索引预取 (Session Index Prefetch)
+        // 计算 UDP/TCP 监听器哈希并预取对应的 SIMD 组
+        // Stage 2: Index Prefetch - Calculate hashes and prefetch SessionGroups
+        if (self.sessions.listener_groups) |l_groups| {
+            for (frames) |pkt| {
+                const data = pkt.buf_addr + pkt.data_off;
+                if (pkt.data_len >= 34) {
+                    // 快速探测以太网和 IP 类型
+                    const eth_type = std.mem.readInt(u16, data[12..14], .big);
+                    if (eth_type == 0x0800) { // IPv4
+                        const proto = data[23];
+                        const dst_port = std.mem.readInt(u16, data[36..38], .big);
+                        
+                        const p: types.Proto = if (proto == 17) .udp else if (proto == 6) .tcp else continue;
+                        const hash = self.sessions.listenerHashKey(p, 0, dst_port);
+                        const g_idx = (hash / 16) % l_groups.len;
+                        @prefetch(&l_groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+                    }
+                }
+            }
+        }
+
+        // 第三阶段：全功能协议栈处理 (4-Way Unrolled)
+        // Stage 3: Full-stack processing
         var i: usize = 0;
         while (i + 4 <= frames.len) : (i += 4) {
             self.processFrame(frames[i + 0]) catch { self.stats.dropped_frames += 1; };
@@ -534,6 +556,23 @@ const FastParser = struct {
                             probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
                             return;
                         }
+                    }
+                } else if (ip_ver_ihl == 0x45 and ip_proto == 17) { // IPv4 + UDP
+                    const ip_total_len = std.mem.readInt(u16, data_ptr[16..18], .big);
+                    if (14 + ip_total_len <= l2_buf.data_len) {
+                        const udp_off = 14 + 20;
+                        
+                        // 快速路径：直接分发 UDP
+                        const l3_t0 = probeNow(debug_mode);
+                        l2_buf.data_off += udp_off;
+                        l2_buf.data_len = ip_total_len - 20;
+                        
+                        self.handleUdpRx(.ipv4, l2_buf) catch |err| {
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
+                        probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                        return;
                     }
                 }
             }

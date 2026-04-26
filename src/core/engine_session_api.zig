@@ -56,7 +56,7 @@ pub fn createAcceptedTcp(self: anytype, local_port: types.Port) types.Error!Conn
 pub fn setTcpRecvNext(self: anytype, conn: ConnHandle, rcv_nxt: u32) types.Error!void {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     if (session.key.proto != .tcp) return types.Error.NotSupported;
-    session.tcp_ctrl.rcv_nxt = rcv_nxt;
+    self.sessions.getTcpCtrl(session).rcv_nxt = rcv_nxt;
 }
 
 pub fn countActiveNonListenerSessions(self: anytype) u32 {
@@ -94,7 +94,7 @@ pub fn deinitEngine(self: anytype) void {
 pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types.Error!void {
     switch (raw_event) {
         .tcp_retransmit => |pcb_id| {
-            if (self.sessions.getByPcbId(pcb_id)) |session| {
+            if (self.sessions.getByPcb(pcb_id)) |session| {
                 if (session.tcp_state == .syn_sent) {
                     try pushEvent(self, .{
                         .typ = .err,
@@ -108,7 +108,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
             }
         },
         .tcp_close_timeout => |pcb_id| {
-            if (self.sessions.getByPcbId(pcb_id)) |session| {
+            if (self.sessions.getByPcb(pcb_id)) |session| {
                 if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_2) {
                     try pushEvent(self, .{
                         .typ = .closed,
@@ -122,8 +122,8 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
             }
         },
         .tcp_persist => |pcb_id| {
-            if (self.sessions.getByPcbId(pcb_id)) |session| {
-                if (session.tcp_state == .established and session.tcp_ctrl.snd_wnd == 0) {
+            if (self.sessions.getByPcb(pcb_id)) |session| {
+                if (session.tcp_state == .established and self.sessions.getTcpCtrl(session).snd_wnd == 0) {
                     const l3_proto = sessionL3Proto(session);
                     const l4_proto = sessionL4Proto(session);
                     setPendingTx(self, .{
@@ -131,10 +131,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         .payload_len = 0,
                         .l3_proto = l3_proto,
                         .l4_proto = l4_proto,
-                        .src_port = session.key.local_port,
-                        .dst_port = session.key.remote_port,
+                        .src_port = session.key.remote_port,
+                        .dst_port = session.key.local_port,
                         .dst_ip = session.key.remote_ip,
-                        .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+                        .dst_ip6 = null,
                         .tcp_flags = tcp_mod.TCP_FLAG_ACK,
                     }, session.connHandle());
                     _ = self.timer.schedule(now_ns + helpers.persistIntervalNs(self.cfg), .{ .tcp_persist = pcb_id }) catch {};
@@ -142,10 +142,11 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
             }
         },
         .tcp_keepalive => |pcb_id| {
-            if (self.sessions.getByPcbId(pcb_id)) |session| {
-                if (session.tcp_state == .established and session.sock_opt.keepalive) {
-                    if (now_ns - session.last_rx_ns >= @as(u64, session.sock_opt.keepalive_idle_ms) * 1_000_000) {
-                        if (session.tcp_ctrl.keepalive_probe_count >= session.sock_opt.keepalive_probes) {
+            if (self.sessions.getByPcb(pcb_id)) |session| {
+                const sock_opt = self.sessions.getSockOptConst(session);
+                if (session.tcp_state == .established and sock_opt.keepalive) {
+                    if (now_ns - session.last_rx_ns >= @as(u64, sock_opt.keepalive_idle_ms) * 1_000_000) {
+                        if (self.sessions.getTcpCtrl(session).keepalive_probe_count >= sock_opt.keepalive_probes) {
                             try pushEvent(self, .{
                                 .typ = .closed,
                                 .conn = session.connHandle(),
@@ -166,30 +167,30 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                             try tcp_mod.write(probe_buf, .{
                                 .src_port = session.key.local_port,
                                 .dst_port = session.key.remote_port,
-                                .seq_num = session.tcp_ctrl.snd_una -% 1,
-                                .ack_num = session.tcp_ctrl.rcv_nxt,
+                                .seq_num = self.sessions.getTcpCtrl(session).snd_una -% 1,
+                                .ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
                                 .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
-                                .window = @intCast(session.tcp_ctrl.rcv_wnd),
+                                .window = @intCast(self.sessions.getTcpCtrl(session).rcv_wnd),
                                 .checksum = 0,
                                 .urgent_ptr = 0,
                             });
                             if (l3_proto == .ipv4) {
                                 try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(session.key.remote_ip, session.key.local_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
-                                try ethernet.buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4);
+                                try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4);
                             } else {
-                                try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(session.remote_ip6, self.cfg.ipv6_addr orelse [_]u8{0} ** 16, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
-                                try ethernet.buildFrame(probe_buf, session.tcp_ctrl.dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6);
+                                try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(self.sessions.getTcpCtrl(session).remote_ip6, self.cfg.ipv6_addr orelse [_]u8{0} ** 16, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
+                                try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6);
                             }
                             if (!self.tx_ring.push(probe_buf)) {
                                 self.pool.free(probe_buf);
                             }
 
-                            session.tcp_ctrl.keepalive_probe_count += 1;
-                            _ = self.timer.schedule(now_ns + @as(u64, session.sock_opt.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
+                            self.sessions.getTcpCtrl(session).keepalive_probe_count += 1;
+                            _ = self.timer.schedule(now_ns + @as(u64, sock_opt.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
                         }
                     } else {
-                        session.tcp_ctrl.keepalive_probe_count = 0;
-                        const next_deadline = session.last_rx_ns + @as(u64, session.sock_opt.keepalive_idle_ms) * 1_000_000;
+                        self.sessions.getTcpCtrl(session).keepalive_probe_count = 0;
+                        const next_deadline = session.last_rx_ns + @as(u64, sock_opt.keepalive_idle_ms) * 1_000_000;
                         _ = self.timer.schedule(next_deadline, .{ .tcp_keepalive = pcb_id }) catch {};
                     }
                 }
@@ -272,15 +273,15 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         .src_port = session.key.local_port,
         .dst_port = session.key.remote_port,
         .dst_ip = session.key.remote_ip,
-        .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+        .dst_ip6 = if (session.addr_family == .ipv6) self.sessions.getTcpCtrl(session).remote_ip6 else null,
         .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
-        .tcp_seq_num = session.tcp_ctrl.snd_nxt,
-        .tcp_ack_num = session.tcp_ctrl.rcv_nxt,
+        .tcp_seq_num = self.sessions.getTcpCtrl(session).snd_nxt,
+        .tcp_ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
         .tx_ol_flags = data_buf.ol_flags,
     };
 
-    if (l3_proto == .ipv4 and l4_proto == .tcp and session.key.remote_ip != 0 and !std.mem.eql(u8, &session.tcp_ctrl.dst_mac, &([_]u8{0} ** 6))) {
-        self.arp_cache.insert(session.key.remote_ip, session.tcp_ctrl.dst_mac, self.last_now_ns);
+    if (l3_proto == .ipv4 and l4_proto == .tcp and session.key.remote_ip != 0 and !std.mem.eql(u8, &self.sessions.getTcpCtrl(session).dst_mac, &([_]u8{0} ** 6))) {
+        self.arp_cache.insert(session.key.remote_ip, self.sessions.getTcpCtrl(session).dst_mac, self.last_now_ns);
     }
 
     const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + data_buf.data_len], self.cfg, &self.arp_cache);
@@ -299,8 +300,8 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
     if (l4_proto == .tcp and payload_len > 0) {
         const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
         buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
-        tcp_rtx.enqueueRtx(&session.tcp_ctrl, hdr_buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
-        session.tcp_ctrl.snd_nxt +%= payload_len;
+        tcp_rtx.enqueueRtx(self.sessions.getTcpCtrl(session), hdr_buf, self.sessions.getTcpCtrl(session).snd_nxt, &self.pool, self.last_now_ns);
+        self.sessions.getTcpCtrl(session).snd_nxt +%= payload_len;
     }
 
     try pushEvent(self, .{
@@ -328,7 +329,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
     };
 
     if (l4_proto == .tcp) {
-        const chunk_size = @min(data.len, session.tcp_ctrl.snd_wnd);
+        const chunk_size = @min(data.len, self.sessions.getTcpCtrl(session).snd_wnd);
         if (chunk_size == 0) return types.Error.WouldBlock;
 
         const allowed = self.cc.cwnd(self.cc.ctx);
@@ -360,10 +361,10 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         .src_port = session.key.local_port,
         .dst_port = session.key.remote_port,
         .dst_ip = session.key.remote_ip,
-        .dst_ip6 = if (session.addr_family == .ipv6) session.remote_ip6 else null,
+        .dst_ip6 = if (session.addr_family == .ipv6) self.sessions.getTcpCtrl(session).remote_ip6 else null,
         .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
-        .tcp_seq_num = session.tcp_ctrl.snd_nxt,
-        .tcp_ack_num = session.tcp_ctrl.rcv_nxt,
+        .tcp_seq_num = self.sessions.getTcpCtrl(session).snd_nxt,
+        .tcp_ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
     }, conn, data[0..payload_len]);
     try pushEvent(self, .{
         .typ = .send_ready,
@@ -504,9 +505,9 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             session.key.remote_port,
             session.key.local_ip,
             session.key.remote_ip,
-            session.tcp_ctrl.dst_mac,
-            session.tcp_ctrl.snd_nxt,
-            session.tcp_ctrl.rcv_nxt,
+            self.sessions.getTcpCtrl(session).dst_mac,
+            self.sessions.getTcpCtrl(session).snd_nxt,
+            self.sessions.getTcpCtrl(session).rcv_nxt,
             tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
         );
 
@@ -556,9 +557,9 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             session.key.remote_port,
             session.key.local_ip,
             session.key.remote_ip,
-            session.tcp_ctrl.dst_mac,
-            session.tcp_ctrl.snd_nxt,
-            session.tcp_ctrl.rcv_nxt,
+            self.sessions.getTcpCtrl(session).dst_mac,
+            self.sessions.getTcpCtrl(session).snd_nxt,
+            self.sessions.getTcpCtrl(session).rcv_nxt,
             tcp_mod.TCP_FLAG_RST,
         );
     } else {
@@ -567,7 +568,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             session.key.local_port,
             session.key.remote_port,
             if (l3_proto == .ipv4) session.key.remote_ip else null,
-            if (l3_proto == .ipv6) session.remote_ip6 else null,
+            if (l3_proto == .ipv6) self.sessions.getTcpCtrl(session).remote_ip6 else null,
         ), null);
     }
 
@@ -665,8 +666,8 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
             if (self.sessions.getByConnHandle(conn_handle)) |session| {
                 const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
                 buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                tcp_rtx.enqueueRtx(&session.tcp_ctrl, buf, session.tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
-                session.tcp_ctrl.snd_nxt +%= meta.payload_len;
+                tcp_rtx.enqueueRtx(self.sessions.getTcpCtrl(session), buf, self.sessions.getTcpCtrl(session).snd_nxt, &self.pool, self.last_now_ns);
+                self.sessions.getTcpCtrl(session).snd_nxt +%= meta.payload_len;
             }
         }
     }
@@ -687,9 +688,9 @@ pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
 }
 
 pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
-    releasePacketList(self, &session.tcp_ctrl.rtx_list);
-    releasePacketList(self, &session.tcp_ctrl.ooo_list);
-    session.tcp_ctrl.ooo_bytes = 0;
+    releasePacketList(self, &self.sessions.getTcpCtrl(session).rtx_list);
+    releasePacketList(self, &self.sessions.getTcpCtrl(session).ooo_list);
+    self.sessions.getTcpCtrl(session).ooo_bytes = 0;
 }
 
 fn releasePacketList(self: anytype, head: *?*buffer_mod.PacketBuf) void {

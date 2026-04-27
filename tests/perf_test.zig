@@ -620,6 +620,14 @@ test "perf: tcp rx multi-conn stress" {
             return err;
         };
         try server.setTcpRecvNext(c.*, 1000);
+        if (server.sessions.getByConnHandle(c.*)) |session| {
+            server.sessions.bindTcpConnTuple(
+                session,
+                0xC0A80102,
+                0x01020304 + @as(u32, @intCast(idx)),
+                @as(u16, @intCast(10000 + idx)),
+            );
+        }
         if (idx % 1000 == 0) {
             while (server.pollEvent()) |_| {}
         }
@@ -663,18 +671,6 @@ test "perf: tcp rx multi-conn stress" {
         pkt.data_off = buf.data_off;
         pkt.data_len = buf.data_len;
         pkt_ptr.* = pkt;
-
-        // 手动绑定 session 关系 (模拟已建立连接)
-        if (server.sessions.findTcpConnForPacketFamily(0xC0A80102, 8080, 0x01020304 + @as(u32, @intCast(conn_idx)), @as(u16, @intCast(10000 + conn_idx)), .ipv4, null)) |session| {
-            _ = session;
-        } else {
-            // 如果没找到，手动设置 key (这在真实场景中是通过 SYN 握手完成的)
-            if (server.sessions.getByConnHandle(conns[conn_idx])) |session| {
-                session.key.remote_ip = 0x01020304 + @as(u32, @intCast(conn_idx));
-                session.key.remote_port = @as(u16, @intCast(10000 + conn_idx));
-                session.tcp_state = .established;
-            }
-        }
     }
 
     var out_buf: [2048]u8 = undefined;

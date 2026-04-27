@@ -123,7 +123,7 @@ pub const TcpConfig = struct {
     /// 是否启用 RX fast path
     rx_fastpath_enabled: bool = true,
     /// TCP 乱序重组模式选择
-    ooo_mode: OooMode = .list,
+    ooo_mode: OooMode = .bitmap_segmented,
     /// TX 内联 payload 上限（字节）
     tx_inline_payload_cap: u16 = 1500,
     /// ICMPv4 Echo 回复限速窗口大小（每 window_frames 帧采样一次）

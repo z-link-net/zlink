@@ -362,6 +362,7 @@ pub fn enqueueTcpControlPacket(
 }
 
 fn maybeBindTupleFromPacket(
+    sessions: *session_table_mod.SessionTable,
     session: *session_table_mod.Session,
     family: session_types.AddressFamily,
     src_ip: u32,
@@ -369,16 +370,7 @@ fn maybeBindTupleFromPacket(
     src_port: types.Port,
 ) void {
     if (family != .ipv4) return;
-
-    if (session.key.remote_port == 0) {
-        session.key.remote_port = src_port;
-    }
-    if (session.key.remote_ip == 0) {
-        session.key.remote_ip = src_ip;
-    }
-    if (session.key.local_ip == 0) {
-        session.key.local_ip = dst_ip;
-    }
+    sessions.bindTcpConnTuple(session, dst_ip, src_ip, src_port);
 }
 
 fn perfNowNs(platform: traits.Platform) u64 {
@@ -457,7 +449,7 @@ fn processMatchedSession(
 
     self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
     session.last_rx_ns = self.last_now_ns;
-    maybeBindTupleFromPacket(session, family, src_ip, dst_ip, tcp.hdr.src_port);
+    maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
         self.sessions.getTcpCtrl(session).snd_wnd = if (self.sessions.getTcpCtrl(session).wscale_ok)
@@ -486,6 +478,7 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).rcv_nxt += buf.data_len;
             outcome.delivered = buf.data_len;
             outcome.free_buf = false;
+            outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, self.cfg.tcp.ooo_mode);
 
             // Cumulative ACK: every 2 packets send an ACK
             self.sessions.getTcpCtrl(session).unacked_pkts += 1;
@@ -622,6 +615,7 @@ pub const TcpParsedMeta = struct {
     dst_port: u16,
     seq_num: u32,
     ack_num: u32,
+    window: u16,
     flags: u8,
     hlen: u8,
     payload_len: u16,
@@ -664,32 +658,31 @@ pub fn handleTcpRx(
             }
         }
 
-        if (fast_session != null) {
-            buf.data_off += 14 + 20 + m.hlen;
-            buf.data_len = m.payload_len;
-            tcp = .{
-                .hdr = .{
-                    .src_port = m.src_port,
-                    .dst_port = m.dst_port,
-                    .seq_num = m.seq_num,
-                    .ack_num = m.ack_num,
-                    .data_offset_flags = 0,
-                    .window = 0,
-                    .checksum = 0,
-                    .urgent_ptr = 0,
-                },
+        // Engine fast-parser provides TCP offsets/fields on top of an L2 frame.
+        // Materialize a TcpView from metadata and keep buf anchored at TCP header,
+        // so downstream paths can consume payload_offset exactly once.
+        buf.data_off += 14 + 20;
+        buf.data_len = m.hlen + m.payload_len;
+        tcp = .{
+            .hdr = .{
+                .src_port = m.src_port,
+                .dst_port = m.dst_port,
                 .seq_num = m.seq_num,
                 .ack_num = m.ack_num,
-                .data_offset = m.hlen,
-                .flags = m.flags,
-                .window = 0,
-                .payload_offset = m.hlen,
-                .payload_len = m.payload_len,
-                .options = &[_]u8{},
-            };
-        } else {
-            tcp = try tcp_mod.parse(buf);
-        }
+                .data_offset_flags = tcp_mod.buildOffsetFlags(m.hlen / 4, m.flags),
+                .window = m.window,
+                .checksum = 0,
+                .urgent_ptr = 0,
+            },
+            .seq_num = m.seq_num,
+            .ack_num = m.ack_num,
+            .data_offset = m.hlen,
+            .flags = m.flags,
+            .window = m.window,
+            .payload_offset = m.hlen,
+            .payload_len = m.payload_len,
+            .options = &[_]u8{},
+        };
     } else {
         tcp = try tcp_mod.parse(buf);
     }

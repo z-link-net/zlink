@@ -116,6 +116,7 @@ pub const TcpSession = struct {
     // OOO 分段位图 (方案 3: Segmented Bitmap)
     // 覆盖 rcv_nxt 之后的 64 个段，每个 bit 对应一个 slot
     ooo_bitmap: u64 = 0,
+    ooo_bitmap_base: u8 = 0,
     ooo_bitmap_slots: [64]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 64,
 
     // Fast Path 路由缓存
@@ -143,7 +144,7 @@ pub const Session = struct {
     pcb_id: types.PcbId,
     conn_generation: types.HandleGeneration,
     listener_generation: types.HandleGeneration,
-    proto_idx: u32 = 0,
+    next_pending: u32 = INVALID_IDX,
     next: u32 = INVALID_IDX,
     next_listener: u32 = INVALID_IDX,
 
@@ -209,6 +210,8 @@ pub const SessionTable = struct {
     buckets: []u32,
     /// 监听器哈希桶 (泛型 3-tuple: proto, local_ip, local_port)
     listener_buckets: []u32,
+    /// 待绑定 TCP 连接哈希桶（仅用于未完成 tuple 绑定的会话兜底）
+    pending_tcp_buckets: []u32,
     /// Socket ID 到 session 索引的哈希桶 (O(1) 查找)
     socket_index: []u32,
     /// PCB ID 到 session 索引的直接映射 (O(1) 查找)
@@ -267,6 +270,11 @@ pub const SessionTable = struct {
         };
         errdefer allocator.free(listener_buckets);
 
+        const pending_tcp_buckets = allocator.alloc(u32, TABLE_SIZE) catch {
+            return core.Error.NoMem;
+        };
+        errdefer allocator.free(pending_tcp_buckets);
+
         const socket_index = allocator.alloc(u32, TABLE_SIZE) catch {
             return core.Error.NoMem;
         };
@@ -279,6 +287,7 @@ pub const SessionTable = struct {
 
         @memset(buckets, INVALID_IDX);
         @memset(listener_buckets, INVALID_IDX);
+        @memset(pending_tcp_buckets, INVALID_IDX);
         @memset(socket_index, INVALID_IDX);
 
         var hash_seed: [16]u8 = undefined;
@@ -305,7 +314,7 @@ pub const SessionTable = struct {
                 .pcb_id = 0,
                 .conn_generation = 0,
                 .listener_generation = 0,
-                .proto_idx = 0,
+                .next_pending = INVALID_IDX,
                 .next = if (i < MAX_SESSIONS - 1) @as(u32, @intCast(i + 1)) else INVALID_IDX,
                 .next_listener = INVALID_IDX,
                 .key = undefined,
@@ -362,6 +371,7 @@ pub const SessionTable = struct {
             .sock_opts = sock_opts,
             .buckets = buckets,
             .listener_buckets = listener_buckets,
+            .pending_tcp_buckets = pending_tcp_buckets,
             .socket_index = socket_index,
             .pcb_index = pcb_index,
             .occupancy_bitmap = occupancy_bitmap,
@@ -392,6 +402,7 @@ pub const SessionTable = struct {
         self.allocator.free(self.sock_opts);
         self.allocator.free(self.buckets);
         self.allocator.free(self.listener_buckets);
+        self.allocator.free(self.pending_tcp_buckets);
         self.allocator.free(self.socket_index);
         self.allocator.free(self.pcb_index);
         if (self.occupancy_bitmap) |bm| self.allocator.free(bm);
@@ -660,13 +671,18 @@ pub const SessionTable = struct {
         if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |exact| {
             return exact;
         }
+        if (local_ip != 0) {
+            if (self.findTcpConnByTupleFamily(0, local_port, remote_ip, remote_port, family, null)) |wildcard_local| {
+                return wildcard_local;
+            }
+        }
 
-        const hash = self.listenerHashKey(.tcp, 0, local_port);
-        var idx = self.listener_buckets[hash % TABLE_SIZE];
+        const hash = pendingTcpHash(local_port, family);
+        var idx = self.pending_tcp_buckets[hash];
 
         while (idx != INVALID_IDX) {
             const session = &self.sessions[idx];
-            if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.addr_family == family and session.key.local_port == local_port) {
+            if (session.in_use and session.key.proto == .tcp and session.state != .listening and session.addr_family == family and session.key.local_port == local_port and isPendingTcpKey(session.key)) {
                 const remote_port_match = session.key.remote_port == 0 or session.key.remote_port == remote_port;
                 const remote_ip_match = session.key.remote_ip == 0 or session.key.remote_ip == remote_ip;
                 if (remote_port_match and remote_ip_match) {
@@ -674,11 +690,52 @@ pub const SessionTable = struct {
                     return session;
                 }
             }
-            idx = session.next_listener;
+            idx = session.next_pending;
         }
 
         if (self.collect_lookup_stats) self.listener_lookup_misses += 1;
         return null;
+    }
+
+    pub fn bindTcpConnTuple(
+        self: *SessionTable,
+        session: *Session,
+        local_ip: core.Ipv4Addr,
+        remote_ip: core.Ipv4Addr,
+        remote_port: core.Port,
+    ) void {
+        if (!session.in_use or session.key.proto != .tcp or session.state == .listening) return;
+        if (session.key.local_ip == local_ip and session.key.remote_ip == remote_ip and session.key.remote_port == remote_port) return;
+
+        const idx: u32 = session.slot_index - 1;
+        if (isPendingTcpKey(session.key)) {
+            self.detachPendingTcp(idx, session.key.local_port, session.addr_family);
+        }
+
+        const old_hash = self.hashKey(session.key);
+        var prev_idx: u32 = INVALID_IDX;
+        var cur_idx = self.buckets[old_hash];
+        while (cur_idx != INVALID_IDX) {
+            if (cur_idx == idx) {
+                if (prev_idx != INVALID_IDX) {
+                    self.sessions[prev_idx].next = session.next;
+                } else {
+                    self.buckets[old_hash] = session.next;
+                }
+                break;
+            }
+            prev_idx = cur_idx;
+            cur_idx = self.sessions[cur_idx].next;
+        }
+
+        session.key.local_ip = local_ip;
+        session.key.remote_ip = remote_ip;
+        session.key.remote_port = remote_port;
+
+        const new_hash = self.hashKey(session.key);
+        session.next = self.buckets[new_hash];
+        self.buckets[new_hash] = idx;
+        session.next_pending = INVALID_IDX;
     }
 
     /// 根据本地端口和地址族查找已存在TCP连接
@@ -959,6 +1016,7 @@ pub const SessionTable = struct {
         session.tcp_state = .syn_received;
         self.getTcpCtrl(session).* = .{};
         session.in_use = true;
+        session.next_pending = INVALID_IDX;
 
         const hash = self.hashKey(key);
         session.next = self.buckets[hash];
@@ -970,6 +1028,7 @@ pub const SessionTable = struct {
         const listener_hash = self.listenerHashKey(.tcp, 0, local_port);
         session.next_listener = self.listener_buckets[listener_hash];
         self.listener_buckets[listener_hash] = idx;
+        self.attachPendingTcp(idx);
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
@@ -1050,6 +1109,7 @@ pub const SessionTable = struct {
         session.tcp_state = .syn_sent;
         self.getTcpCtrl(session).* = .{};
         session.in_use = true;
+        session.next_pending = INVALID_IDX;
 
         const hash = self.hashKey(key);
         session.next = self.buckets[hash];
@@ -1061,6 +1121,7 @@ pub const SessionTable = struct {
         const listener_hash = self.listenerHashKey(.tcp, 0, local_port);
         session.next_listener = self.listener_buckets[listener_hash];
         self.listener_buckets[listener_hash] = idx;
+        self.attachPendingTcp(idx);
 
         const socket_hash = self.hashSocketId(socket_id);
         self.socket_index[socket_hash] = idx;
@@ -1124,6 +1185,10 @@ pub const SessionTable = struct {
             return;
         }
 
+        if (session.key.proto == .tcp and session.state != .listening and isPendingTcpKey(session.key)) {
+            self.detachPendingTcp(idx, session.key.local_port, session.addr_family);
+        }
+
         const exact_hash = self.hashKey(session.key);
         var prev_exact: u32 = INVALID_IDX;
         var idx_exact = self.buckets[exact_hash];
@@ -1140,7 +1205,8 @@ pub const SessionTable = struct {
             idx_exact = self.sessions[idx_exact].next;
         }
 
-        const listener_hash = self.listenerHashKey(session.key.proto, session.key.local_ip, session.key.local_port);
+        const listener_local_ip: core.Ipv4Addr = if (session.key.proto == .tcp and session.state != .listening) 0 else session.key.local_ip;
+        const listener_hash = self.listenerHashKey(session.key.proto, listener_local_ip, session.key.local_port);
         var prev_listener: u32 = INVALID_IDX;
         var idx_listener = self.listener_buckets[listener_hash];
         while (idx_listener != INVALID_IDX) {
@@ -1164,6 +1230,7 @@ pub const SessionTable = struct {
         session.in_use = false;
         session.next = self.free_head;
         session.next_listener = INVALID_IDX;
+        session.next_pending = INVALID_IDX;
         self.free_head = idx;
         self.count -= 1;
         if (session.key.proto == .tcp and session.state != .listening) {
@@ -1300,6 +1367,49 @@ pub const SessionTable = struct {
     fn hashSocketId(self: *const SessionTable, socket_id: types.SocketId) u32 {
         _ = self;
         return @as(u32, @intCast(socket_id % @as(types.SocketId, TABLE_SIZE)));
+    }
+
+    inline fn pendingTcpHash(local_port: core.Port, family: types.AddressFamily) u32 {
+        const fam: u32 = switch (family) {
+            .ipv4 => 0,
+            .ipv6 => 1,
+        };
+        return ((@as(u32, local_port) *% 2654435761) ^ fam) & (TABLE_SIZE - 1);
+    }
+
+    inline fn isPendingTcpKey(key: types.PcbKey) bool {
+        return key.local_ip == 0 or key.remote_ip == 0 or key.remote_port == 0;
+    }
+
+    fn attachPendingTcp(self: *SessionTable, idx: u32) void {
+        const session = &self.sessions[idx];
+        if (!session.in_use or session.key.proto != .tcp or session.state == .listening) return;
+        if (!isPendingTcpKey(session.key)) return;
+
+        const hash = pendingTcpHash(session.key.local_port, session.addr_family);
+        session.next_pending = self.pending_tcp_buckets[hash];
+        self.pending_tcp_buckets[hash] = idx;
+    }
+
+    fn detachPendingTcp(self: *SessionTable, idx: u32, local_port: core.Port, family: types.AddressFamily) void {
+        const hash = pendingTcpHash(local_port, family);
+        var prev: u32 = INVALID_IDX;
+        var cur = self.pending_tcp_buckets[hash];
+        while (cur != INVALID_IDX) {
+            const node = &self.sessions[cur];
+            if (cur == idx) {
+                if (prev != INVALID_IDX) {
+                    self.sessions[prev].next_pending = node.next_pending;
+                } else {
+                    self.pending_tcp_buckets[hash] = node.next_pending;
+                }
+                node.next_pending = INVALID_IDX;
+                return;
+            }
+            prev = cur;
+            cur = node.next_pending;
+        }
+        self.sessions[idx].next_pending = INVALID_IDX;
     }
 
     /// 比较两个键是否相等

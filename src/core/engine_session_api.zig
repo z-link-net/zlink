@@ -729,9 +729,26 @@ pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
 }
 
 pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
-    releasePacketList(self, &self.sessions.getTcpCtrl(session).rtx_list);
-    releasePacketList(self, &self.sessions.getTcpCtrl(session).ooo_list);
-    self.sessions.getTcpCtrl(session).ooo_bytes = 0;
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    releasePacketList(self, &tcp_ctrl.rtx_list);
+    releasePacketList(self, &tcp_ctrl.ooo_list);
+
+    for (&tcp_ctrl.ooo_slots) |*slot| {
+        if (slot.*) |pkt| {
+            self.pool.free(pkt);
+            slot.* = null;
+        }
+    }
+
+    for (&tcp_ctrl.ooo_bitmap_slots) |*slot| {
+        if (slot.*) |pkt| {
+            self.pool.free(pkt);
+            slot.* = null;
+        }
+    }
+    tcp_ctrl.ooo_bitmap = 0;
+    tcp_ctrl.ooo_bitmap_base = 0;
+    tcp_ctrl.ooo_bytes = 0;
 }
 
 fn closeTimedOutTcpSession(self: anytype, session: anytype) void {

@@ -1,3 +1,8 @@
+pub const LossReason = enum(u8) {
+    dup_ack,
+    timeout,
+};
+
 pub const CongestionControl = struct {
     // 注入的具体状态对象指针
     ctx: *anyopaque,
@@ -10,6 +15,8 @@ pub const CongestionControl = struct {
 
     // ZLink 通知外部：发生丢包 (超时或 DupACK)
     on_loss: *const fn (ctx: *anyopaque) void,
+    // 可选扩展：带原因的丢包通知（未实现时回退到 on_loss）
+    on_loss_ex: ?*const fn (ctx: *anyopaque, reason: LossReason) void = null,
 
     // ZLink 查询外部：当前允许的发送窗口大小
     cwnd: *const fn (ctx: *anyopaque) u32,
@@ -31,6 +38,11 @@ fn noopOnLoss(ctx: *anyopaque) void {
     _ = ctx;
 }
 
+fn noopOnLossEx(ctx: *anyopaque, reason: LossReason) void {
+    _ = ctx;
+    _ = reason;
+}
+
 fn noopCwnd(ctx: *anyopaque) u32 {
     _ = ctx;
     return 65535;
@@ -42,6 +54,7 @@ pub fn noop() CongestionControl {
         .init = noopInit,
         .on_ack = noopOnAck,
         .on_loss = noopOnLoss,
+        .on_loss_ex = noopOnLossEx,
         .cwnd = noopCwnd,
     };
 }

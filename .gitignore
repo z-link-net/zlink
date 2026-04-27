@@ -1,9 +1,14 @@
-/build.zig.zon
-/.claude/
+build.zig.zon
 /.zig-cache
+/.zig-global
+/zig-out/
+
+
+/.claude/
+
 /.docs/
 /readme-prompt.md
-/zig-out/
+
 /.prompt/
 /.kilo*
 /plans/

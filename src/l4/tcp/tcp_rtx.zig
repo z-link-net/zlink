@@ -1,8 +1,13 @@
 const std = @import("std");
 const buffer_mod = @import("../../mem/buffer.zig");
 const table_mod = @import("../../session/table.zig");
-const spsc_ring_mod = @import("../../mem/spsc_ring.zig");
 const pool_mod = @import("../../mem/pool.zig");
+const tcp_mod = @import("tcp.zig");
+
+inline fn payloadLen(pkt: *const buffer_mod.PacketBuf) u32 {
+    const flagged_len = buffer_mod.getTcpPayloadLenFlag(pkt);
+    return if (flagged_len != 0) flagged_len else pkt.data_len;
+}
 
 /// 将新发送的报文加入重传队列
 pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, now_ns: u64) void {
@@ -26,10 +31,12 @@ pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, se
 /// 收到 ACK 时清理已确认的报文
 pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, now_ns: u64) u64 {
     var rtt_ns: u64 = 0;
-    if (ack > session.snd_una) {
+    if (tcp_mod.seqLt(session.snd_una, ack)) {
         session.snd_una = ack;
         session.dup_ack_cnt = 0;
         session.last_ack = ack;
+        session.retrans_count = 0;
+        session.fast_retx_sent = false;
 
         // 遍历并释放已被确认的报文
         var curr_opt = session.rtx_list;
@@ -37,9 +44,9 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
 
         while (curr_opt) |curr| {
             const next = curr.next;
-            const flagged_len = buffer_mod.getTcpPayloadLenFlag(curr);
-            const payload_len: u32 = if (flagged_len != 0) flagged_len else curr.data_len;
-            if (curr.seq + payload_len <= ack) {
+            const pl_len = payloadLen(curr);
+            const seg_end = curr.seq +% pl_len;
+            if (tcp_mod.seqLe(seg_end, ack)) {
                 // 如果这是被确认的最后一个包之一，采集一次 RTT
                 if (curr.tx_time_ns > 0 and now_ns >= curr.tx_time_ns) {
                     rtt_ns = now_ns - curr.tx_time_ns;
@@ -66,13 +73,65 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
     return rtt_ns;
 }
 
+/// 更新 RTO 计算 (Jacobson/Karn 算法)
+pub fn updateRto(session: *table_mod.TcpSession, rtt_ns: u64) void {
+    if (rtt_ns == 0) return;
+
+    // RTT 采样以毫秒为单位进行平滑处理，内部存储纳秒
+    const rtt_val = rtt_ns;
+
+    if (session.srtt == 0) {
+        // 第一次采样
+        session.srtt = @as(u32, @intCast(rtt_val));
+        session.rttvar = @as(u32, @intCast(rtt_val / 2));
+    } else {
+        const delta = if (rtt_val > session.srtt) rtt_val - session.srtt else session.srtt - rtt_val;
+
+        // RTTVAR = (1 - 1/4) * RTTVAR + 1/4 * |SRTT - RTT|
+        session.rttvar = @as(u32, @intCast((@as(u64, session.rttvar) * 3 + delta) / 4));
+
+        // SRTT = (1 - 1/8) * SRTT + 1/8 * RTT
+        session.srtt = @as(u32, @intCast((@as(u64, session.srtt) * 7 + rtt_val) / 8));
+    }
+
+    // RTO = SRTT + 4 * RTTVAR
+    session.rto = @as(u64, session.srtt) + (@as(u64, session.rttvar) * 4);
+
+    // 边界限制: 最小 200ms, 最大 60s
+    const min_rto = 200 * std.time.ns_per_ms;
+    const max_rto = 60 * std.time.ns_per_s;
+    session.rto = @max(min_rto, @min(session.rto, max_rto));
+}
+
+/// 处理 RTO 超时
+pub fn handleRtoTimeout(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*buffer_mod.PacketBuf {
+    if (session.rtx_list) |head| {
+        // 指数退避 (Exponential Backoff)
+        if (session.rto == 0) {
+            session.rto = 200 * std.time.ns_per_ms;
+        } else {
+            session.rto = @min(session.rto * 2, 60 * std.time.ns_per_s);
+        }
+
+        // 超时视为严重拥塞，重置 DupACK 计数
+        session.dup_ack_cnt = 0;
+        session.fast_retx_sent = false;
+        session.retrans_count +|= 1;
+        // Karn 算法：重传段不再用于 RTT 样本
+        head.tx_time_ns = 0;
+
+        pool.ref(head);
+        return head;
+    }
+    return null;
+}
+
 fn isSacked(session: *table_mod.TcpSession, seq: u32, len: u32) bool {
     if (session.recv_sack_blocks_len == 0) return false;
     var i: usize = 0;
     while (i < session.recv_sack_blocks_len) : (i += 1) {
         const block = session.recv_sack_blocks[i];
         // U1-1: 处理 32 位序列号绕回，使用 tcp_mod.seqLe 判断
-        const tcp_mod = @import("tcp.zig");
         if (tcp_mod.seqLe(block.left, seq) and tcp_mod.seqLe(seq +% len, block.right)) {
             return true;
         }
@@ -84,16 +143,18 @@ fn isSacked(session: *table_mod.TcpSession, seq: u32, len: u32) bool {
 pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, now_ns: u64) ?*buffer_mod.PacketBuf {
     _ = ack;
     _ = now_ns;
+    if (session.fast_retx_sent) return null;
 
     // SACK 恢复机制：如果允许 SACK 并且收到了 SACK 块，遍历 rtx_list，
     // 找到第一个未被 SACK 的报文进行重传。
     if (session.sack_permitted and session.recv_sack_blocks_len > 0) {
         var curr_opt = session.rtx_list;
         while (curr_opt) |curr| {
-            const flagged_len = buffer_mod.getTcpPayloadLenFlag(curr);
-            const payload_len: u32 = if (flagged_len != 0) flagged_len else curr.data_len;
+            const payload_len = payloadLen(curr);
             if (!isSacked(session, curr.seq, payload_len)) {
                 // 这个包未被 SACK 确认，且前面的包已经被 ACK，大概率是丢了
+                curr.tx_time_ns = 0;
+                session.fast_retx_sent = true;
                 pool.ref(curr);
                 return curr;
             }
@@ -102,8 +163,10 @@ pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool
     }
 
     // 传统的 3 DupACK 快速重传
-    if (session.dup_ack_cnt == 3) {
+    if (session.dup_ack_cnt >= 3) {
         if (session.rtx_list) |head| {
+            head.tx_time_ns = 0;
+            session.fast_retx_sent = true;
             pool.ref(head);
             return head;
         }
@@ -140,6 +203,7 @@ test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
     try testing.expect(rtx_pkt != null);
     try testing.expectEqual(@as(u32, 1000), rtx_pkt.?.seq);
     pool.free(rtx_pkt.?);
+    try testing.expect(maybeFastRetransmit(&session, 1000, &pool, 0) == null);
 
     session.rtx_list = null;
     pool.free(pkt);
@@ -227,5 +291,33 @@ test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
 
     try testing.expect(session.rtx_list == null);
     try testing.expect((pkt.ol_flags & buffer_mod.OL_TX_CSUM) != 0);
+    pool.free(pkt);
+}
+
+test "rtx timeout marks retransmitted packet and increments counter" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{
+        .snd_una = 1000,
+        .snd_nxt = 1020,
+        .last_ack = 1000,
+        .rto = 200 * std.time.ns_per_ms,
+    };
+
+    const pkt = try pool.alloc(0, 0);
+    pkt.data_len = 20;
+    buffer_mod.setTcpPayloadLenFlag(pkt, 20);
+    enqueueRtx(&session, pkt, 1000, &pool, 1234);
+
+    const rtx_pkt = handleRtoTimeout(&session, &pool);
+    try testing.expect(rtx_pkt != null);
+    try testing.expectEqual(@as(u8, 1), session.retrans_count);
+    try testing.expectEqual(@as(u64, 400 * std.time.ns_per_ms), session.rto);
+    try testing.expectEqual(@as(u64, 0), rtx_pkt.?.tx_time_ns);
+    pool.free(rtx_pkt.?);
+
+    session.rtx_list = null;
     pool.free(pkt);
 }

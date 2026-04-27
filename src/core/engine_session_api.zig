@@ -20,13 +20,23 @@ const ipv6_mod = @import("../l3/ipv6.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const tx_impl = @import("engine_tx.zig");
 const tcp_impl = @import("engine_tcp.zig");
+const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
 const helpers = @import("engine_helpers.zig");
+const traits_mod = @import("traits.zig");
 
 pub const ConnHandle = handles.ConnHandle;
 pub const ListenerHandle = handles.ListenerHandle;
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 pub const TxFrameMeta = event_mod.TxFrameMeta;
+
+inline fn notifyLoss(cc: traits_mod.CongestionControl, reason: traits_mod.LossReason) void {
+    if (cc.on_loss_ex) |on_loss_ex| {
+        on_loss_ex(cc.ctx, reason);
+    } else {
+        cc.on_loss(cc.ctx);
+    }
+}
 
 pub fn openUdp(self: anytype, local_port: types.Port) types.Error!ConnHandle {
     if (countActiveUdpSessions(self) >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
@@ -103,7 +113,32 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         .l4_proto = .tcp,
                         .err = types.Error.Timeout,
                     });
-                    session.tcp_state = .closed;
+                    closeTimedOutTcpSession(self, session);
+                } else if (session.tcp_state == .established or session.tcp_state == .fin_wait_1 or session.tcp_state == .closing or session.tcp_state == .last_ack) {
+                    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+                    if (tcp_ctrl.retrans_count >= self.cfg.tcp.max_retrans) {
+                        try pushEvent(self, .{
+                            .typ = .err,
+                            .conn = session.connHandle(),
+                            .l3_proto = sessionL3Proto(session),
+                            .l4_proto = .tcp,
+                            .err = types.Error.Timeout,
+                        });
+                        closeTimedOutTcpSession(self, session);
+                        return;
+                    }
+                    if (tcp_rtx.handleRtoTimeout(tcp_ctrl, &self.pool)) |rtx_pkt| {
+                        // 发生超时丢包，通知拥塞控制
+                        notifyLoss(self.cc, .timeout);
+                        if (!self.tx_ring.push(rtx_pkt)) {
+                            self.pool.free(rtx_pkt);
+                            self.stats.tx_dropped_queue_full += 1;
+                        } else {
+                            self.stats.tx_frames += 1;
+                        }
+                        // 重新调度下一次 RTO (handleRtoTimeout 内部已退避)
+                        _ = self.timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch {};
+                    }
                 }
             }
         },
@@ -116,8 +151,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         .l3_proto = sessionL3Proto(session),
                         .l4_proto = .tcp,
                     });
-                    session.tcp_state = .closed;
-                    session.in_use = false;
+                    closeTimedOutTcpSession(self, session);
                 }
             }
         },
@@ -298,10 +332,16 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     self.stats.tx_frames += 1;
     if (l4_proto == .tcp and payload_len > 0) {
-        const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
+        const tcp_ctrl = self.sessions.getTcpCtrl(session);
+        const is_first = tcp_ctrl.rtx_list == null;
         buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
-        tcp_rtx.enqueueRtx(self.sessions.getTcpCtrl(session), hdr_buf, self.sessions.getTcpCtrl(session).snd_nxt, &self.pool, self.last_now_ns);
-        self.sessions.getTcpCtrl(session).snd_nxt +%= payload_len;
+        tcp_rtx.enqueueRtx(tcp_ctrl, hdr_buf, tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+        tcp_ctrl.snd_nxt +%= payload_len;
+
+        if (is_first) {
+            const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+            _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
+        }
     }
 
     try pushEvent(self, .{
@@ -616,9 +656,8 @@ pub fn sessionL4Proto(session: anytype) EventL4Proto {
 
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     if (ev.typ == .recv_ready and ev.conn != null) {
-
         var i: usize = 0;
-        const max_search = @min(self.pending_event_count, 16); 
+        const max_search = @min(self.pending_event_count, 16);
         while (i < max_search) : (i += 1) {
             const rev_idx = (self.pending_event_count - 1 - i);
             const idx = (self.pending_event_head + rev_idx) % event_q.MAX_PENDING_EVENTS;
@@ -660,10 +699,16 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     if (conn) |conn_handle| {
         if (meta.l4_proto == .tcp and meta.payload_len > 0) {
             if (self.sessions.getByConnHandle(conn_handle)) |session| {
-                const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
+                const tcp_ctrl = self.sessions.getTcpCtrl(session);
+                const is_first = tcp_ctrl.rtx_list == null;
                 buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                tcp_rtx.enqueueRtx(self.sessions.getTcpCtrl(session), buf, self.sessions.getTcpCtrl(session).snd_nxt, &self.pool, self.last_now_ns);
-                self.sessions.getTcpCtrl(session).snd_nxt +%= meta.payload_len;
+                tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+                tcp_ctrl.snd_nxt +%= meta.payload_len;
+
+                if (is_first) {
+                    const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+                    _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
+                }
             }
         }
     }
@@ -687,6 +732,18 @@ pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
     releasePacketList(self, &self.sessions.getTcpCtrl(session).rtx_list);
     releasePacketList(self, &self.sessions.getTcpCtrl(session).ooo_list);
     self.sessions.getTcpCtrl(session).ooo_bytes = 0;
+}
+
+fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
+    const conn = session.connHandle();
+    releaseSessionTcpBuffers(self, session);
+    clearPartialRxSlot(self, conn.slot);
+    self.tcp_rx_flow_cache.invalidate(conn);
+    if (conn.slot < self.rx_rings.len) {
+        if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    }
+    deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
+    self.sessions.close(session.socket_id);
 }
 
 fn releasePacketList(self: anytype, head: *?*buffer_mod.PacketBuf) void {

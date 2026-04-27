@@ -90,6 +90,8 @@ pub const TcpSession = struct {
     srtt: u32 = 0,
     rttvar: u32 = 0,
     rto: u64 = 0,
+    retrans_count: u8 = 0,
+    fast_retx_sent: bool = false,
 
     // 累计确认相关
     unacked_pkts: u8 = 0,
@@ -350,7 +352,6 @@ pub const SessionTable = struct {
                 ot.count = 0;
             }
         }
-
 
         return SessionTable{
             .allocator = allocator,

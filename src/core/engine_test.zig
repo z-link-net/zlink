@@ -809,6 +809,11 @@ test "engine send enforces injected cwnd limit on tcp payload" {
     var ctx = Ctx{ .limit = 1 };
     const cc = traits_mod.CongestionControl{
         .ctx = &ctx,
+        .init = struct {
+            fn f(p: *anyopaque) void {
+                _ = p;
+            }
+        }.f,
         .on_ack = struct {
             fn f(p: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
                 _ = p;

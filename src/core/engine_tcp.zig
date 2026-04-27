@@ -32,10 +32,19 @@ const session_api = @import("engine_session_api.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
 const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
+const traits = @import("traits.zig");
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 pub const EventType = event_mod.EventType;
+
+inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) void {
+    if (cc.on_loss_ex) |on_loss_ex| {
+        on_loss_ex(cc.ctx, reason);
+    } else {
+        cc.on_loss(cc.ctx);
+    }
+}
 
 /// TCP 处理上下文（engine.zig 传入的最小字段集合）
 pub const TcpCtx = struct {
@@ -160,18 +169,36 @@ pub fn processTcpAck(
     }
 
     const rtt_ns = tcp_rtx.ackRtx(tcp_ctrl, tcp.ack_num, pool, now_ns);
+    if (rtt_ns > 0) {
+        tcp_rtx.updateRto(tcp_ctrl, rtt_ns);
+    }
+
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
-        cc.on_loss(cc.ctx);
-        pool.ref(rtx_pkt);
+        notifyLoss(cc, .dup_ack);
+        // 通知 CC 模块当前的 recover_seq
+        const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
+        newreno.recover_seq = tcp_ctrl.snd_nxt -% prev_snd_una;
+        if (newreno.recover_seq == 0) newreno.recover_seq = 1;
+
         if (!tx_ring.push(rtx_pkt)) {
+            tcp_ctrl.fast_retx_sent = false;
             pool.free(rtx_pkt);
             stats.tx_dropped_queue_full += 1;
         } else {
             stats.tx_frames += 1;
+            const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else 200 * std.time.ns_per_ms;
+            _ = timer.schedule(now_ns + rto, .{ .tcp_retransmit = pcb_id }) catch {};
         }
     }
     if (tcp.ack_num > prev_snd_una) {
         cc.on_ack(cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una);
+        // 如果还有待重传报文，重新调度 RTO
+        if (tcp_ctrl.rtx_list != null) {
+            _ = timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch {};
+        }
+    } else if (tcp.ack_num == prev_snd_una and tcp_ctrl.rtx_list != null) {
+        // DupACK: 通知 CC 可能需要膨胀 cwnd
+        cc.on_ack(cc.ctx, 0, 0);
     }
 
     return rtt_ns;
@@ -353,8 +380,6 @@ fn maybeBindTupleFromPacket(
         session.key.local_ip = dst_ip;
     }
 }
-
-const traits = @import("traits.zig");
 
 fn perfNowNs(platform: traits.Platform) u64 {
     return platform.get_time_ns(platform.ctx);

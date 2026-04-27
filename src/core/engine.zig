@@ -60,6 +60,7 @@ const batch_mod = @import("batch.zig");
 const route_mod = @import("../l3/route.zig");
 const arp_mod = @import("../l2/arp.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
+const ipv4_reassembly = @import("../l3/ipv4_reassembly.zig");
 
 // ─── 内部子模块（私有，不通过 lib.zig 暴露） ──────────────────────────────────
 const rx_impl = @import("engine_rx.zig");
@@ -208,6 +209,7 @@ pub const Engine = struct {
     stats: Stats = .{},
     perf_probe: PerfProbe = .{},
     tcp_rx_flow_cache: TcpRxFlowCache = .{},
+    reassembly: ipv4_reassembly.ReassemblyBuffer,
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
     pending_event_count: usize = 0,
@@ -297,15 +299,16 @@ pub const Engine = struct {
             .deadline = null,
             .last_now_ns = 0,
             .syn_cookie_key = syn_cookie_key,
+            .reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator),
         };
     }
 
     /// 释放协议引擎资源
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
+        self.reassembly.deinit(&self.pool);
         session_api.deinitEngine(self);
     }
-
 
     pub fn resetPerfProbe(self: *Engine) void {
         self.perf_probe = .{};
@@ -404,7 +407,7 @@ pub const Engine = struct {
                     if (eth_type == 0x0800) { // IPv4
                         const proto = data[23];
                         const dst_port = std.mem.readInt(u16, data[36..38], .big);
-                        
+
                         const p: types.Proto = if (proto == 17) .udp else if (proto == 6) .tcp else continue;
                         const hash = self.sessions.listenerHashKey(p, 0, dst_port);
                         const g_idx = (hash / 16) % l_groups.len;
@@ -418,80 +421,90 @@ pub const Engine = struct {
         // Stage 3: Full-stack processing
         var i: usize = 0;
         while (i + 4 <= frames.len) : (i += 4) {
-            self.processFrame(frames[i + 0]) catch { self.stats.dropped_frames += 1; };
-            self.processFrame(frames[i + 1]) catch { self.stats.dropped_frames += 1; };
-            self.processFrame(frames[i + 2]) catch { self.stats.dropped_frames += 1; };
-            self.processFrame(frames[i + 3]) catch { self.stats.dropped_frames += 1; };
+            self.processFrame(frames[i + 0]) catch {
+                self.stats.dropped_frames += 1;
+            };
+            self.processFrame(frames[i + 1]) catch {
+                self.stats.dropped_frames += 1;
+            };
+            self.processFrame(frames[i + 2]) catch {
+                self.stats.dropped_frames += 1;
+            };
+            self.processFrame(frames[i + 3]) catch {
+                self.stats.dropped_frames += 1;
+            };
         }
         while (i < frames.len) : (i += 1) {
-            self.processFrame(frames[i]) catch { self.stats.dropped_frames += 1; };
+            self.processFrame(frames[i]) catch {
+                self.stats.dropped_frames += 1;
+            };
         }
         self.probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
 
-/// 高级硬件加速解析器
-/// Advanced hardware-accelerated parsers
-const FastParser = struct {
-    /// 使用 AVX-512 指令集的一键式报文解析
-    inline fn parseTcpIpv4AVX512(data: [*]const u8) ?struct { meta: tcp_impl.TcpParsedMeta, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr } {
-        // 编译时/运行时检查 CPU 特性
-        if (!builtin.cpu.arch.isX86() or !std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) return null;
+    /// 高级硬件加速解析器
+    /// Advanced hardware-accelerated parsers
+    const FastParser = struct {
+        /// 使用 AVX-512 指令集的一键式报文解析
+        inline fn parseTcpIpv4AVX512(data: [*]const u8) ?struct { meta: tcp_impl.TcpParsedMeta, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr } {
+            // 编译时/运行时检查 CPU 特性
+            if (!builtin.cpu.arch.isX86() or !std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) return null;
 
-        // 一次性装载 64 字节到 ZMM 寄存器
-        const header = @as(@Vector(64, u8), data[0..64].*);
+            // 一次性装载 64 字节到 ZMM 寄存器
+            const header = @as(@Vector(64, u8), data[0..64].*);
 
-        // 协议特征比对 (使用 @shuffle 在寄存器内并行移动数据)
-        const eth_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 12, 13 });
-        const eth_type = @as(u16, @bitCast(eth_v));
-        if (eth_type != 0x0008) return null; 
+            // 协议特征比对 (使用 @shuffle 在寄存器内并行移动数据)
+            const eth_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 12, 13 });
+            const eth_type = @as(u16, @bitCast(eth_v));
+            if (eth_type != 0x0008) return null;
 
-        if (header[14] != 0x45) return null; 
-        if (header[23] != 0x06) return null; 
+            if (header[14] != 0x45) return null;
+            if (header[23] != 0x06) return null;
 
-        const tcp_off_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 46, 47 });
-        const tcp_off_raw = @as(u16, @bitCast(tcp_off_v));
-        const tcp_hlen = @as(u8, @intCast((@byteSwap(tcp_off_raw) >> 12) & 0xF)) * 4;
-        if (tcp_hlen != 20) return null; 
+            const tcp_off_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 46, 47 });
+            const tcp_off_raw = @as(u16, @bitCast(tcp_off_v));
+            const tcp_hlen = @as(u8, @intCast((@byteSwap(tcp_off_raw) >> 12) & 0xF)) * 4;
+            if (tcp_hlen != 20) return null;
 
-        const tcp_flags = @as(u8, @intCast(@byteSwap(tcp_off_raw) & 0x3F));
-        if ((tcp_flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return null;
+            const tcp_flags = @as(u8, @intCast(@byteSwap(tcp_off_raw) & 0x3F));
+            if ((tcp_flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return null;
 
-        // 提取 5 元组相关字段
-        const src_ip = std.mem.readInt(u32, data[26..30], .big);
-        const dst_ip = std.mem.readInt(u32, data[30..34], .big);
-        const src_port = std.mem.readInt(u16, data[34..36], .big);
-        const dst_port = std.mem.readInt(u16, data[36..38], .big);
+            // 提取 5 元组相关字段
+            const src_ip = std.mem.readInt(u32, data[26..30], .big);
+            const dst_ip = std.mem.readInt(u32, data[30..34], .big);
+            const src_port = std.mem.readInt(u16, data[34..36], .big);
+            const dst_port = std.mem.readInt(u16, data[36..38], .big);
 
-        const seq_num = std.mem.readInt(u32, data[38..42], .big);
-        const ack_num = std.mem.readInt(u32, data[42..46], .big);
-        const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
+            const seq_num = std.mem.readInt(u32, data[38..42], .big);
+            const ack_num = std.mem.readInt(u32, data[42..46], .big);
+            const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
 
-        var peer_mac: types.MacAddr = undefined;
-        @memcpy(&peer_mac, data[6..12]);
+            var peer_mac: types.MacAddr = undefined;
+            @memcpy(&peer_mac, data[6..12]);
 
-        return .{
-            .src_ip = src_ip,
-            .dst_ip = dst_ip,
-            .peer_mac = peer_mac,
-            .meta = tcp_impl.TcpParsedMeta{
-                .src_port = src_port,
-                .dst_port = dst_port,
-                .seq_num = seq_num,
-                .ack_num = ack_num,
-                .flags = tcp_flags,
-                .hlen = 20,
-                .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
-                .flow_hash = @import("../session/types.zig").hashKey(.{
-                    .proto = .tcp,
-                    .local_ip = dst_ip,
-                    .local_port = dst_port,
-                    .remote_ip = src_ip,
-                    .remote_port = src_port,
-                }),
-            },
-        };
-    }
-};
+            return .{
+                .src_ip = src_ip,
+                .dst_ip = dst_ip,
+                .peer_mac = peer_mac,
+                .meta = tcp_impl.TcpParsedMeta{
+                    .src_port = src_port,
+                    .dst_port = dst_port,
+                    .seq_num = seq_num,
+                    .ack_num = ack_num,
+                    .flags = tcp_flags,
+                    .hlen = 20,
+                    .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
+                    .flow_hash = @import("../session/types.zig").hashKey(.{
+                        .proto = .tcp,
+                        .local_ip = dst_ip,
+                        .local_port = dst_port,
+                        .remote_ip = src_ip,
+                        .remote_port = src_port,
+                    }),
+                },
+            };
+        }
+    };
 
     /// 处理单帧（内部）
     fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
@@ -502,7 +515,7 @@ const FastParser = struct {
         if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
 
         const data_ptr = l2_buf.buf_addr + l2_buf.data_off;
-        
+
         // Stage 0: AVX-512 Hardware Fast Path (Optional)
         if (l2_buf.data_len >= 64) {
             if (FastParser.parseTcpIpv4AVX512(data_ptr)) |res| {
@@ -526,7 +539,7 @@ const FastParser = struct {
                     const ip_total_len = std.mem.readInt(u16, data_ptr[16..18], .big);
                     if (14 + ip_total_len <= l2_buf.data_len) {
                         const tcp_off = 14 + 20;
-                        const tcp_flags_raw = std.mem.readInt(u16, data_ptr[tcp_off+12..tcp_off+14], .big);
+                        const tcp_flags_raw = std.mem.readInt(u16, data_ptr[tcp_off + 12 .. tcp_off + 14], .big);
                         const tcp_hlen = @as(u8, @intCast((tcp_flags_raw >> 12) & 0xF)) * 4;
                         const tcp_flags = @as(u8, @intCast(tcp_flags_raw & 0x3F));
                         const has_ctrl = (tcp_flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
@@ -534,11 +547,11 @@ const FastParser = struct {
                         if (!has_ctrl and tcp_hlen == 20) {
                             const src_ip = std.mem.readInt(u32, data_ptr[26..30], .big);
                             const dst_ip = std.mem.readInt(u32, data_ptr[30..34], .big);
-                            const src_port = std.mem.readInt(u16, data_ptr[tcp_off..tcp_off+2], .big);
-                            const dst_port = std.mem.readInt(u16, data_ptr[tcp_off+2..tcp_off+4], .big);
-                            const seq_num = std.mem.readInt(u32, data_ptr[tcp_off+4..tcp_off+8], .big);
-                            const ack_num = std.mem.readInt(u32, data_ptr[tcp_off+8..tcp_off+12], .big);
-                            
+                            const src_port = std.mem.readInt(u16, data_ptr[tcp_off .. tcp_off + 2], .big);
+                            const dst_port = std.mem.readInt(u16, data_ptr[tcp_off + 2 .. tcp_off + 4], .big);
+                            const seq_num = std.mem.readInt(u32, data_ptr[tcp_off + 4 .. tcp_off + 8], .big);
+                            const ack_num = std.mem.readInt(u32, data_ptr[tcp_off + 8 .. tcp_off + 12], .big);
+
                             var peer_mac: types.MacAddr = undefined;
                             @memcpy(&peer_mac, data_ptr[6..12]);
 
@@ -574,12 +587,12 @@ const FastParser = struct {
                     const ip_total_len = std.mem.readInt(u16, data_ptr[16..18], .big);
                     if (14 + ip_total_len <= l2_buf.data_len) {
                         const udp_off = 14 + 20;
-                        
+
                         // 快速路径：直接分发 UDP
                         const l3_t0 = self.probeNow(debug_mode);
                         l2_buf.data_off += udp_off;
                         l2_buf.data_len = ip_total_len - 20;
-                        
+
                         self.handleUdpRx(.ipv4, l2_buf) catch |err| {
                             self.pool.free(l2_buf);
                             return err;
@@ -609,13 +622,21 @@ const FastParser = struct {
                 };
                 self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
 
-                // 分片包过滤
+                // 分片包处理
                 if (ipv4_mod.isFragmented(&ip4.hdr)) {
-                    // TODO: Q2 - IP 分片重组 (Reassembly Buffer)
-                    // 暂时丢弃分片报文，记录丢弃统计
-                    self.pool.free(l2_buf);
-                    self.stats.rx_dropped_unsupported_proto += 1;
-                    return types.Error.NotSupported;
+                    if (self.reassembly.addFragment(l2_buf, self.last_now_ns, &self.pool)) |reassembled| {
+                        if (reassembled) |full_pkt| {
+                            // 重组成功，addFragment 已接管并释放分片，直接处理完整包
+                            return self.processFrame(full_pkt);
+                        } else {
+                            // 还在等待更多分片，原始包已由 reassembly.addFragment 接管
+                            return;
+                        }
+                    } else |err| {
+                        self.pool.free(l2_buf);
+                        self.stats.rx_dropped_invalid_frame += 1;
+                        return err;
+                    }
                 }
 
                 l2_buf.data_off += ip4.payload_offset;
@@ -822,6 +843,7 @@ const FastParser = struct {
         }
 
         self.deadline = result.new_deadline;
+        self.reassembly.gc(now_ns, &self.pool);
     }
 
     /// 获取下一次需要推进的 deadline

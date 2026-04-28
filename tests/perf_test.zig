@@ -722,3 +722,111 @@ test "perf: tcp rx multi-conn stress" {
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
 }
+
+// ─── UDP RX Throughput ───────────────────────────────────────────────────────
+
+test "perf: udp rx throughput" {
+    var server = try zlink.Engine.init(std.testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    const iterations = 100000;
+    var pkts: [64]*zlink.buffer.PacketBuf = undefined;
+    
+    // 构造一个 UDP 包
+    var raw: [128]u8 = [_]u8{0} ** 128;
+    var buf = zlink.buffer.Buffer.init(&raw);
+    buf.data_off = 64;
+    buf.buf_len = 128;
+    try zlink.udp.write(&buf, .{ .src_port = 12345, .dst_port = 80, .length = 8 + 32, .checksum = 0 });
+    try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.udp), 8 + 32));
+    try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
+
+    const timer = PerfTimer.begin();
+    var i: usize = 0;
+    while (i < iterations) : (i += 64) {
+        const batch = @min(64, iterations - i);
+        for (0..batch) |j| {
+            const p = try server.pool.alloc(0, 128);
+            @memcpy(p.buf_addr[buf.data_off .. buf.data_off + buf.data_len], buf.buf_addr[buf.data_off .. buf.data_off + buf.data_len]);
+            p.data_off = buf.data_off;
+            p.data_len = buf.data_len;
+            pkts[j] = p;
+        }
+        server.ingestBatch(pkts[0..batch], 0);
+    }
+    const total_ns = timer.elapsedNs();
+
+    std.debug.print("\n[perf] UDP RX Throughput (Stack Only)\n", .{});
+    std.debug.print("  iterations : {d}\n", .{iterations});
+    std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / iterations});
+    std.debug.print("  throughput : {d} pkts/s\n", .{(iterations * 1_000_000_000) / total_ns});
+}
+
+test "perf: udp rx multi-conn stress" {
+    var server = try zlink.Engine.init(std.testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    const conn_count = 10000;
+    const total_iterations = 120000;
+    var conns: [conn_count]zlink.ConnHandle = undefined;
+
+    // 创建 10000 个 UDP 会话并预热 Ring
+    for (0..conn_count) |i| {
+        conns[i] = try server.openUdp(@intCast(10000 + i));
+        // 预热：发送一个包触发 ensureRxRing 避免在计时路径中分配内存
+        const p = try server.pool.alloc(0, 128);
+        var raw: [128]u8 = [_]u8{0} ** 128;
+        var buf = zlink.buffer.Buffer.init(&raw);
+        buf.data_off = 64;
+        buf.buf_len = 128;
+        try zlink.udp.write(&buf, .{ .src_port = 54321, .dst_port = @intCast(10000 + i), .length = 8 + 32, .checksum = 0 });
+        try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.udp), 8 + 32));
+        try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
+        @memcpy(p.buf_addr[buf.data_off .. buf.data_off + buf.data_len], buf.buf_addr[buf.data_off .. buf.data_off + buf.data_len]);
+        p.data_off = buf.data_off;
+        p.data_len = buf.data_len;
+        var arr = [_]*zlink.buffer.PacketBuf{p};
+        server.ingestBatch(arr[0..], 0);
+        // 清理 Ring
+        const rp = try server.recvPacket(conns[i]);
+        server.releaseRxPacket(rp);
+    }
+
+
+    var pkts: [total_iterations]*zlink.buffer.PacketBuf = undefined;
+    defer {
+        for (pkts) |p| server.pool.free(p);
+    }
+
+    for (0..total_iterations) |i| {
+        const conn_idx = i % conn_count;
+        const pkt = try server.pool.alloc(0, 128);
+        var raw: [128]u8 = [_]u8{0} ** 128;
+        var buf = zlink.buffer.Buffer.init(&raw);
+        buf.data_off = 64;
+        buf.buf_len = 128;
+        try zlink.udp.write(&buf, .{ .src_port = 54321, .dst_port = @intCast(10000 + conn_idx), .length = 8 + 32, .checksum = 0 });
+        try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.udp), 8 + 32));
+        try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
+        
+        @memcpy(pkt.buf_addr[buf.data_off .. buf.data_off + buf.data_len], buf.buf_addr[buf.data_off .. buf.data_off + buf.data_len]);
+        pkt.data_off = buf.data_off;
+        pkt.data_len = buf.data_len;
+        pkts[i] = pkt;
+    }
+
+    const timer = PerfTimer.begin();
+    var i: usize = 0;
+    while (i < total_iterations) : (i += 64) {
+        const batch = @min(64, total_iterations - i);
+        server.ingestBatch(pkts[i .. i + batch], 0);
+        i += batch;
+    }
+    const total_ns = timer.elapsedNs();
+
+    std.debug.print("\n[perf] UDP RX Multi-Conn Stress (10000 conns)\n", .{});
+    std.debug.print("  iterations : {d}\n", .{total_iterations});
+    std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
+    std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
+}
+

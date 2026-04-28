@@ -114,7 +114,7 @@ const TcpRxFlowCache = struct {
     entries: [TCP_RX_FLOW_CACHE_SIZE]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** TCP_RX_FLOW_CACHE_SIZE,
     cursor: usize = 0,
     // 反向映射表：conn.slot -> 缓存索引，用于 O(1) invalidate
-    conn_to_index: [session_table_mod.MAX_SESSIONS]usize = [_]usize{TCP_RX_FLOW_CACHE_SIZE} ** session_table_mod.MAX_SESSIONS,
+    conn_to_index: [session_table_mod.MAX_SESSIONS * 2]usize = [_]usize{TCP_RX_FLOW_CACHE_SIZE} ** (session_table_mod.MAX_SESSIONS * 2),
 
     /// 计算流哈希（内联优化）
     /// Calculate flow hash (inline optimization)
@@ -241,7 +241,7 @@ pub const Engine = struct {
         var timer = try Timer.init(allocator);
         errdefer timer.deinit();
 
-        const handle_slots = @as(usize, @intCast(session_table_mod.MAX_SESSIONS));
+        const handle_slots = @as(usize, @intCast(session_table_mod.MAX_SESSIONS)) * 2;
 
         const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_rx_queues);
@@ -384,69 +384,178 @@ pub const Engine = struct {
         }
     }
 
-    /// 批量处理帧（向量化处理语义）
+    /// 批量处理帧（向量化处理语义 - 64 报文流水线）
     fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf) types.Error!void {
         const debug_mode = self.cfg.debug_mode;
         const batch_t0 = self.probeNow(debug_mode);
-
-        // 第一阶段：预取所有报文首部到 L1
-        // Stage 1: Prefetch all packet headers to L1
-        for (frames) |pkt| {
+        const count = @min(frames.len, 64);
+        
+        // 1. 数据预取阶段 (Stage 1: Data Prefetch)
+        for (frames[0..count]) |pkt| {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
         }
 
-        // 第二阶段：索引预取 (Session Index Prefetch)
-        // 计算 UDP/TCP 监听器哈希并预取对应的 SIMD 组
-        // Stage 2: Index Prefetch - Calculate hashes and prefetch SessionGroups
-        if (self.sessions.listener_groups) |l_groups| {
-            for (frames) |pkt| {
-                const data = pkt.buf_addr + pkt.data_off;
-                if (pkt.data_len >= 34) {
-                    // 快速探测以太网和 IP 类型
-                    const eth_type = std.mem.readInt(u16, data[12..14], .big);
-                    if (eth_type == 0x0800) { // IPv4
-                        const proto = data[23];
-                        const dst_port = std.mem.readInt(u16, data[36..38], .big);
+        // 暂存解析元数据
+        var metas: [64]FastParser.TcpParseResult = undefined;
+        var valid_mask: u64 = 0;
+        var tcp_ptrs: [64]?*session_table_mod.TcpSessionEntry = undefined;
+        var udp_ptrs: [64]?*session_table_mod.UdpSessionEntry = undefined;
+        var is_udp: [64]bool = undefined;
 
-                        const p: types.Proto = if (proto == 17) .udp else if (proto == 6) .tcp else continue;
-                        const hash = self.sessions.listenerHashKey(p, 0, dst_port);
-                        const g_idx = (hash / 16) % l_groups.len;
-                        @prefetch(&l_groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+        // 2. 批量解析与 Session Group 预取阶段 (Stage 2: Batch Parse & Hash Group Prefetch)
+        for (frames[0..count], 0..) |pkt, i| {
+            const data = pkt.buf_addr + pkt.data_off;
+            if (pkt.data_len >= 34) {
+                const eth_type = std.mem.readInt(u16, data[12..14], .big);
+                if (eth_type == 0x0800) { // IPv4
+                    const proto = data[23];
+                    if (proto == 6) { // TCP
+                        if (FastParser.parseTcpIpv4Generic(data, pkt.data_len)) |res| {
+                            metas[i] = res;
+                            valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
+                            is_udp[i] = false;
+                            self.sessions.prefetchByHash(res.meta.flow_hash);
+                        }
+                    } else if (proto == 17) { // UDP
+                        const dst_port = std.mem.readInt(u16, data[36..38], .big);
+                        const hash = self.sessions.listenerHashKey(.udp, 0, dst_port);
+                        metas[i] = .{ .meta = .{ .src_port = 0, .dst_port = dst_port, .seq_num = 0, .ack_num = 0, .window = 0, .flags = 0, .hlen = 0, .payload_len = 0, .flow_hash = hash }, .src_ip = 0, .dst_ip = 0, .peer_mac = [_]u8{0} ** 6 };
+                        valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
+                        is_udp[i] = true;
+                        // 预取监听器组
+                        if (self.sessions.listener_groups) |l_groups| {
+                            const g_idx = (hash / 16) % l_groups.len;
+                            @prefetch(&l_groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+                        }
                     }
                 }
             }
         }
 
-        // 第三阶段：全功能协议栈处理 (4-Way Unrolled)
-        // Stage 3: Full-stack processing
-        var i: usize = 0;
-        while (i + 4 <= frames.len) : (i += 4) {
-            self.processFrame(frames[i + 0]) catch {
-                self.stats.dropped_frames += 1;
-            };
-            self.processFrame(frames[i + 1]) catch {
-                self.stats.dropped_frames += 1;
-            };
-            self.processFrame(frames[i + 2]) catch {
-                self.stats.dropped_frames += 1;
-            };
-            self.processFrame(frames[i + 3]) catch {
-                self.stats.dropped_frames += 1;
-            };
+        // 3. 批量会话查找与 TcpSession 预取阶段 (Stage 3: Session Lookup & Prefetch)
+        var j: usize = 0;
+        while (j < count) : (j += 1) {
+            if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
+                const m = &metas[j];
+                if (is_udp[j]) {
+                    udp_ptrs[j] = self.sessions.findUdpByLocalPortFamily(m.meta.dst_port, .ipv4);
+                    tcp_ptrs[j] = null;
+                } else {
+                    tcp_ptrs[j] = self.sessions.findTcpConnByTupleFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
+                    udp_ptrs[j] = null;
+                }
+                
+                if (tcp_ptrs[j]) |s| {
+                    @prefetch(self.sessions.getTcpCtrl(s), .{ .cache = .data, .rw = .read, .locality = 3 });
+                }
+            }
         }
-        while (i < frames.len) : (i += 1) {
-            self.processFrame(frames[i]) catch {
-                self.stats.dropped_frames += 1;
-            };
+
+        // 4. 批量执行阶段 (Stage 4: Execution & State Machine)
+        j = 0;
+        while (j < count) : (j += 1) {
+            const pkt = frames[j];
+            if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
+                if (is_udp[j]) {
+                    const data = pkt.buf_addr + pkt.data_off;
+                    const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
+                    // 20 (IP) + 8 (UDP) = 28
+                    const udp_payload_len = if (ip_total_len >= 28) ip_total_len - 28 else 0;
+
+                    if (udp_ptrs[j]) |s| {
+                        pkt.data_off += 34 + 8;
+                        pkt.data_len = udp_payload_len;
+                        if (self.ensureRxRing(s.connHandle().slot)) |ring| {
+                            if (!ring.push(pkt)) {
+                                self.stats.dropped_frames += 1;
+                                self.pool.free(pkt);
+                            }
+                        } else |_| {
+                            self.pool.free(pkt);
+                        }
+                    } else {
+                        // 未匹配到会话，由于是 UDP 且没有协议状态机逻辑，直接丢弃或推事件
+                        self.pool.free(pkt);
+                    }
+                } else {
+                    const m = &metas[j];
+                    tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta) catch |err| {
+                        self.pool.free(pkt);
+                        return err;
+                    };
+                }
+            } else {
+                self.processFrame(pkt) catch {
+                    self.stats.dropped_frames += 1;
+                };
+            }
         }
+
+
+        if (frames.len > count) {
+            try self.processFrameBatch(frames[count..]);
+        }
+
         self.probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
 
+
     /// 高级硬件加速解析器
-    /// Advanced hardware-accelerated parsers
     const FastParser = struct {
+        pub const TcpParseResult = struct {
+            meta: tcp_impl.TcpParsedMeta,
+            src_ip: u32,
+            dst_ip: u32,
+            peer_mac: types.MacAddr,
+        };
+
+        inline fn parseTcpIpv4Generic(data: [*]const u8, data_len: usize) ?TcpParseResult {
+            if (data_len < 54) return null;
+            const eth_type = std.mem.readInt(u16, data[12..14], .big);
+            if (eth_type != 0x0800) return null;
+            const ip_ver_ihl = data[14];
+            const ip_proto = data[23];
+            if (ip_ver_ihl != 0x45 or ip_proto != 6) return null;
+            
+            const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
+            const tcp_off = 14 + 20;
+            const tcp_flags_raw = std.mem.readInt(u16, data[tcp_off + 12 .. tcp_off + 14], .big);
+            const tcp_hlen = @as(u8, @intCast((tcp_flags_raw >> 12) & 0xF)) * 4;
+            const tcp_flags = @as(u8, @intCast(tcp_flags_raw & 0x3F));
+            if (tcp_hlen != 20) return null;
+
+            const src_ip = std.mem.readInt(u32, data[26..30], .big);
+            const dst_ip = std.mem.readInt(u32, data[30..34], .big);
+            var peer_mac: types.MacAddr = undefined;
+            @memcpy(&peer_mac, data[6..12]);
+
+            return .{
+                .src_ip = src_ip,
+                .dst_ip = dst_ip,
+                .peer_mac = peer_mac,
+                .meta = .{
+                    .src_port = std.mem.readInt(u16, data[tcp_off .. tcp_off + 2], .big),
+                    .dst_port = std.mem.readInt(u16, data[tcp_off + 2 .. tcp_off + 4], .big),
+                    .seq_num = std.mem.readInt(u32, data[tcp_off + 4 .. tcp_off + 8], .big),
+                    .ack_num = std.mem.readInt(u32, data[tcp_off + 8 .. tcp_off + 12], .big),
+                    .window = std.mem.readInt(u16, data[tcp_off + 14 .. tcp_off + 16], .big),
+                    .flags = tcp_flags,
+                    .hlen = 20,
+                    .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
+                    .flow_hash = @import("../session/types.zig").hashKey(.{
+                        .proto = .tcp,
+                        .local_ip = dst_ip,
+                        .local_port = std.mem.readInt(u16, data[tcp_off + 2 .. tcp_off + 4], .big),
+                        .remote_ip = src_ip,
+                        .remote_port = std.mem.readInt(u16, data[tcp_off .. tcp_off + 2], .big),
+                    }),
+                },
+            };
+        }
+
         /// 使用 AVX-512 指令集的一键式报文解析
-        inline fn parseTcpIpv4AVX512(data: [*]const u8) ?struct { meta: tcp_impl.TcpParsedMeta, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr } {
+        inline fn parseTcpIpv4AVX512(data: [*]const u8) ?TcpParseResult {
+
             // 编译时/运行时检查 CPU 特性
             if (!builtin.cpu.arch.isX86() or !std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) return null;
 

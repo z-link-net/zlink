@@ -77,8 +77,8 @@ pub fn deinitEngine(self: anytype) void {
     for (self.partial_rx, 0..) |_, slot| {
         clearPartialRxSlot(self, slot);
     }
-    for (self.sessions.sessions) |*session| {
-        if (session.in_use and session.key.proto == .tcp) releaseSessionTcpBuffers(self, session);
+    for (self.sessions.tcp.hot) |*session| {
+        if (session.in_use) releaseSessionTcpBuffers(self, session);
     }
     drainRing(self, &self.tx_ring);
     for (self.rx_rings) |ring_opt| {
@@ -354,10 +354,12 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 }
 
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
-    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
+    if (!is_valid) return types.Error.NotFound;
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     const payload_len: u16 = @intCast(data.len);
     const l3_proto: EventL3Proto = switch (session.addr_family) {
         .ipv4 => .ipv4,
@@ -482,7 +484,8 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 }
 
 pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
-    _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
+    if (!is_valid) return types.Error.NotFound;
 
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| {
@@ -497,7 +500,8 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
 }
 
 pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize {
-    _ = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
+    if (!is_valid) return types.Error.NotFound;
     var count: usize = 0;
 
     // 优先从高性能环拉取

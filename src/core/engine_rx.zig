@@ -1,24 +1,6 @@
-/// Engine 接收路径实现
-/// Engine RX path implementation
-///
-/// 该模块封装 ingestFrame 的内部实现逻辑，与 Engine 主文件分离。
-/// 所有函数均为包内可见（非 pub），由 engine.zig 调用。
-///
-/// 依赖边界：
-/// - 只依赖协议模块与 buffer 模块
-/// - 不直接引用 Engine 类型（通过拆散的字段参数传入）
-/// - 不持有任何状态，所有状态由 engine.zig 管理
-///
-/// 职责范围：
-/// - L2 以太网帧解析入口
-/// - L3 IPv4/IPv6 分发
-/// - L4 UDP/TCP/ICMPv6 占位处理
-/// - 统计计数递增通知
-///
-/// 注意：
-/// - 所有"会话匹配 → 推事件"的逻辑目前仍属于占位实现
-/// - 在阶段六协议补完后这里应演进为真实协议状态推进
 const std = @import("std");
+const builtin = @import("builtin");
+const core = @import("types.zig");
 const types = @import("types.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const session_table_mod = @import("../session/table.zig");
@@ -30,25 +12,17 @@ const tcp_mod = @import("../l4/tcp/tcp.zig");
 const icmpv6_mod = @import("../l3/icmpv6.zig");
 const event_mod = @import("event.zig");
 const session_types = @import("../session/types.zig");
-var tcp_rx_diag_budget: usize = 256;
-
-fn logTcpRxDiag(comptime fmt: []const u8, args: anytype) void {
-    _ = fmt;
-    _ = args;
-    _ = &tcp_rx_diag_budget;
-}
+const tcp_impl = @import("engine_tcp.zig");
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 pub const EventType = event_mod.EventType;
 
-/// RX 路径上下文（engine.zig 传入的最小字段集合）
 pub const RxCtx = struct {
     sessions: *session_table_mod.SessionTable,
     tx_meta: *?@import("event.zig").TxFrameMeta,
 };
 
-/// 借用缓冲区（从外部 slice 创建不拥有的 Buffer 视图）
 pub fn borrowedBuffer(data: []const u8) buffer_mod.Buffer {
     return buffer_mod.Buffer{
         .buf_addr = @constCast(data.ptr),
@@ -66,7 +40,6 @@ pub fn borrowedBuffer(data: []const u8) buffer_mod.Buffer {
     };
 }
 
-/// 从现有缓冲区创建子缓冲区视图
 pub fn subBuffer(buf: *const buffer_mod.Buffer, offset: u16, len: u16) buffer_mod.Buffer {
     return buffer_mod.Buffer{
         .buf_addr = buf.buf_addr,
@@ -84,13 +57,11 @@ pub fn subBuffer(buf: *const buffer_mod.Buffer, offset: u16, len: u16) buffer_mo
     };
 }
 
-/// UDP 占位处理结果
 pub const UdpMatchResult = struct {
     matched_conn: ?@import("../session/types.zig").ConnHandle,
     payload_len: u16,
 };
 
-/// TCP 占位处理结果
 pub const TcpMatchResult = struct {
     event_type: EventType,
     matched_conn: ?@import("../session/types.zig").ConnHandle,
@@ -98,13 +69,10 @@ pub const TcpMatchResult = struct {
     payload_len: u16,
 };
 
-/// ICMPv6 占位处理结果
 pub const Icmpv6MatchResult = struct {
     payload_len: u16,
 };
 
-/// 处理 UDP 帧（占位实现）
-/// 返回会话匹配结果，由 engine.zig 推事件
 pub fn handleUdp(
     ctx: RxCtx,
     l3_proto: EventL3Proto,
@@ -219,8 +187,6 @@ pub fn handleTcpParsed(
     };
 }
 
-/// 处理 TCP 帧（占位实现）
-/// 返回分类结果，由 engine.zig 推事件
 pub fn handleTcp(
     ctx: RxCtx,
     l3_proto: EventL3Proto,
@@ -232,7 +198,6 @@ pub fn handleTcp(
     return handleTcpParsed(ctx, l3_proto, src_ip, dst_ip, tcp);
 }
 
-/// 处理 ICMPv6 帧（占位实现）
 pub fn handleIcmpv6(
     buf: *buffer_mod.Buffer,
 ) types.Error!Icmpv6MatchResult {

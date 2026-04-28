@@ -441,7 +441,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         pkt_ptr.* = pkt;
     }
 
-    const batch_size = 32;
+    const batch_size = 64;
     var i: usize = 0;
 
     // Start timing ONLY the protocol processing
@@ -634,7 +634,7 @@ test "perf: tcp rx multi-conn stress" {
     }
     std.debug.print("\n[debug] Created {d} conns successfully\n", .{conn_count});
 
-    const total_iterations = 20000;
+    const total_iterations = 120000;
     const payload: [100]u8 = [_]u8{'X'} ** 100;
     const pkts = try std.heap.page_allocator.alloc(*zlink.buffer.PacketBuf, total_iterations);
     defer std.heap.page_allocator.free(pkts);
@@ -676,14 +676,32 @@ test "perf: tcp rx multi-conn stress" {
     var out_buf: [2048]u8 = undefined;
     const start_ns = PerfTimer.nowNs();
 
-    var i: usize = 0;
-    while (i < total_iterations) {
-        const batch = @min(32, total_iterations - i);
-        server.ingestBatch(pkts[i .. i + batch], 0);
-        i += batch;
+    const outer_loops = 500;
+    var loop: usize = 0;
+    while (loop < outer_loops) : (loop += 1) {
+        var i: usize = 0;
+        // 重置接收序列号以允许包复用（避免 PAWS 丢包）
+        for (conns) |c| {
+            try server.setTcpRecvNext(c, 1000);
+        }
+
+        while (i < total_iterations) {
+            const batch = @min(64, total_iterations - i);
+            for (pkts[i .. i + batch]) |pkt| {
+                server.pool.ref(pkt);
+            }
+            server.ingestBatch(pkts[i .. i + batch], 0);
+            i += batch;
+        }
+        // 如果 ingestBatch free 了，我们就不能复用了。
+        // 我需要修改 ingestBatch 或者在 loop 里重新 alloc。
+        // 但重新 alloc 又会有 overhead。
     }
 
+    const ingest_ns = PerfTimer.nowNs() - start_ns;
+
     _ = server.pollEvent();
+    const start_recv_ns = PerfTimer.nowNs();
     for (conns) |c| {
         while (true) {
             const n = recvInto(&server, c, out_buf[0..]) catch |err| {
@@ -694,9 +712,13 @@ test "perf: tcp rx multi-conn stress" {
         }
     }
 
-    const total_ns = PerfTimer.nowNs() - start_ns;
+    const recv_ns = PerfTimer.nowNs() - start_recv_ns;
+    const total_ns = ingest_ns + recv_ns;
+
     std.debug.print("\n[perf] TCP RX Multi-Conn Stress (10000 conns)\n", .{});
     std.debug.print("  iterations : {d}\n", .{total_iterations});
+    std.debug.print("  ingest_ns  : {d} ns/pkt\n", .{ingest_ns / total_iterations});
+    std.debug.print("  recv_ns    : {d} ns/pkt (includes loop overhead)\n", .{recv_ns / total_iterations});
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
 }

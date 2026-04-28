@@ -511,6 +511,19 @@ pub const SessionTable = struct {
         return self.findTcpListenerByLocalPortFamily(local_port, .ipv4);
     }
 
+    /// 预取哈希组 (用于流水线 Stage 2)
+    pub fn prefetchByHash(self: *SessionTable, flow_hash: u64) void {
+        const group_idx = (flow_hash & self.mask) / 16;
+        @prefetch(&self.groups[group_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+    }
+
+    /// 预取会话对象 (用于流水线 Stage 3)
+    pub fn prefetchTcpCtrl(self: *SessionTable, session: *Session) void {
+        _ = self;
+        @prefetch(session, .{ .cache = .data, .rw = .read, .locality = 3 });
+        // 关键：Session 结构体很大，预取首部即可覆盖常用字段
+    }
+
     /// 预取会话桶到缓存
     /// Prefetch session bucket to cache
     pub fn prefetchBucket(self: *SessionTable, key: types.PcbKey) void {

@@ -38,6 +38,26 @@ pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 pub const EventType = event_mod.EventType;
 
+// Fast Path Mask bit definitions
+// When session.fast_path_mask == FP_MASK_STABLE, hot-path is eligible
+pub const FP_BIT_ESTABLISHED: u32 = 1 << 0;
+pub const FP_BIT_NO_TS:       u32 = 1 << 1;
+pub const FP_BIT_NO_SACK:     u32 = 1 << 2;
+pub const FP_BIT_NO_RTX:      u32 = 1 << 3;
+pub const FP_MASK_STABLE: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_SACK | FP_BIT_NO_RTX;
+
+/// Called after any state change that could affect the fast path.
+/// Cost: 4 compares + 4 bitops — far cheaper than 10+ serial checks per packet.
+pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tcp_ctrl: *const session_table_mod.TcpSession) void {
+    var mask: u32 = 0;
+    if (session.tcp_state == .established) mask |= FP_BIT_ESTABLISHED;
+    if (!tcp_ctrl.ts_enabled)              mask |= FP_BIT_NO_TS;
+    if (!tcp_ctrl.sack_permitted)          mask |= FP_BIT_NO_SACK;
+    if (tcp_ctrl.rtx_list == null)         mask |= FP_BIT_NO_RTX;
+    session.fast_path_mask = mask;
+    session.fast_path_expected = FP_MASK_STABLE;
+}
+
 inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) void {
     if (cc.on_loss_ex) |on_loss_ex| {
         on_loss_ex(cc.ctx, reason);
@@ -397,33 +417,27 @@ const SessionRxOutcome = struct {
     event_type: ?EventType = null,
 };
 
+/// ACK-only hot path: single mask check replaces 10+ serial conditions
 inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
-    const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
-    return session.tcp_state == .established and
-        has_ack and
-        !has_payload and
-        (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0 and
-        !tcp_ctrl.ts_enabled and
-        tcp.tsval == null and
-        !tcp.sack_permitted and
-        tcp.sack_blocks_len == 0 and
-        tcp_ctrl.rtx_list == null and
-        tcp.ack_num == tcp_ctrl.snd_una;
+    if (!has_ack or has_payload) return false;
+    // single u32 compare replaces: established + ts_enabled + sack + rtx_list checks
+    if (session.fast_path_mask != FP_MASK_STABLE) return false;
+    // per-packet volatile fields (can't precompute)
+    if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
+    if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
+    return tcp.ack_num == self.sessions.getTcpCtrlConst(session).snd_una;
 }
 
+/// Data hot path: single mask check + seq validation
 inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    if (!has_ack or !has_payload) return false;
+    // single u32 compare
+    if (session.fast_path_mask != FP_MASK_STABLE) return false;
+    // per-packet volatile fields
+    if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
+    if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
     const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
-    return session.tcp_state == .established and
-        has_ack and
-        has_payload and
-        (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0 and
-        !tcp_ctrl.ts_enabled and
-        tcp.tsval == null and
-        !tcp_ctrl.sack_permitted and
-        tcp.sack_blocks_len == 0 and
-        tcp_ctrl.rtx_list == null and
-        tcp.ack_num == tcp_ctrl.snd_una and
-        tcp.seq_num == tcp_ctrl.rcv_nxt;
+    return tcp.ack_num == tcp_ctrl.snd_una and tcp.seq_num == tcp_ctrl.rcv_nxt;
 }
 
 fn processMatchedSession(
@@ -542,6 +556,8 @@ fn processMatchedSession(
             session.tcp_state = .established;
             enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
             outcome.event_type = .connected;
+            // 状态迁移到 established，立即刷新快速路径 mask
+            updateFastPathMask(session, self.sessions.getTcpCtrl(session));
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
         session.tcp_state = .established;
@@ -557,10 +573,13 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).wscale_ok = true;
         }
         if (!has_payload) outcome.event_type = .connected;
+        // 状态迁移到 established，立即刷新快速路径 mask
+        updateFastPathMask(session, self.sessions.getTcpCtrl(session));
     }
 
     if (prev_state == .fin_wait_1 and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
         session.tcp_state = .fin_wait_2;
+        session.fast_path_mask = 0; // 非 established，使 fast path 失效
     }
 
     if (prev_state == .last_ack and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
@@ -801,7 +820,10 @@ pub fn handleTcpRx(
                             self.sessions.getTcpCtrl(session).wscale_ok = true;
                         }
                         self.cc.init(self.cc.ctx);
+                        // SYN-cookie 路径：连接建立后立即初始化 fast path mask
+                        updateFastPathMask(session, self.sessions.getTcpCtrl(session));
                     }
+
                     try session_api.pushEvent(self, .{
                         .typ = .connected,
                         .conn = conn,

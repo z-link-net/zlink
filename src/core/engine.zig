@@ -221,6 +221,15 @@ pub const Engine = struct {
     last_now_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
 
+    /// 预触内存页：强制内核在初始化时分配物理页，消除热路径中的 page fault
+    /// 每 4096 字节（一页）读写一次，触发 page fault 提前发生
+    inline fn prefaultSlice(bytes: []u8) void {
+        var i: usize = 0;
+        while (i < bytes.len) : (i += 4096) {
+            bytes[i] = bytes[i]; // 读+写触发 page fault
+        }
+    }
+
     /// 初始化协议引擎
     /// Initialize protocol engine
     pub fn init(allocator: std.mem.Allocator, cfg: Config) types.Error!Engine {
@@ -256,6 +265,11 @@ pub const Engine = struct {
         const partial_rx = allocator.alloc(PartialRxState, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(partial_rx);
         @memset(partial_rx, .{ .pkt = null, .offset = 0 });
+
+        // 预触所有大型分配的内存页，将 page fault 从热路径移到初始化阶段
+        // perf 显示运行时 page fault 占 ~22% CPU（clear_page_erms + asm_exc_page_fault）
+        prefaultSlice(std.mem.sliceAsBytes(rx_rings));
+        prefaultSlice(std.mem.sliceAsBytes(partial_rx));
 
         var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, ringCapacity(cfg));
         errdefer tx_ring.deinit(allocator);

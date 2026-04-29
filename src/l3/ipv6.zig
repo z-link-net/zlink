@@ -148,6 +148,19 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv6Hdr) core.Error!void {
     @memcpy(hdr_space[24..40], &hdr.dst);
 }
 
+/// 直接写入 IPv6 头到字节切片（前向写入，无 Buffer 依赖）
+/// Write IPv6 header directly to a raw byte slice for forward-write pattern.
+pub fn writeRaw(out: *[IPV6_HDR_SIZE]u8, hdr: Ipv6Hdr) void {
+    std.mem.writeInt(u16, out[0..2], hdr.ver_tc_flow0, .big);
+    std.mem.writeInt(u16, out[2..4], hdr.flow_label, .big);
+    std.mem.writeInt(u16, out[4..6], hdr.payload_len, .big);
+    out[6] = hdr.next_header;
+    out[7] = hdr.hop_limit;
+    @memcpy(out[8..24], &hdr.src);
+    @memcpy(out[24..40], &hdr.dst);
+}
+
+
 /// 构建基本IPv6头（返回本地字节序）
 /// Build basic IPv6 header (returns native byte order)
 pub fn buildHeader(src: core.Ipv6Addr, dst: core.Ipv6Addr, next_header: u8, payload_len: u16) Ipv6Hdr {

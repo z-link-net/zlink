@@ -294,11 +294,17 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
     const payload_len = data_buf.data_len;
     const frame_len = header_len + payload_len;
 
-    var hdr_buf = self.pool.alloc(0, frame_len) catch {
+    var hdr_buf = self.pool.allocFast(frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };
     errdefer self.pool.free(hdr_buf);
+
+    hdr_buf.data_off = 0;
+    hdr_buf.data_len = 0;
+    hdr_buf.next = null;
+    hdr_buf.seq = 0;
+    hdr_buf.tx_time_ns = 0;
 
     const meta = TxFrameMeta{
         .frame_len = frame_len,
@@ -313,11 +319,8 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         .tcp_seq_num = self.sessions.getTcpCtrl(session).snd_nxt,
         .tcp_ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
         .tx_ol_flags = data_buf.ol_flags,
+        .dst_mac = if (l4_proto == .tcp) self.sessions.getTcpCtrl(session).dst_mac else null,
     };
-
-    if (l3_proto == .ipv4 and l4_proto == .tcp and session.key.remote_ip != 0 and !std.mem.eql(u8, &self.sessions.getTcpCtrl(session).dst_mac, &([_]u8{0} ** 6))) {
-        self.arp_cache.insert(session.key.remote_ip, self.sessions.getTcpCtrl(session).dst_mac, self.last_now_ns);
-    }
 
     const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + data_buf.data_len], self.cfg, &self.arp_cache);
     hdr_buf.data_off = 0;
@@ -356,69 +359,65 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 }
 
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
-    const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
-    if (!is_valid) return types.Error.NotFound;
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
-    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-    const payload_len: u16 = @intCast(data.len);
-    const l3_proto: EventL3Proto = switch (session.addr_family) {
-        .ipv4 => .ipv4,
-        .ipv6 => .ipv6,
-    };
-    const l4_proto: EventL4Proto = switch (session.key.proto) {
-        .tcp => .tcp,
-        .udp => .udp,
-        else => unreachable,
-    };
-
-    if (l4_proto == .tcp) {
-        const chunk_size = @min(data.len, self.sessions.getTcpCtrl(session).snd_wnd);
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        const tcp_ctrl = self.sessions.getTcpCtrl(session);
+        const chunk_size = @min(data.len, tcp_ctrl.snd_wnd);
         if (chunk_size == 0) return types.Error.WouldBlock;
 
         const allowed = self.cc.cwnd(self.cc.ctx);
         if (chunk_size > allowed) return types.Error.WouldBlock;
 
-        const data_pkt = self.pool.alloc(0, @intCast(chunk_size)) catch {
+        const data_pkt = self.pool.allocFast(@intCast(chunk_size)) catch {
             self.stats.pool_alloc_failures += 1;
             return types.Error.NoMem;
         };
         errdefer self.pool.free(data_pkt);
 
         data_pkt.data_off = helpers.packetHeadroom(self.cfg);
+        data_pkt.data_len = 0;
+        data_pkt.next = null;
+        data_pkt.seq = 0;
+        data_pkt.tx_time_ns = 0;
         @memcpy(data_pkt.buf_addr[data_pkt.data_off .. data_pkt.data_off + chunk_size], data[0..chunk_size]);
         data_pkt.data_len = @intCast(chunk_size);
-        data_pkt.next = null;
 
         try sendBuf(self, conn, data_pkt);
         return chunk_size;
+    } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        const payload_len: u16 = @intCast(data.len);
+        const l3_proto: EventL3Proto = switch (session.addr_family) {
+            .ipv4 => .ipv4,
+            .ipv6 => .ipv6,
+        };
+        const l4_proto = EventL4Proto.udp;
+
+        const frame_len: u16 = send_impl.frameLen(l3_proto, l4_proto, payload_len);
+        if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
+
+        try queueTxFrame(self, .{
+            .frame_len = frame_len,
+            .payload_len = payload_len,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
+            .src_port = session.key.local_port,
+            .dst_port = session.key.remote_port,
+            .dst_ip = session.key.remote_ip,
+            .dst_ip6 = null,
+        }, conn, data[0..payload_len]);
+        try pushEvent(self, .{
+            .typ = .send_ready,
+            .conn = conn,
+            .l3_proto = l3_proto,
+            .l4_proto = l4_proto,
+            .writable_bytes = payload_len,
+        });
+        return data.len;
     }
 
-    const frame_len: u16 = send_impl.frameLen(l3_proto, l4_proto, payload_len);
-    if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
-
-    try queueTxFrame(self, .{
-        .frame_len = frame_len,
-        .payload_len = payload_len,
-        .l3_proto = l3_proto,
-        .l4_proto = l4_proto,
-        .src_port = session.key.local_port,
-        .dst_port = session.key.remote_port,
-        .dst_ip = session.key.remote_ip,
-        .dst_ip6 = if (session.addr_family == .ipv6) self.sessions.getTcpCtrl(session).remote_ip6 else null,
-        .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
-        .tcp_seq_num = self.sessions.getTcpCtrl(session).snd_nxt,
-        .tcp_ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
-    }, conn, data[0..payload_len]);
-    try pushEvent(self, .{
-        .typ = .send_ready,
-        .conn = conn,
-        .l3_proto = l3_proto,
-        .l4_proto = l4_proto,
-        .writable_bytes = payload_len,
-    });
-    return data.len;
+    return types.Error.NotFound;
 }
 
 pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
@@ -438,14 +437,33 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
 
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
-    try queueTxFrame(self, send_impl.buildUdpMeta(
-        l3_proto,
-        session.key.local_port,
-        dst_port,
-        dst_ip,
-        null,
-        payload_len,
-    ), null, data[0..payload_len]);
+    const udp_ctrl = self.sessions.getUdpCtrl(session);
+    var dst_mac: ?[6]u8 = null;
+    if (udp_ctrl.remote_ip == dst_ip and !std.mem.eql(u8, &udp_ctrl.dst_mac, &([_]u8{0} ** 6))) {
+        dst_mac = udp_ctrl.dst_mac;
+    }
+
+    try queueTxFrame(self, .{
+        .frame_len = send_impl.frameLen(l3_proto, .udp, payload_len),
+        .payload_len = payload_len,
+        .l3_proto = l3_proto,
+        .l4_proto = .udp,
+        .src_port = session.key.local_port,
+        .dst_port = dst_port,
+        .dst_ip = dst_ip,
+        .dst_ip6 = null,
+        .dst_mac = dst_mac,
+    }, conn, data[0..payload_len]);
+
+    // 如果是通过 ARP 查到的，更新缓存
+    if (dst_mac == null) {
+        if (self.arp_cache.getNoLru(dst_ip)) |entry| {
+            if (entry.state == .reachable) {
+                udp_ctrl.remote_ip = dst_ip;
+                udp_ctrl.dst_mac = entry.mac;
+            }
+        }
+    }
 
     try pushEvent(self, .{
         .typ = .send_ready,
@@ -690,11 +708,16 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 }
 
 pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
-    const buf = self.pool.alloc(0, meta.frame_len) catch {
+    const buf = self.pool.allocFast(meta.frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };
     errdefer self.pool.free(buf);
+    buf.data_off = 0;
+    buf.data_len = 0;
+    buf.next = null;
+    buf.seq = 0;
+    buf.tx_time_ns = 0;
 
     const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);
     buf.data_off = 0;

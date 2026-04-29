@@ -17,15 +17,12 @@ pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, se
 
     pkt.next = null;
 
-    if (session.rtx_list == null) {
-        session.rtx_list = pkt;
+    if (session.rtx_tail) |tail| {
+        tail.next = pkt;
     } else {
-        var curr = session.rtx_list.?;
-        while (curr.next) |next| {
-            curr = next;
-        }
-        curr.next = pkt;
+        session.rtx_list = pkt;
     }
+    session.rtx_tail = pkt;
 }
 
 /// 收到 ACK 时清理已确认的报文
@@ -40,7 +37,6 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
 
         // 遍历并释放已被确认的报文
         var curr_opt = session.rtx_list;
-        var prev_opt: ?*buffer_mod.PacketBuf = null;
 
         while (curr_opt) |curr| {
             const next = curr.next;
@@ -52,19 +48,21 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
                     rtt_ns = now_ns - curr.tx_time_ns;
                 }
 
-                // 摘除节点
-                if (prev_opt) |prev| {
-                    prev.next = next;
-                } else {
-                    session.rtx_list = next;
+                // 摘除节点 (始终从头部开始摘除)
+                session.rtx_list = next;
+
+                // 如果摘除的是尾节点，更新 rtx_tail
+                if (next == null) {
+                    session.rtx_tail = null;
                 }
 
                 curr.next = null;
                 pool.free(curr); // 释放缓冲
+                curr_opt = next;
             } else {
-                prev_opt = curr;
+                // 找到第一个未确认的包，停止
+                break;
             }
-            curr_opt = next;
         }
     } else if (ack == session.last_ack) {
         session.dup_ack_cnt +|= 1;

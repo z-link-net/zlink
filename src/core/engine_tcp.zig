@@ -343,11 +343,14 @@ pub fn enqueueTemplatedAck(
 
     // 模板有效才走快速路径
     if (tcp_ctrl.ack_template_valid and l3_proto == .ipv4) {
-        const pkt = self.pool.allocFast() catch return;
+        const pkt = self.pool.allocFast(54) catch return;
         const headroom = tcp_ctrl.ack_template_headroom;
         if (headroom >= 54) {
             pkt.data_off = headroom - 54;
             pkt.data_len = 54;
+            pkt.next = null;
+            pkt.seq = 0;
+            pkt.tx_time_ns = 0;
 
             // 写入模板（54 字节批量复制，编译器会生成 SIMD store）
             const frame = pkt.buf_addr[pkt.data_off .. pkt.data_off + 54];

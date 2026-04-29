@@ -82,6 +82,12 @@ test "udp_stress_test" {
         var engine = try engine_mod.Engine.init(allocator, cfg);
         defer engine.deinit();
         const handle = try engine.openUdp(12345);
+        
+        // 预置 ARP 表项
+        const remote_ip: u32 = 0x01010101;
+        const fake_mac = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+        engine.arp_cache.insert(remote_ip, fake_mac, 0);
+
         const payload = "benchmark";
         const start = getTimeNs();
         for (0..batch_iterations) |_| {

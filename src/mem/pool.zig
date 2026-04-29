@@ -107,8 +107,11 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.free_head = slot.next_free;
             self.allocated_count += 1;
 
+            slot.meta.owner_core = self.owner_core;
             slot.meta.refcnt = 1;
+            slot.meta.ol_flags = 0;
             slot.meta.free_cb = null;
+            slot.meta.free_ctx = null;
 
             return &slot.meta;
         }
@@ -201,10 +204,23 @@ pub const Pool = struct {
         return core.Error.NoMem;
     }
 
-    pub fn allocFast(self: *Pool) core.Error!*buffer.Buffer {
-        if (self.slab_256.allocFast()) |buf| {
-            return buf;
-        } else |_| {}
+    pub fn allocFast(self: *Pool, requested_size: u16) core.Error!*buffer.Buffer {
+        const needed = requested_size + self.packet_headroom;
+        if (needed <= BUFFER_SIZE_256) {
+            if (self.slab_256.allocFast()) |buf| {
+                return buf;
+            } else |_| {}
+        }
+
+        if (needed <= BUFFER_SIZE_512) {
+            if (self.slab_512.allocFast()) |buf| {
+                return buf;
+            } else |_| {}
+        }
+
+        if (needed <= BUFFER_SIZE_2048) {
+            return self.slab_2048.allocFast();
+        }
 
         return core.Error.NoMem;
     }

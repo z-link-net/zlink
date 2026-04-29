@@ -201,6 +201,29 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv4Hdr) core.Error!void {
     }
 }
 
+/// 直接写入 IPv4 头到字节切片（前向写入，无 Buffer 依赖）
+/// Write IPv4 header directly to a raw byte slice for forward-write pattern.
+/// out 必须至少 IPV4_HDR_MIN_SIZE 字节。
+pub fn writeRaw(out: *[IPV4_HDR_MIN_SIZE]u8, hdr: Ipv4Hdr, use_offload: bool) void {
+    out[0] = hdr.ver_ihl;
+    out[1] = hdr.dscp_ecn;
+    std.mem.writeInt(u16, out[2..4], hdr.total_len, .big);
+    std.mem.writeInt(u16, out[4..6], hdr.id, .big);
+    std.mem.writeInt(u16, out[6..8], hdr.flags_frag, .big);
+    out[8] = hdr.ttl;
+    out[9] = hdr.proto;
+    out[10] = 0; // checksum high byte (zero first)
+    out[11] = 0; // checksum low byte
+    std.mem.writeInt(u32, out[12..16], hdr.src, .big);
+    std.mem.writeInt(u32, out[16..20], hdr.dst, .big);
+
+    if (!use_offload) {
+        const cs = computeChecksumBytes(out[0..IPV4_HDR_MIN_SIZE]);
+        std.mem.writeInt(u16, out[10..12], cs, .big);
+    }
+}
+
+
 /// 计算IP头校验和（从网络字节序字节切片）
 /// Compute IP header checksum from a raw network-byte-order byte slice
 /// 传入时校验和字段应已置零

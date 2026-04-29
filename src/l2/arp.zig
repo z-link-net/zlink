@@ -199,6 +199,21 @@ pub const ArpCache = struct {
         return null;
     }
 
+    /// 只读查找（不更新 LRU），TX 热路径使用
+    /// Read-only lookup without LRU promotion, for use in hot TX path.
+    pub fn getNoLru(self: *const ArpCache, ip: core.Ipv4Addr) ?*const ArpEntry {
+        const h = ArpCache.hash(ip);
+        var curr = self.buckets[h];
+        while (curr) |idx| {
+            if (self.entries[idx].valid and self.entries[idx].ip == ip) {
+                return &self.entries[idx];
+            }
+            curr = self.next[idx];
+        }
+        return null;
+    }
+
+
     /// 收到 ARP Reply 时的回放处理
     pub fn onArpReply(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64, tx_ring: *spsc_ring_mod.SpscRing) void {
         if (self.get(ip)) |entry| {

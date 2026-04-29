@@ -103,6 +103,24 @@ pub const PacketBuf = extern struct {
         };
     }
 
+    /// 重置 Buffer 用于复用（仅重置 Hot/Cold 关键字段，保留 buf_addr 和 buf_len）
+    pub fn reset(self: *PacketBuf, owner: core.CoreId) void {
+        self.owner_core = owner;
+        self.ol_flags = 0;
+        self.data_off = 0;
+        self.data_len = 0;
+        self.refcnt = 1;
+        self.l2_len = 0;
+        self.l3_len = 0;
+        self.l4_len = 0;
+        self.next = null;
+        self.seq = 0;
+        self.tx_time_ns = 0;
+        self.free_cb = null;
+        self.free_ctx = null;
+    }
+
+
     // --- 便捷方法 ---
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];

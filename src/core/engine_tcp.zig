@@ -292,6 +292,97 @@ pub fn buildTcpControlPacket(
     return ctrl;
 }
 
+/// 预构建 ACK 模板并存入 TcpSession.cold
+/// 三次握手完成后调用一次，此后复用模板发送 ACK
+pub fn buildAckTemplate(
+    self: anytype,
+    session: *session_table_mod.Session,
+    l3_proto: EventL3Proto,
+) void {
+    // 仅支持 IPv4 快速路径
+    if (l3_proto != .ipv4) return;
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    const headroom = helpers.packetHeadroom(self.cfg);
+
+    // 借用 pool 构建一个完整 ACK 包，然后把头部字节保存到模板
+    const tmp = buildTcpControlPacket(
+        &self.pool,
+        self.cfg,
+        l3_proto,
+        session.key.local_port,
+        session.key.remote_port,
+        session.key.local_ip,
+        session.key.remote_ip,
+        tcp_ctrl.dst_mac,
+        tcp_ctrl.snd_nxt,
+        tcp_ctrl.rcv_nxt -% 1, // buildTcpControlPacket 内会 +1，所以这里 -1 抵消
+        tcp_mod.TCP_FLAG_ACK,
+        headroom,
+    ) orelse return;
+
+    // 拷贝头部字节到模板（Eth 14B + IP 20B + TCP 20B = 54B）
+    const frame = tmp.buf_addr[tmp.data_off .. tmp.data_off + tmp.data_len];
+    if (frame.len == 54) {
+        @memcpy(&tcp_ctrl.ack_template, frame[0..54]);
+        tcp_ctrl.ack_template_valid = true;
+        tcp_ctrl.ack_template_headroom = headroom;
+    }
+    self.pool.free(tmp);
+}
+
+/// 利用预构建模板发送 ACK，仅更新 ack_num 字段
+/// 比 enqueueTcpControlPacket 节省完整头部构建开销（约 6 次内存写 + 字节序转换）
+pub fn enqueueTemplatedAck(
+    self: anytype,
+    session: *session_table_mod.Session,
+    l3_proto: EventL3Proto,
+    seq_num: u32,
+    ack_num: u32,
+) void {
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+
+    // 模板有效才走快速路径
+    if (tcp_ctrl.ack_template_valid and l3_proto == .ipv4) {
+        const pkt = self.pool.alloc(0, 0) catch return;
+        const headroom = tcp_ctrl.ack_template_headroom;
+        if (headroom >= 54) {
+            pkt.data_off = headroom - 54;
+            pkt.data_len = 54;
+
+            // 写入模板（54 字节批量复制，编译器会生成 SIMD store）
+            const frame = pkt.buf_addr[pkt.data_off .. pkt.data_off + 54];
+            @memcpy(frame, &tcp_ctrl.ack_template);
+
+            // 更新 TCP seq_num（模板偏移 14+20+4=38）和 ack_num（+40 偏移 42）
+            // TCP header 布局: src_port(2) dst_port(2) seq(4) ack(4) ...
+            const tcp_off = 14 + 20; // ETH + IP
+            std.mem.writeInt(u32, frame[tcp_off + 4 ..][0..4], seq_num, .big);
+            std.mem.writeInt(u32, frame[tcp_off + 8 ..][0..4], ack_num, .big);
+
+            if (!self.tx_ring.push(pkt)) {
+                self.pool.free(pkt);
+                self.stats.tx_dropped_queue_full += 1;
+            } else {
+                self.stats.tx_frames += 1;
+            }
+            return;
+        }
+        self.pool.free(pkt);
+    }
+
+    // 回退到完整构建
+    enqueueTcpControlPacket(
+        self, l3_proto,
+        session.key.local_port, session.key.remote_port,
+        session.key.local_ip, session.key.remote_ip,
+        tcp_ctrl.dst_mac,
+        seq_num, ack_num -% 1,
+        tcp_mod.TCP_FLAG_ACK,
+    );
+}
+
+
+
 /// 更新 TCP PAWS 时间戳
 pub fn updatePawsTimestamp(
     session_table: *session_table_mod.SessionTable,
@@ -494,10 +585,10 @@ fn processMatchedSession(
             outcome.free_buf = false;
             outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, self.cfg.tcp.ooo_mode);
 
-            // Cumulative ACK: every 2 packets send an ACK
+            // Cumulative ACK: every 4 packets send an ACK to reduce overhead
             self.sessions.getTcpCtrl(session).unacked_pkts += 1;
-            if (self.sessions.getTcpCtrl(session).unacked_pkts >= 2) {
-                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+            if (self.sessions.getTcpCtrl(session).unacked_pkts >= 4) {
+                enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
                 self.sessions.getTcpCtrl(session).unacked_pkts = 0;
             }
         } else {
@@ -556,8 +647,9 @@ fn processMatchedSession(
             session.tcp_state = .established;
             enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
             outcome.event_type = .connected;
-            // 状态迁移到 established，立即刷新快速路径 mask
+            // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
             updateFastPathMask(session, self.sessions.getTcpCtrl(session));
+            buildAckTemplate(self, session, l3_proto);
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
         session.tcp_state = .established;
@@ -573,8 +665,9 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).wscale_ok = true;
         }
         if (!has_payload) outcome.event_type = .connected;
-        // 状态迁移到 established，立即刷新快速路径 mask
+        // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
         updateFastPathMask(session, self.sessions.getTcpCtrl(session));
+        buildAckTemplate(self, session, l3_proto);
     }
 
     if (prev_state == .fin_wait_1 and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
@@ -820,8 +913,9 @@ pub fn handleTcpRx(
                             self.sessions.getTcpCtrl(session).wscale_ok = true;
                         }
                         self.cc.init(self.cc.ctx);
-                        // SYN-cookie 路径：连接建立后立即初始化 fast path mask
+                        // SYN-cookie 路径：连接建立后立即初始化 fast path mask 和构建 ACK 模板
                         updateFastPathMask(session, self.sessions.getTcpCtrl(session));
+                        buildAckTemplate(self, session, l3_proto);
                     }
 
                     try session_api.pushEvent(self, .{

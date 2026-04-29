@@ -119,6 +119,11 @@ pub const TcpSession = struct {
     rcv_wscale: u8 = 0,
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    // ACK 模板：三次握手完成后预构建，发送时只更新 ack_num（4B）
+    // 避免每次 enqueueTcpControlPacket 重新构建完整 L2/L3/L4 头
+    ack_template: [54]u8 = [_]u8{0} ** 54,  // 14(ETH) + 20(IP) + 20(TCP)
+    ack_template_valid: bool = false,
+    ack_template_headroom: u16 = 0,
 };
 
 pub const UdpSession = struct {

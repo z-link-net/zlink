@@ -28,9 +28,11 @@ pub const SessionState = enum(u8) {
 };
 
 /// 模式 2: 角度分组 (维度 2)
+/// 严格对齐到 64 字节 Cache Line 避免跨缓存行读取
 pub const SessionGroup = struct {
-    control: [16]u8,
-    slots: [16]u32,
+    control: [8]u8 align(64),
+    slots: [8]u32,
+    _padding: [24]u8 = undefined, // 填充到 64 字节
 };
 
 /// TCP 会话条目 (Hot Path - 64 字节)
@@ -162,7 +164,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const buckets = try allocator.alloc(u32, size);
             @memset(buckets, INVALID_IDX);
             
-            const group_count = size / 16;
+            const group_count = size / 8;
             const level1_groups = try allocator.alloc(SessionGroup, group_count);
             for (level1_groups) |*g| {
                 @memset(&g.control, 0x80);
@@ -252,12 +254,12 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
 
             // Level 1: SwissTable Group
-            const g1_idx = (h1 / 16) % self.level1_groups.len;
+            const g1_idx = (h1 / 8) % self.level1_groups.len;
             if (self.findInGroup(&self.level1_groups[g1_idx], h2_ctrl, key)) |s| return s;
 
             // Level 2: Secondary SwissTable Group
             const h2 = self.hashKeyL2(h1);
-            const g2_idx = (h2 / 16) % self.level2_groups.len;
+            const g2_idx = (h2 / 8) % self.level2_groups.len;
             if (self.findInGroup(&self.level2_groups[g2_idx], h2_ctrl, key)) |s| return s;
 
             // Level 3: Fallback Buckets
@@ -271,9 +273,9 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         }
 
         inline fn findInGroup(self: *const Self, group: *const SessionGroup, h2_ctrl: u8, key: types.PcbKey) ?*THot {
-            const control_vec: @Vector(16, u8) = group.control;
-            const target: @Vector(16, u8) = @splat(h2_ctrl);
-            const mask = @as(u16, @bitCast(control_vec == target));
+            const control_vec: @Vector(8, u8) = group.control;
+            const target: @Vector(8, u8) = @splat(h2_ctrl);
+            const mask = @as(u8, @bitCast(control_vec == target));
             
             if (mask != 0) {
                 var m = mask;
@@ -293,12 +295,12 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const slot_idx = session.slot_index - 1;
 
             // 优先尝试 Level 1
-            const g1_idx = (h1 / 16) % self.level1_groups.len;
+            const g1_idx = (h1 / 8) % self.level1_groups.len;
             if (self.insertIntoGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
 
             // 尝试 Level 2
             const h2 = self.hashKeyL2(h1);
-            const g2_idx = (h2 / 16) % self.level2_groups.len;
+            const g2_idx = (h2 / 8) % self.level2_groups.len;
             if (self.insertIntoGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
 
             // 回退到链表
@@ -308,7 +310,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         inline fn insertIntoGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {
             _ = self;
-            for (0..16) |i| {
+            for (0..8) |i| {
                 if (group.control[i] == 0x80) {
                     group.control[i] = h2_ctrl;
                     group.slots[i] = slot_idx;

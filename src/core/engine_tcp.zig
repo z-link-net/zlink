@@ -41,9 +41,9 @@ pub const EventType = event_mod.EventType;
 // Fast Path Mask bit definitions
 // When session.fast_path_mask == FP_MASK_STABLE, hot-path is eligible
 pub const FP_BIT_ESTABLISHED: u32 = 1 << 0;
-pub const FP_BIT_NO_TS:       u32 = 1 << 1;
-pub const FP_BIT_NO_SACK:     u32 = 1 << 2;
-pub const FP_BIT_NO_RTX:      u32 = 1 << 3;
+pub const FP_BIT_NO_TS: u32 = 1 << 1;
+pub const FP_BIT_NO_SACK: u32 = 1 << 2;
+pub const FP_BIT_NO_RTX: u32 = 1 << 3;
 pub const FP_MASK_STABLE: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_SACK | FP_BIT_NO_RTX;
 
 /// Called after any state change that could affect the fast path.
@@ -51,9 +51,9 @@ pub const FP_MASK_STABLE: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_SA
 pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tcp_ctrl: *const session_table_mod.TcpSession) void {
     var mask: u32 = 0;
     if (session.tcp_state == .established) mask |= FP_BIT_ESTABLISHED;
-    if (!tcp_ctrl.ts_enabled)              mask |= FP_BIT_NO_TS;
-    if (!tcp_ctrl.sack_permitted)          mask |= FP_BIT_NO_SACK;
-    if (tcp_ctrl.rtx_list == null)         mask |= FP_BIT_NO_RTX;
+    if (!tcp_ctrl.ts_enabled) mask |= FP_BIT_NO_TS;
+    if (!tcp_ctrl.sack_permitted) mask |= FP_BIT_NO_SACK;
+    if (tcp_ctrl.rtx_list == null) mask |= FP_BIT_NO_RTX;
     session.fast_path_mask = mask;
     session.fast_path_expected = FP_MASK_STABLE;
 }
@@ -372,16 +372,18 @@ pub fn enqueueTemplatedAck(
 
     // 回退到完整构建
     enqueueTcpControlPacket(
-        self, l3_proto,
-        session.key.local_port, session.key.remote_port,
-        session.key.local_ip, session.key.remote_ip,
+        self,
+        l3_proto,
+        session.key.local_port,
+        session.key.remote_port,
+        session.key.local_ip,
+        session.key.remote_ip,
         tcp_ctrl.dst_mac,
-        seq_num, ack_num -% 1,
+        seq_num,
+        ack_num -% 1,
         tcp_mod.TCP_FLAG_ACK,
     );
 }
-
-
 
 /// 更新 TCP PAWS 时间戳
 pub fn updatePawsTimestamp(

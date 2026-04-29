@@ -370,6 +370,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
     const l4_proto: EventL4Proto = switch (session.key.proto) {
         .tcp => .tcp,
         .udp => .udp,
+        else => unreachable,
     };
 
     if (l4_proto == .tcp) {

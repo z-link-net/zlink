@@ -82,3 +82,7 @@ pub const validation = @import("core/validation.zig");
 pub const batch = @import("core/batch.zig");
 /// @internal
 pub const mem_pool = @import("mem/pool.zig");
+/// @internal
+pub const tcp_rtx = @import("l4/tcp/tcp_rtx.zig");
+/// @internal
+pub const session_table = @import("session/table.zig");

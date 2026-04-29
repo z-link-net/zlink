@@ -57,7 +57,7 @@ pub const TcpSessionEntry = struct {
     pub fn connHandle(self: *const TcpSessionEntry) types.ConnHandle {
         return .{ .slot = self.slot_index, .generation = self.conn_generation };
     }
-    
+
     pub fn listenerHandle(self: *const TcpSessionEntry) types.ListenerHandle {
         return .{ .slot = self.slot_index, .generation = self.listener_generation };
     }
@@ -123,7 +123,7 @@ pub const TcpSession = struct {
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
     // ACK 模板：三次握手完成后预构建，发送时只更新 ack_num（4B）
     // 避免每次 enqueueTcpControlPacket 重新构建完整 L2/L3/L4 头
-    ack_template: [54]u8 = [_]u8{0} ** 54,  // 14(ETH) + 20(IP) + 20(TCP)
+    ack_template: [54]u8 = [_]u8{0} ** 54, // 14(ETH) + 20(IP) + 20(TCP)
     ack_template_valid: bool = false,
     ack_template_headroom: u16 = 0,
 };
@@ -137,7 +137,7 @@ pub const UdpSession = struct {
 pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime TCold: type) type {
     return struct {
         const Self = @This();
-        
+
         allocator: std.mem.Allocator,
         hot: []THot,
         cold: []TCold,
@@ -157,13 +157,13 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
                 h.next = if (i < max_sessions - 1) @as(u32, @intCast(i + 1)) else INVALID_IDX;
                 h.in_use = false;
             }
-            
+
             const cold = try allocator.alloc(TCold, max_sessions);
             @memset(std.mem.sliceAsBytes(cold), 0);
-            
+
             const buckets = try allocator.alloc(u32, size);
             @memset(buckets, INVALID_IDX);
-            
+
             const group_count = size / 8;
             const level1_groups = try allocator.alloc(SessionGroup, group_count);
             for (level1_groups) |*g| {
@@ -176,7 +176,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
                 @memset(&g.control, 0x80);
                 @memset(&g.slots, 0);
             }
-            
+
             return Self{
                 .allocator = allocator,
                 .hot = hot,
@@ -202,7 +202,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const idx = self.free_head;
             self.free_head = self.hot[idx].next;
             self.count += 1;
-            
+
             self.hot[idx].in_use = true;
             @memset(std.mem.asBytes(&self.cold[idx]), 0);
             return idx;
@@ -224,9 +224,9 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const hi: u64 = (@as(u64, key.local_port) << 48) | (@as(u64, key.remote_port) << 32);
             // seed 取前 8 字节做常量扰动
             const s: u64 = @as(u64, seed[0]) | (@as(u64, seed[1]) << 8) |
-                           (@as(u64, seed[2]) << 16) | (@as(u64, seed[3]) << 24) |
-                           (@as(u64, seed[4]) << 32) | (@as(u64, seed[5]) << 40) |
-                           (@as(u64, seed[6]) << 48) | (@as(u64, seed[7]) << 56);
+                (@as(u64, seed[2]) << 16) | (@as(u64, seed[3]) << 24) |
+                (@as(u64, seed[4]) << 32) | (@as(u64, seed[5]) << 40) |
+                (@as(u64, seed[6]) << 48) | (@as(u64, seed[7]) << 56);
             // wyhash-style: 两次混合，每次 64x64→128 取低位
             var a = (lo ^ s) *% 0x517cc1b727220a95;
             const b = (hi ^ s) *% 0x6c62272e07bb0142;
@@ -276,7 +276,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const control_vec: @Vector(8, u8) = group.control;
             const target: @Vector(8, u8) = @splat(h2_ctrl);
             const mask = @as(u8, @bitCast(control_vec == target));
-            
+
             if (mask != 0) {
                 var m = mask;
                 while (m != 0) {
@@ -326,18 +326,18 @@ pub const SessionTable = struct {
     allocator: std.mem.Allocator,
     platform: traits.Platform,
     hash_seed: [16]u8,
-    
+
     tcp: ProtocolTable(.tcp, TcpSessionEntry, TcpSession),
     udp: ProtocolTable(.udp, UdpSessionEntry, UdpSession),
-    
+
     listener_buckets: []u32,
     listener_groups: []SessionGroup,
     pending_tcp_buckets: []u32,
     socket_index: []u32,
     pcb_index: []u32,
-    
+
     sock_opts: []types.SockOpt,
-    
+
     next_socket_id: u32 = 1,
     next_pcb_id: u32 = 1,
     next_conn_generation: u32 = 1,
@@ -349,31 +349,31 @@ pub const SessionTable = struct {
         self.allocator = allocator;
         self.platform = platform;
         self.hash_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x09, 0x87, 0x65, 0x43, 0x21 };
-        
+
         self.tcp = ProtocolTable(.tcp, TcpSessionEntry, TcpSession).init(allocator, TABLE_SIZE, MAX_SESSIONS) catch return core.Error.NoMem;
         self.udp = ProtocolTable(.udp, UdpSessionEntry, UdpSession).init(allocator, TABLE_SIZE, MAX_SESSIONS) catch return core.Error.NoMem;
-        
+
         self.listener_buckets = allocator.alloc(u32, TABLE_SIZE) catch return core.Error.NoMem;
         @memset(self.listener_buckets, INVALID_IDX);
-        
+
         self.pending_tcp_buckets = allocator.alloc(u32, TABLE_SIZE) catch return core.Error.NoMem;
         @memset(self.pending_tcp_buckets, INVALID_IDX);
-        
+
         self.socket_index = allocator.alloc(u32, TABLE_SIZE * 2) catch return core.Error.NoMem;
         @memset(self.socket_index, INVALID_IDX);
-        
+
         self.pcb_index = allocator.alloc(u32, MAX_SESSIONS * 2) catch return core.Error.NoMem;
         @memset(self.pcb_index, INVALID_IDX);
-        
+
         self.sock_opts = allocator.alloc(types.SockOpt, MAX_SESSIONS * 2) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
-        
+
         self.listener_groups = allocator.alloc(SessionGroup, TABLE_SIZE / 16) catch return core.Error.NoMem;
         for (self.listener_groups) |*g| {
             @memset(&g.control, 0x80);
             @memset(&g.slots, 0);
         }
-        
+
         _ = cfg;
         return self;
     }
@@ -477,10 +477,10 @@ pub const SessionTable = struct {
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
-        
+
         const h1 = self.udp.hashKey(s.key, self.hash_seed);
         self.udp.bind(s, h1);
-        
+
         return s.connHandle();
     }
 
@@ -498,7 +498,7 @@ pub const SessionTable = struct {
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
         self.next_listener_generation += 1;
-        
+
         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
         self.tcp.bind(s, h1);
 
@@ -512,13 +512,48 @@ pub const SessionTable = struct {
     pub fn createAcceptedTcpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const idx = try self.tcp.alloc();
         const s = &self.tcp.hot[idx];
+        s.slot_index = @as(u32, @intCast(idx + 1));
         s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.state = .established;
         s.tcp_state = .established;
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
         s.socket_id = self.next_socket_id;
+        s.pcb_id = self.next_pcb_id;
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
+        self.next_pcb_id += 1;
+        const tcp_ctrl = &self.tcp.cold[idx];
+        tcp_ctrl.snd_wnd = 65535;
+        tcp_ctrl.rcv_wnd = 65535;
+        return s.connHandle();
+    }
+
+    pub fn connectTcpHandle(self: *SessionTable, remote_ip: core.Ipv4Addr, remote_port: core.Port) core.Error!types.ConnHandle {
+        const local_port = self.next_ephemeral_port;
+        self.next_ephemeral_port +%= 1;
+        if (self.next_ephemeral_port == 0) self.next_ephemeral_port = 49152;
+
+        const idx = try self.tcp.alloc();
+        const s = &self.tcp.hot[idx];
+        s.slot_index = @as(u32, @intCast(idx + 1));
+        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        s.addr_family = .ipv4;
+        s.state = .syn_sent;
+        s.tcp_state = .syn_sent;
+        s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
+        s.socket_id = self.next_socket_id;
+        s.pcb_id = self.next_pcb_id;
+        self.next_socket_id += 1;
+        self.next_conn_generation += 1;
+        self.next_pcb_id += 1;
+
+        const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+        self.tcp.bind(s, h1);
+
+        const tcp_ctrl = &self.tcp.cold[idx];
+        tcp_ctrl.snd_wnd = 65535;
+        tcp_ctrl.rcv_wnd = 65535;
+
         return s.connHandle();
     }
 
@@ -537,7 +572,7 @@ pub const SessionTable = struct {
     pub fn prefetchByHash(self: *const SessionTable, hash: u32) void {
         const g1_idx = (hash / 16) % self.tcp.level1_groups.len;
         @prefetch(&self.tcp.level1_groups[g1_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
-        
+
         // 可选：预取第二级
         // var h = hash;
         // h ^= h >> 16; h = h *% 0x85ebca6b; h ^= h >> 13; h = h *% 0xc2b2ae35; h ^= h >> 16;

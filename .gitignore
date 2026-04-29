@@ -2,7 +2,8 @@ build.zig.zon
 /.zig-cache
 /.zig-global
 /zig-out/
-
+/artifacts
+/perf*
 
 /.claude/
 

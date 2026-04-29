@@ -133,4 +133,36 @@ pub fn build(b: *std.Build) void {
     all_tests_step.dependOn(&run_lib_tests.step);
     all_tests_step.dependOn(&run_integration_tests.step);
     all_tests_step.dependOn(&run_fuzz_smoke_tests.step);
+
+    // TCP benchmark
+    const bench_tcp_cmd = b.addSystemCommand(&[_][]const u8{
+        b.graph.zig_exe,
+        "test",
+        "-O",
+        "ReleaseFast",
+        "--dep",
+        "zlink",
+        "-Mroot=benchmark_tcp.zig",
+        "-Mzlink=src/lib.zig",
+    });
+    bench_tcp_cmd.stdio = .inherit;
+    bench_tcp_cmd.setCwd(b.path("."));
+    const bench_tcp_step = b.step("bench-tcp", "Run TCP throughput benchmark (ReleaseFast)");
+    bench_tcp_step.dependOn(&bench_tcp_cmd.step);
+
+    // UDP benchmark
+    const bench_udp_cmd = b.addSystemCommand(&[_][]const u8{
+        b.graph.zig_exe,
+        "test",
+        "-O",
+        "ReleaseFast",
+        "--dep",
+        "zlink",
+        "-Mroot=benchmark_udp.zig",
+        "-Mzlink=src/lib.zig",
+    });
+    bench_udp_cmd.stdio = .inherit;
+    bench_udp_cmd.setCwd(b.path("."));
+    const bench_udp_step = b.step("bench-udp", "Run UDP throughput benchmark (ReleaseFast)");
+    bench_udp_step.dependOn(&bench_udp_cmd.step);
 }

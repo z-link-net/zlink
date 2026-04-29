@@ -423,10 +423,9 @@ pub const Engine = struct {
                         valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                         is_udp[i] = true;
                         // 预取监听器组
-                        if (self.sessions.listener_groups) |l_groups| {
-                            const g_idx = (hash / 16) % l_groups.len;
-                            @prefetch(&l_groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
-                        }
+                        const l_groups = self.sessions.listener_groups;
+                        const g_idx = (hash / 16) % l_groups.len;
+                        @prefetch(&l_groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
                     }
                 }
             }

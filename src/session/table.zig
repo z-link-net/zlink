@@ -124,6 +124,7 @@ pub const UdpSession = struct {
 };
 
 /// 协议专用会话表 (Generic Protocol Table)
+/// 实现双级 Hash (Level 1 & Level 2 SwissTable Groups) + Fallback Buckets
 pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime TCold: type) type {
     return struct {
         const Self = @This();
@@ -131,7 +132,8 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         allocator: std.mem.Allocator,
         hot: []THot,
         cold: []TCold,
-        groups: ?[]SessionGroup,
+        level1_groups: []SessionGroup,
+        level2_groups: []SessionGroup,
         buckets: []u32,
         free_head: u32,
         mask: u32,
@@ -139,9 +141,12 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !Self {
             const hot = try allocator.alloc(THot, max_sessions);
-            for (hot) |*h| {
+            for (hot, 0..) |*h, i| {
                 @memset(std.mem.asBytes(h), 0);
                 h.key.proto = Proto;
+                h.slot_index = @as(u32, @intCast(i + 1));
+                h.next = if (i < max_sessions - 1) @as(u32, @intCast(i + 1)) else INVALID_IDX;
+                h.in_use = false;
             }
             
             const cold = try allocator.alloc(TCold, max_sessions);
@@ -150,23 +155,25 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const buckets = try allocator.alloc(u32, size);
             @memset(buckets, INVALID_IDX);
             
-            const groups = try allocator.alloc(SessionGroup, size / 16);
-            for (groups) |*g| {
+            const group_count = size / 16;
+            const level1_groups = try allocator.alloc(SessionGroup, group_count);
+            for (level1_groups) |*g| {
                 @memset(&g.control, 0x80);
                 @memset(&g.slots, 0);
             }
-            
-            for (hot, 0..) |*s, i| {
-                s.slot_index = @as(u32, @intCast(i + 1));
-                s.next = if (i < max_sessions - 1) @as(u32, @intCast(i + 1)) else INVALID_IDX;
-                s.in_use = false;
+
+            const level2_groups = try allocator.alloc(SessionGroup, group_count);
+            for (level2_groups) |*g| {
+                @memset(&g.control, 0x80);
+                @memset(&g.slots, 0);
             }
             
             return Self{
                 .allocator = allocator,
                 .hot = hot,
                 .cold = cold,
-                .groups = groups,
+                .level1_groups = level1_groups,
+                .level2_groups = level2_groups,
                 .buckets = buckets,
                 .free_head = 0,
                 .mask = size - 1,
@@ -177,7 +184,8 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.allocator.free(self.hot);
             self.allocator.free(self.cold);
             self.allocator.free(self.buckets);
-            if (self.groups) |gs| self.allocator.free(gs);
+            self.allocator.free(self.level1_groups);
+            self.allocator.free(self.level2_groups);
         }
 
         pub fn alloc(self: *Self) !u32 {
@@ -208,36 +216,87 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return @as(u32, @intCast(h.final() & self.mask));
         }
 
-        pub fn find(self: *Self, key: types.PcbKey, seed: [16]u8) ?*THot {
-            const h = self.hashKey(key, seed);
-            
-            if (self.groups) |groups| {
-                const g_idx = (h / 16) % groups.len;
-                const group = &groups[g_idx];
-                const h2 = @as(u8, @intCast(h & 0x7F));
-                const control_vec: @Vector(16, u8) = group.control;
-                const target: @Vector(16, u8) = @splat(h2);
-                const mask = @as(u16, @bitCast(control_vec == target));
-                
-                if (mask != 0) {
-                    var m = mask;
-                    while (m != 0) {
-                        const bit = @ctz(m);
-                        const s_idx = group.slots[bit];
-                        const s = &self.hot[s_idx];
-                        if (s.in_use and std.meta.eql(s.key, key)) return s;
-                        m &= m - 1;
-                    }
-                }
-            }
-            
-            var idx = self.buckets[h];
+        /// 第二级 Hash 函数：通过对原始 Hash 进行变换得到
+        inline fn hashKeyL2(self: *const Self, h1: u32) u32 {
+            // 使用简单的扰动函数
+            var h = h1;
+            h ^= h >> 16;
+            h = h *% 0x85ebca6b;
+            h ^= h >> 13;
+            h = h *% 0xc2b2ae35;
+            h ^= h >> 16;
+            return h & self.mask;
+        }
+
+        pub fn find(self: *const Self, key: types.PcbKey, seed: [16]u8) ?*THot {
+            const h1 = self.hashKey(key, seed);
+            const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
+
+            // Level 1: SwissTable Group
+            const g1_idx = (h1 / 16) % self.level1_groups.len;
+            if (self.findInGroup(&self.level1_groups[g1_idx], h2_ctrl, key)) |s| return s;
+
+            // Level 2: Secondary SwissTable Group
+            const h2 = self.hashKeyL2(h1);
+            const g2_idx = (h2 / 16) % self.level2_groups.len;
+            if (self.findInGroup(&self.level2_groups[g2_idx], h2_ctrl, key)) |s| return s;
+
+            // Level 3: Fallback Buckets
+            var idx = self.buckets[h1];
             while (idx != INVALID_IDX) {
                 const s = &self.hot[idx];
                 if (s.in_use and std.meta.eql(s.key, key)) return s;
                 idx = s.next;
             }
             return null;
+        }
+
+        inline fn findInGroup(self: *const Self, group: *const SessionGroup, h2_ctrl: u8, key: types.PcbKey) ?*THot {
+            const control_vec: @Vector(16, u8) = group.control;
+            const target: @Vector(16, u8) = @splat(h2_ctrl);
+            const mask = @as(u16, @bitCast(control_vec == target));
+            
+            if (mask != 0) {
+                var m = mask;
+                while (m != 0) {
+                    const bit = @ctz(m);
+                    const s_idx = group.slots[bit];
+                    const s = &self.hot[s_idx];
+                    if (s.in_use and std.meta.eql(s.key, key)) return s;
+                    m &= m - 1;
+                }
+            }
+            return null;
+        }
+
+        pub fn bind(self: *Self, session: *THot, h1: u32) void {
+            const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
+            const slot_idx = session.slot_index - 1;
+
+            // 优先尝试 Level 1
+            const g1_idx = (h1 / 16) % self.level1_groups.len;
+            if (self.insertIntoGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
+
+            // 尝试 Level 2
+            const h2 = self.hashKeyL2(h1);
+            const g2_idx = (h2 / 16) % self.level2_groups.len;
+            if (self.insertIntoGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
+
+            // 回退到链表
+            session.next = self.buckets[h1];
+            self.buckets[h1] = slot_idx;
+        }
+
+        inline fn insertIntoGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {
+            _ = self;
+            for (0..16) |i| {
+                if (group.control[i] == 0x80) {
+                    group.control[i] = h2_ctrl;
+                    group.slots[i] = slot_idx;
+                    return true;
+                }
+            }
+            return false;
         }
     };
 }
@@ -251,7 +310,7 @@ pub const SessionTable = struct {
     udp: ProtocolTable(.udp, UdpSessionEntry, UdpSession),
     
     listener_buckets: []u32,
-    listener_groups: ?[]SessionGroup = null,
+    listener_groups: []SessionGroup,
     pending_tcp_buckets: []u32,
     socket_index: []u32,
     pcb_index: []u32,
@@ -289,7 +348,7 @@ pub const SessionTable = struct {
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
         
         self.listener_groups = allocator.alloc(SessionGroup, TABLE_SIZE / 16) catch return core.Error.NoMem;
-        for (self.listener_groups.?) |*g| {
+        for (self.listener_groups) |*g| {
             @memset(&g.control, 0x80);
             @memset(&g.slots, 0);
         }
@@ -310,7 +369,7 @@ pub const SessionTable = struct {
         self.allocator.free(self.socket_index);
         self.allocator.free(self.pcb_index);
         self.allocator.free(self.sock_opts);
-        if (self.listener_groups) |lg| self.allocator.free(lg);
+        self.allocator.free(self.listener_groups);
     }
 
     pub fn getTcpCtrl(self: *SessionTable, session: *TcpSessionEntry) *TcpSession {
@@ -325,45 +384,45 @@ pub const SessionTable = struct {
         return &self.udp.cold[session.slot_index - 1];
     }
 
-    pub fn findTcpConnByTupleFamily(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
+    pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         _ = family;
         _ = opt_hash;
         const key = types.PcbKey{ .proto = .tcp, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         return self.tcp.find(key, self.hash_seed);
     }
 
-    pub fn findTcpConnForPacketFamily(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
+    pub fn findTcpConnForPacketFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         return self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash);
     }
 
-    pub fn findTcpConnByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+    pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         _ = family;
         const key = types.PcbKey{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         return self.tcp.find(key, self.hash_seed);
     }
 
-    pub fn findTcpListenerByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+    pub fn findTcpListenerByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         return self.findTcpConnByLocalPortFamily(local_port, family);
     }
 
-    pub fn findUdpByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+    pub fn findUdpByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         _ = family;
         const key = types.PcbKey{ .proto = .udp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         return self.udp.find(key, self.hash_seed);
     }
 
-    pub fn findUdpByLocalPort(self: *SessionTable, local_port: core.Port) ?*UdpSessionEntry {
+    pub fn findUdpByLocalPort(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
         return self.findUdpByLocalPortFamily(local_port, .ipv4);
     }
 
-    pub fn getByConnHandle(self: *SessionTable, conn: types.ConnHandle) ?*TcpSessionEntry {
+    pub fn getByConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*TcpSessionEntry {
         if (conn.slot == 0 or conn.slot > MAX_SESSIONS) return null;
         const s = &self.tcp.hot[conn.slot - 1];
         if (s.in_use and s.conn_generation == conn.generation) return s;
         return null;
     }
 
-    pub fn getByUdpConnHandle(self: *SessionTable, conn: types.ConnHandle) ?*UdpSessionEntry {
+    pub fn getByUdpConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*UdpSessionEntry {
         if (conn.slot <= MAX_SESSIONS or conn.slot > MAX_SESSIONS * 2) return null;
         const idx = conn.slot - MAX_SESSIONS - 1;
         const s = &self.udp.hot[idx];
@@ -371,7 +430,7 @@ pub const SessionTable = struct {
         return null;
     }
 
-    pub fn getBySocket(self: *SessionTable, socket_id: types.SocketId) ?*TcpSessionEntry {
+    pub fn getBySocket(self: *const SessionTable, socket_id: types.SocketId) ?*TcpSessionEntry {
         for (self.tcp.hot) |*s| {
             if (s.in_use and s.socket_id == socket_id) return s;
         }
@@ -387,6 +446,10 @@ pub const SessionTable = struct {
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
+        
+        const h1 = self.udp.hashKey(s.key, self.hash_seed);
+        self.udp.bind(s, h1);
+        
         return s.connHandle();
     }
 
@@ -404,6 +467,10 @@ pub const SessionTable = struct {
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
         self.next_listener_generation += 1;
+        
+        const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+        self.tcp.bind(s, h1);
+
         return s.listenerHandle();
     }
 
@@ -424,7 +491,7 @@ pub const SessionTable = struct {
         return s.connHandle();
     }
 
-    pub fn getByPcb(self: *SessionTable, pcb_id: types.PcbId) ?*TcpSessionEntry {
+    pub fn getByPcb(self: *const SessionTable, pcb_id: types.PcbId) ?*TcpSessionEntry {
         for (self.tcp.hot) |*s| {
             if (s.in_use and s.pcb_id == pcb_id) return s;
         }
@@ -436,11 +503,15 @@ pub const SessionTable = struct {
         _ = enabled;
     }
 
-    pub fn prefetchByHash(self: *SessionTable, hash: u32) void {
-        if (self.tcp.groups) |groups| {
-            const g_idx = (hash / 16) % groups.len;
-            @prefetch(&groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
-        }
+    pub fn prefetchByHash(self: *const SessionTable, hash: u32) void {
+        const g1_idx = (hash / 16) % self.tcp.level1_groups.len;
+        @prefetch(&self.tcp.level1_groups[g1_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+        
+        // 可选：预取第二级
+        // var h = hash;
+        // h ^= h >> 16; h = h *% 0x85ebca6b; h ^= h >> 13; h = h *% 0xc2b2ae35; h ^= h >> 16;
+        // const g2_idx = (h & self.tcp.mask) / 16;
+        // @prefetch(&self.tcp.level2_groups[g2_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
     }
 
     pub inline fn listenerHashKey(self: *const SessionTable, proto: core.Proto, addr: core.Ipv4Addr, port: core.Port) u32 {
@@ -455,6 +526,7 @@ pub const SessionTable = struct {
     pub fn close(self: *SessionTable, socket_id: types.SocketId) void {
         for (self.tcp.hot, 0..) |*s, i| {
             if (s.in_use and s.socket_id == socket_id) {
+                // TODO: 从 Hash Group 中移除 (Lazy or Active)
                 self.tcp.free(@as(u32, @intCast(i)));
                 return;
             }
@@ -471,22 +543,8 @@ pub const SessionTable = struct {
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
         session.key.remote_port = remote_port;
-        const h = self.tcp.hashKey(session.key, self.hash_seed);
-        session.next = self.tcp.buckets[h];
-        self.tcp.buckets[h] = session.slot_index - 1;
-        
-        if (self.tcp.groups) |groups| {
-            const g_idx = (h / 16) % groups.len;
-            const group = &groups[g_idx];
-            const h2 = @as(u8, @intCast(h & 0x7F));
-            for (0..16) |i| {
-                if (group.control[i] == 0x80) {
-                    group.control[i] = h2;
-                    group.slots[i] = session.slot_index - 1;
-                    break;
-                }
-            }
-        }
+        const h1 = self.tcp.hashKey(session.key, self.hash_seed);
+        self.tcp.bind(session, h1);
     }
 
     pub fn getSockOptConst(self: *const SessionTable, session: *const TcpSessionEntry) types.SockOpt {

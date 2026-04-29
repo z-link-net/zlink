@@ -88,10 +88,11 @@ pub fn deinitEngine(self: anytype) void {
     for (self.rx_rings) |ring_opt| {
         if (ring_opt) |ring| {
             ring.deinit(self.allocator);
-            self.allocator.destroy(ring);
+            // No longer destroy(ring) as it's part of rx_ring_storage
         }
     }
     self.allocator.free(self.rx_rings);
+    self.allocator.free(self.rx_ring_storage);
     self.allocator.free(self.partial_rx);
     deliver_mod.clearAllQueues(&self.pool, self.conn_rx_queues);
     self.allocator.free(self.conn_rx_queues);

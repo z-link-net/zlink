@@ -54,6 +54,8 @@ pub const TableConfig = struct {
     max_ndp_entries: u32 = 1024,
     /// 最大事件队列长度
     max_events: u32 = engine_helpers.MAX_PENDING_EVENTS,
+    /// UDP 会话空闲超时（纳秒），默认 30s
+    udp_idle_timeout_ns: u64 = 30 * 1000 * 1000 * 1000,
 };
 
 /// 协议计时配置

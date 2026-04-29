@@ -437,6 +437,15 @@ pub const SessionTable = struct {
         return self.findUdpByLocalPortFamily(local_port, .ipv4);
     }
 
+    pub fn findUdpByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+        _ = family;
+        const key = types.PcbKey{ .proto = .udp, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        // Try exact match first
+        if (self.udp.find(key, self.hash_seed)) |s| return s;
+        // Try wildcard match (local port only)
+        return self.findUdpByLocalPortFamily(local_port, .ipv4);
+    }
+
     pub fn getByConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*TcpSessionEntry {
         if (conn.slot == 0 or conn.slot > MAX_SESSIONS) return null;
         const s = &self.tcp.hot[conn.slot - 1];
@@ -567,6 +576,14 @@ pub const SessionTable = struct {
         session.key.remote_port = remote_port;
         const h1 = self.tcp.hashKey(session.key, self.hash_seed);
         self.tcp.bind(session, h1);
+    }
+
+    pub fn closeTcp(self: *SessionTable, slot_idx: u32) void {
+        self.tcp.free(slot_idx);
+    }
+
+    pub fn closeUdp(self: *SessionTable, slot_idx: u32) void {
+        self.udp.free(slot_idx);
     }
 
     pub fn getSockOptConst(self: *const SessionTable, session: *const TcpSessionEntry) types.SockOpt {

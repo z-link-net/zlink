@@ -220,6 +220,8 @@ pub const Engine = struct {
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
+    gc_udp_index: u32 = 0,
+    rx_ring_storage: []spsc_ring_mod.SpscRing,
 
     /// 预触内存页：强制内核在初始化时分配物理页，消除热路径中的 page fault
     /// 每 4096 字节（一页）读写一次，触发 page fault 提前发生
@@ -262,14 +264,17 @@ pub const Engine = struct {
         errdefer allocator.free(rx_rings);
         @memset(rx_rings, null);
 
+        const rx_ring_storage = allocator.alloc(spsc_ring_mod.SpscRing, handle_slots) catch return types.Error.NoMem;
+        errdefer allocator.free(rx_ring_storage);
+
         const partial_rx = allocator.alloc(PartialRxState, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(partial_rx);
         @memset(partial_rx, .{ .pkt = null, .offset = 0 });
 
         // 预触所有大型分配的内存页，将 page fault 从热路径移到初始化阶段
-        // perf 显示运行时 page fault 占 ~22% CPU（clear_page_erms + asm_exc_page_fault）
         prefaultSlice(std.mem.sliceAsBytes(rx_rings));
         prefaultSlice(std.mem.sliceAsBytes(partial_rx));
+        prefaultSlice(std.mem.sliceAsBytes(rx_ring_storage));
 
         var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, ringCapacity(cfg));
         errdefer tx_ring.deinit(allocator);
@@ -299,6 +304,7 @@ pub const Engine = struct {
             .cc = cc,
             .conn_rx_queues = conn_rx_queues,
             .rx_rings = rx_rings,
+            .rx_ring_storage = rx_ring_storage,
             .partial_rx = partial_rx,
             .stats = .{},
             .perf_probe = .{},
@@ -415,31 +421,43 @@ pub const Engine = struct {
         var tcp_ptrs: [64]?*session_table_mod.TcpSessionEntry = undefined;
         var udp_ptrs: [64]?*session_table_mod.UdpSessionEntry = undefined;
         var is_udp: [64]bool = undefined;
+        var l3_offs: [64]u8 = undefined;
 
         // 2. 批量解析与 Session Group 预取阶段 (Stage 2: Batch Parse & Hash Group Prefetch)
         for (frames[0..count], 0..) |pkt, i| {
             const data = pkt.buf_addr + pkt.data_off;
             if (pkt.data_len >= 34) {
-                const eth_type = std.mem.readInt(u16, data[12..14], .big);
+                var eth_type = std.mem.readInt(u16, data[12..14], .big);
+                var l3_off: usize = 14;
+
+                // VLAN 802.1Q support
+                if (eth_type == 0x8100) {
+                    if (pkt.data_len >= 38) {
+                        eth_type = std.mem.readInt(u16, data[16..18], .big);
+                        l3_off = 18;
+                    }
+                }
+
                 if (eth_type == 0x0800) { // IPv4
-                    const proto = data[23];
+                    const ip_data = data[l3_off..];
+                    const proto = ip_data[9];
                     if (proto == 6) { // TCP
-                        if (FastParser.parseTcpIpv4Generic(data, pkt.data_len)) |res| {
+                        if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14))) |res| {
                             metas[i] = res;
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
-                            self.sessions.prefetchByHash(res.meta.flow_hash);
+                            l3_offs[i] = @intCast(l3_off);
+                            tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
                         }
                     } else if (proto == 17) { // UDP
-                        const dst_port = std.mem.readInt(u16, data[36..38], .big);
-                        const hash = self.sessions.listenerHashKey(.udp, 0, dst_port);
-                        metas[i] = .{ .meta = .{ .src_port = 0, .dst_port = dst_port, .seq_num = 0, .ack_num = 0, .window = 0, .flags = 0, .hlen = 0, .payload_len = 0, .flow_hash = hash }, .src_ip = 0, .dst_ip = 0, .peer_mac = [_]u8{0} ** 6 };
+                        const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
+                        const dst_ip = std.mem.readInt(u32, ip_data[16..20], .big);
+                        const src_port = std.mem.readInt(u16, ip_data[20..22], .big);
+                        const dst_port = std.mem.readInt(u16, ip_data[22..24], .big);
                         valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                         is_udp[i] = true;
-                        // 预取监听器组
-                        const l_groups = self.sessions.listener_groups;
-                        const g_idx = (hash / 16) % l_groups.len;
-                        @prefetch(&l_groups[g_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+                        l3_offs[i] = @intCast(l3_off);
+                        udp_ptrs[i] = self.sessions.findUdpByTupleFamily(dst_ip, dst_port, src_ip, src_port, .ipv4);
                     }
                 }
             }
@@ -476,7 +494,8 @@ pub const Engine = struct {
                     const udp_payload_len = if (ip_total_len >= 28) ip_total_len - 28 else 0;
 
                     if (udp_ptrs[j]) |s| {
-                        pkt.data_off += 34 + 8;
+                        s.last_rx_ns = self.last_now_ns;
+                        pkt.data_off += l3_offs[j] + 8;
                         pkt.data_len = udp_payload_len;
                         if (self.ensureRxRing(s.connHandle().slot)) |ring| {
                             if (!ring.push(pkt)) {
@@ -968,6 +987,23 @@ pub const Engine = struct {
 
         self.deadline = result.new_deadline;
         self.reassembly.gc(now_ns, &self.pool);
+
+        // UDP Session GC (Incremental scan)
+        const udp_idle_timeout = self.cfg.tables.udp_idle_timeout_ns;
+        var gc_count: usize = 0;
+        const max_sessions = session_table_mod.MAX_SESSIONS;
+        while (gc_count < 64) : (gc_count += 1) {
+            const idx = self.gc_udp_index;
+            self.gc_udp_index = (self.gc_udp_index + 1) % max_sessions;
+            
+            const session = &self.sessions.udp.hot[idx];
+            if (session.in_use) {
+                if (now_ns > session.last_rx_ns + udp_idle_timeout) {
+                    // Close idle UDP session
+                    self.sessions.closeUdp(idx);
+                }
+            }
+        }
     }
 
     /// 获取下一次需要推进的 deadline
@@ -1252,11 +1288,7 @@ pub const Engine = struct {
     pub fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
         if (slot >= self.rx_rings.len) return types.Error.NotFound;
         if (self.rx_rings[slot]) |ring| return ring;
-        const ring_ptr = self.allocator.create(spsc_ring_mod.SpscRing) catch {
-            self.stats.rx_ring_alloc_failures += 1;
-            return types.Error.NoMem;
-        };
-        errdefer self.allocator.destroy(ring_ptr);
+        const ring_ptr = &self.rx_ring_storage[slot];
         ring_ptr.* = spsc_ring_mod.SpscRing.init(self.allocator, self.cfg.tables.default_ring_capacity) catch |err| {
             self.stats.rx_ring_alloc_failures += 1;
             return err;

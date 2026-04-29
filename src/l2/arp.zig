@@ -58,7 +58,7 @@ pub const ArpEntry = struct {
 
 /// ARP头结构
 /// ARP header structure
-pub const ArpHdr = packed struct {
+pub const ArpHdr = extern struct {
     /// 硬件类型 (1=以太网)
     htype: u16,
     /// 协议类型 (0x0800=IPv4)
@@ -259,6 +259,17 @@ pub const ArpCache = struct {
         return entry;
     }
 
+    /// 挂起报文到 ARP 条目
+    pub fn queuePacket(self: *ArpCache, ip: core.Ipv4Addr, pkt: *mem.PacketBuf) void {
+        if (self.get(ip)) |entry| {
+            if (entry.state != .reachable) {
+                // 简单的单向链表挂起 (最多保留 N 个报文，这里简化为 LIFO)
+                pkt.next = entry.pending_queue;
+                entry.pending_queue = pkt;
+            }
+        }
+    }
+
     /// 添加ARP条目
     pub fn insert(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64) void {
         if (self.findSlot(ip)) |res| {
@@ -346,24 +357,24 @@ pub const ArpCache = struct {
 
 /// 解析ARP头
 /// Parse ARP header from buffer
-pub fn parse(buf: *mem.Buffer) core.Error!ArpHdr {
-    if (buf.len < 28) return core.Error.Invalid;
+pub fn parse(buf: *mem.PacketBuf) core.Error!ArpHdr {
+    if (buf.data_len < 28) return core.Error.Invalid;
 
     const data = mem.slice(buf);
 
-    const htype = std.mem.readInt(u16, data[0..2], .big);
-    const ptype = std.mem.readInt(u16, data[2..4], .big);
+    const htype = std.mem.readInt(u16, data[0..2][0..2], .big);
+    const ptype = std.mem.readInt(u16, data[2..4][0..2], .big);
     const hlen = data[4];
     const plen = data[5];
-    const oper = std.mem.readInt(u16, data[6..8], .big);
+    const oper = std.mem.readInt(u16, data[6..8][0..2], .big);
 
     var sha: core.MacAddr = undefined;
     @memcpy(&sha, data[8..14]);
-    const spa = std.mem.readInt(u32, data[14..18], .big);
+    const spa = std.mem.readInt(u32, data[14..18][0..4], .big);
 
     var tha: core.MacAddr = undefined;
     @memcpy(&tha, data[18..24]);
-    const tpa = std.mem.readInt(u32, data[24..28], .big);
+    const tpa = std.mem.readInt(u32, data[24..28][0..4], .big);
 
     return ArpHdr{
         .htype = htype,
@@ -416,17 +427,21 @@ pub fn writeReply(buf: *mem.Buffer, iface: iface_mod.Iface, target_mac: core.Mac
 }
 
 test "arp header parse" {
+
     const testing = std.testing;
 
     var data: [64]u8 = undefined;
-    var buf = mem.Buffer{
-        .data = &data,
-        .head = 64,
-        .len = 0,
-        .capacity = 64,
+    var buf = mem.PacketBuf{
+        .buf_addr = &data,
+        .data_off = 64,
+        .data_len = 0,
+        .buf_len = 64,
         .owner_core = 0,
         .refcnt = 1,
-        .flags = .{},
+        .ol_flags = 0,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
     };
 
     const iface = iface_mod.Iface{
@@ -438,7 +453,7 @@ test "arp header parse" {
     };
 
     try writeRequest(&buf, iface, 0xC0A80102);
-    try testing.expectEqual(@as(u16, 28), buf.len);
+    try testing.expectEqual(@as(u16, 28), buf.data_len);
 
     const hdr = try parse(&buf);
     try testing.expectEqual(@as(u16, 1), hdr.htype);

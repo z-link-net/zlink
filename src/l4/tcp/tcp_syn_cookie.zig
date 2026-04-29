@@ -51,7 +51,7 @@ pub const SynCookie = struct {
 
 test "syn cookie generate and verify" {
     const testing = std.testing;
-    const cookie = SynCookie.init();
+    const cookie = SynCookie.init([_]u8{0} ** 16);
 
     const now_ns = 100 * std.time.ns_per_s; // 100s
     const src_ip: u32 = 0xC0A80101;

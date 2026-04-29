@@ -176,11 +176,11 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
                         dst_mac = entry.mac;
                     } else {
                         _ = arp_cache.getOrCreateIncomplete(ip, 0);
-                        return types.Error.NotFound;
+                        return types.Error.ArpIncomplete;
                     }
                 } else {
                     _ = arp_cache.getOrCreateIncomplete(ip, 0);
-                    return types.Error.NotFound;
+                    return types.Error.ArpIncomplete;
                 }
             }
         }

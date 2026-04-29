@@ -132,7 +132,7 @@ pub const SliceView = struct {
     pub fn subView(self: SliceView, start: usize, end: usize) SliceView {
         return SliceView{
             .ptr = self.ptr + start,
-            .data_len = end - start,
+            .len = end - start,
         };
     }
 };
@@ -140,8 +140,8 @@ pub const SliceView = struct {
 /// 从缓冲区创建零拷贝视图
 pub fn viewFromBuffer(buf: *const mem.Buffer) SliceView {
     return SliceView{
-        .ptr = buf.data.ptr + buf.data_off,
-        .data_len = buf.data_len,
+        .ptr = buf.buf_addr + buf.data_off,
+        .len = buf.data_len,
     };
 }
 
@@ -253,7 +253,7 @@ pub const BatchPipeline = struct {
 
 /// 预取数据到缓存
 pub fn prefetch(buf: *const mem.Buffer) void {
-    const ptr = buf.data.ptr + buf.data_off;
+    const ptr = buf.buf_addr + buf.data_off;
     std.mem.doNotOptimizeAway(ptr[0]);
 }
 

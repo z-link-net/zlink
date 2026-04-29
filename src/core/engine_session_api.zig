@@ -328,6 +328,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     if (!self.tx_ring.push(hdr_buf)) {
         self.stats.tx_dropped_queue_full += 1;
+        self.pool.free(hdr_buf);
         return types.Error.NoMem;
     }
 
@@ -420,7 +421,10 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
 }
 
 pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
-    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    const session = self.sessions.getByUdpConnHandle(conn) orelse {
+        std.debug.print("sendTo: conn handle {any} not found (max_sessions={d})\n", .{conn, 65536});
+        return types.Error.NotFound;
+    };
     if (session.key.proto != .udp) return types.Error.NotSupported;
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
@@ -656,6 +660,7 @@ pub fn sessionL4Proto(session: anytype) EventL4Proto {
     return switch (session.key.proto) {
         .tcp => .tcp,
         .udp => .udp,
+        else => unreachable,
     };
 }
 

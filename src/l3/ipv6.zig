@@ -102,9 +102,9 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
     if (data.len < IPV6_HDR_SIZE) return core.Error.Invalid;
 
     // 手动从网络序字节流中读取各字段
-    const ver_tc_flow0 = std.mem.readInt(u16, data[0..2], .big);
-    const flow_label = std.mem.readInt(u16, data[2..4], .big);
-    const payload_len = std.mem.readInt(u16, data[4..6], .big);
+    const ver_tc_flow0 = std.mem.readInt(u16, data[0..2][0..2], .big);
+    const flow_label = std.mem.readInt(u16, data[2..4][0..2], .big);
+    const payload_len = std.mem.readInt(u16, data[4..6][0..2], .big);
     const next_header = data[6];
     const hop_limit = data[7];
 
@@ -139,9 +139,9 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv6Hdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, IPV6_HDR_SIZE);
 
     // 手动将本地字节序字段写入网络序缓冲区
-    std.mem.writeInt(u16, hdr_space[0..2], hdr.ver_tc_flow0, .big);
-    std.mem.writeInt(u16, hdr_space[2..4], hdr.flow_label, .big);
-    std.mem.writeInt(u16, hdr_space[4..6], hdr.payload_len, .big);
+    std.mem.writeInt(u16, hdr_space[0..2][0..2], hdr.ver_tc_flow0, .big);
+    std.mem.writeInt(u16, hdr_space[2..4][0..2], hdr.flow_label, .big);
+    std.mem.writeInt(u16, hdr_space[4..6][0..2], hdr.payload_len, .big);
     hdr_space[6] = hdr.next_header;
     hdr_space[7] = hdr.hop_limit;
     @memcpy(hdr_space[8..24], &hdr.src);
@@ -367,7 +367,7 @@ test "ipv6 parse checks minimal limits and structural faults" {
     };
 
     // EdgeCase 1: Insufficient buffer len
-    try mem.prepend(&buf, IPV6_HDR_SIZE - 1);
+    _ = try mem.prepend(&buf, IPV6_HDR_SIZE - 1);
     try testing.expectError(core.Error.Invalid, parse(&buf));
 
     // Reset buffer

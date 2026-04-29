@@ -742,6 +742,7 @@ pub fn handleTcpRx(
     peer_mac: types.MacAddr,
     buf: *buffer_mod.PacketBuf,
     meta: ?TcpParsedMeta,
+    provided_session: ?*session_table_mod.Session,
 ) types.Error!void {
     const debug_mode = self.cfg.debug_mode;
     const packet_headroom = helpers.packetHeadroom(self.cfg);
@@ -754,18 +755,20 @@ pub fn handleTcpRx(
     };
 
     var tcp: tcp_mod.TcpView = undefined;
-    var fast_session: ?*session_table_mod.Session = null;
+    var fast_session: ?*session_table_mod.Session = provided_session;
 
     if (meta) |m| {
         // Fast path candidate from Engine
-        if (m.flow_hash == self.perf_probe.last_flow_hash) {
-            fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
-        } else if (family == .ipv4) {
-            if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |session| {
-                if (session.tcp_state == .established) {
-                    fast_session = session;
-                    self.perf_probe.last_flow_hash = m.flow_hash;
-                    self.perf_probe.last_conn_handle = session.connHandle();
+        if (fast_session == null) {
+            if (m.flow_hash == self.perf_probe.last_flow_hash) {
+                fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
+            } else if (family == .ipv4) {
+                if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
+                    if (s.tcp_state == .established) {
+                        fast_session = s;
+                        self.perf_probe.last_flow_hash = m.flow_hash;
+                        self.perf_probe.last_conn_handle = s.connHandle();
+                    }
                 }
             }
         }

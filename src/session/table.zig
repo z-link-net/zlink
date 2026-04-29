@@ -292,7 +292,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         pub fn bind(self: *Self, session: *THot, h1: u32) void {
             const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
-            const slot_idx = session.slot_index - 1;
+            const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
 
             // 优先尝试 Level 1
             const g1_idx = (h1 / 8) % self.level1_groups.len;
@@ -402,7 +402,8 @@ pub const SessionTable = struct {
     }
 
     pub fn getUdpCtrl(self: *SessionTable, session: *UdpSessionEntry) *UdpSession {
-        return &self.udp.cold[session.slot_index - 1];
+        const idx = session.slot_index - MAX_SESSIONS - 1;
+        return &self.udp.cold[idx];
     }
 
     pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {

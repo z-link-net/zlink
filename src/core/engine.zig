@@ -492,7 +492,7 @@ pub const Engine = struct {
                     }
                 } else {
                     const m = &metas[j];
-                    tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta) catch |err| {
+                    tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j]) catch |err| {
                         self.pool.free(pkt);
                         return err;
                     };
@@ -643,7 +643,7 @@ pub const Engine = struct {
         if (l2_buf.data_len >= 64) {
             if (FastParser.parseTcpIpv4AVX512(data_ptr)) |res| {
                 const l3_t0 = self.probeNow(debug_mode);
-                tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta) catch |err| {
+                tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
@@ -699,7 +699,7 @@ pub const Engine = struct {
                                 .flow_hash = flow_hash,
                             };
 
-                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta) catch |err| {
+                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, null) catch |err| {
                                 self.pool.free(l2_buf);
                                 return err;
                             };
@@ -770,7 +770,7 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = self.probeNow(debug_mode);
                         defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null) catch |err| {
+                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
                             return err;
@@ -811,7 +811,7 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = self.probeNow(debug_mode);
                         defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null) catch |err| {
+                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
                             return err;
@@ -1201,8 +1201,8 @@ pub const Engine = struct {
         }
     }
 
-    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf, meta: ?tcp_impl.TcpParsedMeta) types.Error!void {
-        return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf, meta);
+    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf, meta: ?tcp_impl.TcpParsedMeta, session: ?*session_table_mod.TcpSessionEntry) types.Error!void {
+        return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf, meta, session);
     }
 
     fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr, peer_mac: types.MacAddr) types.Error!void {

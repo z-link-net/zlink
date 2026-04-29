@@ -343,7 +343,7 @@ pub fn enqueueTemplatedAck(
 
     // 模板有效才走快速路径
     if (tcp_ctrl.ack_template_valid and l3_proto == .ipv4) {
-        const pkt = self.pool.alloc(0, 0) catch return;
+        const pkt = self.pool.allocFast() catch return;
         const headroom = tcp_ctrl.ack_template_headroom;
         if (headroom >= 54) {
             pkt.data_off = headroom - 54;

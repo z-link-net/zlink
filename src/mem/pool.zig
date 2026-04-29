@@ -100,6 +100,19 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             return &slot.meta;
         }
 
+        pub fn allocFast(self: *Self) core.Error!*buffer.Buffer {
+            const idx = self.free_head orelse return core.Error.NoMem;
+
+            const slot = &self.buffers[idx];
+            self.free_head = slot.next_free;
+            self.allocated_count += 1;
+
+            slot.meta.refcnt = 1;
+            slot.meta.free_cb = null;
+
+            return &slot.meta;
+        }
+
         pub fn free(self: *Self, buf: *buffer.Buffer) void {
             const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
             const offset = @intFromPtr(slot_ptr) - @intFromPtr(self.buffers.ptr);
@@ -184,6 +197,14 @@ pub const Pool = struct {
         if (needed <= BUFFER_SIZE_2048) {
             return self.slab_2048.alloc(owner);
         }
+
+        return core.Error.NoMem;
+    }
+
+    pub fn allocFast(self: *Pool) core.Error!*buffer.Buffer {
+        if (self.slab_256.allocFast()) |buf| {
+            return buf;
+        } else |_| {}
 
         return core.Error.NoMem;
     }

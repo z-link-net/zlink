@@ -96,6 +96,23 @@ pub const Config = struct {
     enable_stats: bool = true,
     /// 启用调试模式
     debug_mode: bool = false,
+    /// 硬件卸载配置
+    offload: OffloadConfig = .{},
+};
+
+/// 硬件卸载配置
+/// Hardware offloading configuration
+pub const OffloadConfig = struct {
+    /// 开启 RX 校验和检查卸载
+    rx_checksum: bool = true,
+    /// 开启 TX IP 校验和计算卸载
+    tx_ip_checksum: bool = true,
+    /// 开启 TX TCP 校验和计算卸载
+    tx_tcp_checksum: bool = true,
+    /// 开启 TX UDP 校验和计算卸载
+    tx_udp_checksum: bool = true,
+    /// 开启 TSO (TCP Segmentation Offload)
+    tx_tso: bool = false,
 };
 
 /// TCP 乱序重组模式

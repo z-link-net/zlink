@@ -73,7 +73,11 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
     const l4_len: u16 = switch (meta.l4_proto orelse return types.Error.NotSupported) {
         .udp => blk: {
             const udp_len = udp_mod.UDP_HDR_SIZE + meta.payload_len;
-            const checksum: u16 = if ((meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0) 0 else switch (meta.l3_proto) {
+            const use_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_UDP_CSUM) != 0 or 
+                              (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
+                              cfg.offload.tx_udp_checksum;
+            
+            const checksum: u16 = if (use_offload) 0 else switch (meta.l3_proto) {
                 .ipv4 => blk2: {
                     const pseudo_payload = buffer_mod.sliceConst(&buf);
                     break :blk2 udp_mod.checksumIpv4(
@@ -91,6 +95,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
                 },
                 .arp => 0,
             };
+            if (use_offload) buf.ol_flags |= buffer_mod.OL_TX_UDP_CSUM;
+
             try udp_mod.write(&buf, .{
                 .src_port = meta.src_port,
                 .dst_port = meta.dst_port,
@@ -100,6 +106,12 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
             break :blk udp_mod.UDP_HDR_SIZE;
         },
         .tcp => blk: {
+            const use_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_TCP_CSUM) != 0 or
+                              (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
+                              cfg.offload.tx_tcp_checksum;
+            
+            if (use_offload) buf.ol_flags |= buffer_mod.OL_TX_TCP_CSUM;
+            
             try tcp_mod.write(&buf, .{
                 .src_port = meta.src_port,
                 .dst_port = meta.dst_port,
@@ -123,6 +135,10 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
                 .tcp => @intFromEnum(types.Proto.tcp),
                 .icmpv6 => return types.Error.NotSupported,
             };
+            const use_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_IP_CSUM) != 0 or
+                              cfg.offload.tx_ip_checksum;
+            if (use_offload) buf.ol_flags |= buffer_mod.OL_TX_IP_CSUM;
+
             try ipv4_mod.write(&buf, ipv4_mod.buildHeader(
                 cfg.iface.ip,
                 meta.dst_ip orelse 0,

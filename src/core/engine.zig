@@ -441,6 +441,19 @@ pub const Engine = struct {
                 if (eth_type == 0x0800) { // IPv4
                     const ip_data = data[l3_off..];
                     const proto = ip_data[9];
+
+                    // IPv4 校验和验证
+                    if (!self.cfg.offload.rx_checksum or (pkt.ol_flags & buffer_mod.OL_RX_CSUM_OK) == 0) {
+                        const saved_off = pkt.data_off;
+                        pkt.data_off = @intCast(l3_off);
+                        const cs_ok = ipv4_mod.verifyChecksum(pkt);
+                        pkt.data_off = saved_off;
+                        if (!cs_ok) {
+                            self.stats.rx_dropped_invalid_frame += 1;
+                            continue;
+                        }
+                    }
+
                     if (proto == 6) { // TCP
                         if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14))) |res| {
                             metas[i] = res;

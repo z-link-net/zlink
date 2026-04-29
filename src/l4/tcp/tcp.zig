@@ -286,6 +286,17 @@ pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, p
     return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_TCP, src_ip, dst_ip, length, payload);
 }
 
+/// 验证 TCP 校验和 (IPv4)
+pub fn verifyChecksumIpv4(buf: *mem.Buffer, src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr) bool {
+    // 如果硬件已校验成功，直接返回 true
+    if ((buf.ol_flags & mem.OL_RX_CSUM_OK) != 0) return true;
+
+    _ = parse(buf) catch return false;
+    const payload = mem.slice(buf);
+    const computed = checksumIpv4(src_ip, dst_ip, @intCast(payload.len), payload);
+    return computed == 0;
+}
+
 test "tcp parse and write" {
     const testing = std.testing;
 

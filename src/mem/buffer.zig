@@ -119,6 +119,9 @@ pub const PacketBuf = extern struct {
 pub const OL_RX_CSUM_OK: u64 = 1 << 0;
 pub const OL_TX_CSUM: u64 = 1 << 1;
 pub const OL_TX_TSO: u64 = 1 << 2;
+pub const OL_TX_IP_CSUM: u64 = 1 << 3;
+pub const OL_TX_TCP_CSUM: u64 = 1 << 4;
+pub const OL_TX_UDP_CSUM: u64 = 1 << 5;
 
 pub const OL_META_TCP_PAYLOAD_LEN_SHIFT: u6 = 16;
 pub const OL_META_TCP_PAYLOAD_LEN_MASK: u64 = @as(u64, 0xFFFF) << OL_META_TCP_PAYLOAD_LEN_SHIFT;

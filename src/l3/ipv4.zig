@@ -188,15 +188,17 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv4Hdr) core.Error!void {
     std.mem.writeInt(u16, hdr_space[6..8], hdr.flags_frag, .big);
     hdr_space[8] = hdr.ttl;
     hdr_space[9] = hdr.proto;
-    // 先置零校验和字段，再计算
+    // 先置零校验和字段
     hdr_space[10] = 0;
     hdr_space[11] = 0;
     std.mem.writeInt(u32, hdr_space[12..16], hdr.src, .big);
     std.mem.writeInt(u32, hdr_space[16..20], hdr.dst, .big);
 
-    // 计算校验和（直接在输出缓冲区上计算）
-    const cs = computeChecksumBytes(hdr_space[0..IPV4_HDR_MIN_SIZE]);
-    std.mem.writeInt(u16, hdr_space[10..12], cs, .big);
+    // 计算校验和（直接在输出缓冲区上计算），除非开启了硬件卸载
+    if ((buf.ol_flags & mem.OL_TX_IP_CSUM) == 0) {
+        const cs = computeChecksumBytes(hdr_space[0..IPV4_HDR_MIN_SIZE]);
+        std.mem.writeInt(u16, hdr_space[10..12], cs, .big);
+    }
 }
 
 /// 计算IP头校验和（从网络字节序字节切片）
@@ -229,6 +231,9 @@ pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
 /// 参数 buf: 缓冲区指针
 /// 返回: 校验和是否正确
 pub fn verifyChecksum(buf: *mem.Buffer) bool {
+    // 如果硬件已校验成功，直接返回 true
+    if ((buf.ol_flags & mem.OL_RX_CSUM_OK) != 0) return true;
+
     if (buf.data_len < IPV4_HDR_MIN_SIZE) return false;
 
     const data = mem.slice(buf);

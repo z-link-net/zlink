@@ -42,7 +42,7 @@ pub const EventL4Proto = event_mod.EventL4Proto;
 /// - 使用 prepend 风格缓冲区（head 从末尾开始）构建帧
 /// - 构建完毕后 copyForwards 到 out[0..]，保证调用方可用 out[0..written]
 /// - UDP 校验和已实现（IPv4/IPv6）
-pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: config_mod.Config, arp_cache: *arp_mod.ArpCache) types.Error!usize {
+pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg: config_mod.Config, arp_cache: *arp_mod.ArpCache) types.Error!usize {
     if (out.len < meta.frame_len) return types.Error.NoMem;
 
     // ── L2 MAC 解析（优先使用 meta.dst_mac，跳过 ARP 查找）────────────────
@@ -139,16 +139,20 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
                                 (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
                                 cfg.offload.tx_udp_checksum;
             const checksum: u16 = if (use_offload) 0 else switch (meta.l3_proto) {
-                .ipv4 => udp_mod.checksumIpv4(
-                    cfg.iface.ip,
-                    meta.dst_ip orelse 0,
-                    udp_len,
-                    payload_data[0..meta.payload_len],
-                ),
+                .ipv4 => blk: {
+                    const p = if (payload_data) |d| d else out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len];
+                    break :blk udp_mod.checksumIpv4(
+                        cfg.iface.ip,
+                        meta.dst_ip orelse 0,
+                        udp_len,
+                        p,
+                    );
+                },
                 .ipv6 => blk: {
                     const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
                     const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
-                    break :blk udp_mod.checksumIpv6(src6, dst6, udp_len, payload_data[0..meta.payload_len]);
+                    const p = if (payload_data) |d| d else out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len];
+                    break :blk udp_mod.checksumIpv6(src6, dst6, udp_len, p);
                 },
                 .arp => 0,
             };
@@ -180,7 +184,9 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: []const u8, cfg: 
 
     // payload
     if (meta.payload_len > 0) {
-        @memcpy(out[off .. off + meta.payload_len], payload_data[0..meta.payload_len]);
+        if (payload_data) |p| {
+            @memcpy(out[off .. off + meta.payload_len], p[0..meta.payload_len]);
+        }
         off += meta.payload_len;
     }
 

@@ -18,8 +18,9 @@ pub const RouteTable = struct {
     // dir24 存储的是直接下一跳索引，或者指向 dir8 的偏移量
     // 最高位 = 0: 表示直接命中，低 31 位是下一跳索引
     // 最高位 = 1: 表示掩码 > 24，低 31 位是 dir8_table 的索引基址
-    dir24: []u32,
+    dir24: ?[]u32,
     dir8: std.ArrayList(u32),
+    default_route_idx: u32 = 0,
 
     entries: std.ArrayList(RouteEntry),
 
@@ -28,8 +29,7 @@ pub const RouteTable = struct {
         errdefer allocator.destroy(rt);
 
         rt.allocator = allocator;
-        rt.dir24 = try allocator.alloc(u32, 1 << 24);
-        @memset(rt.dir24, 0); // 0 means drop / no route
+        rt.dir24 = null;
 
         rt.dir8 = try std.ArrayList(u32).initCapacity(allocator, 0);
         rt.entries = try std.ArrayList(RouteEntry).initCapacity(allocator, 0);
@@ -47,10 +47,23 @@ pub const RouteTable = struct {
     }
 
     pub fn deinit(self: *RouteTable) void {
-        self.allocator.free(self.dir24);
+        if (self.dir24) |dir24| self.allocator.free(dir24);
         self.dir8.deinit(self.allocator);
         self.entries.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn ensureDir24(self: *RouteTable) ![]u32 {
+        if (self.dir24 == null) {
+            const dir24 = try self.allocator.alloc(u32, 1 << 24);
+            if (self.default_route_idx == 0) {
+                @memset(dir24, 0);
+            } else {
+                @memset(dir24, self.default_route_idx);
+            }
+            self.dir24 = dir24;
+        }
+        return self.dir24.?;
     }
 
     pub fn addRoute(self: *RouteTable, prefix: core.Ipv4Addr, mask_len: u8, gateway: core.Ipv4Addr, iface_idx: u32, metric: u32) !void {
@@ -65,6 +78,13 @@ pub const RouteTable = struct {
             .metric = metric,
         });
 
+        if (mask_len == 0) {
+            self.default_route_idx = entry_idx;
+            if (self.dir24 == null) return;
+        } else {
+            _ = try self.ensureDir24();
+        }
+
         // 增量热更新 (RCU 风格)
         // 避免了每次添加路由时对 16MB 的 dir24 数组进行全量 memset 和重新遍历
         try self.incrementalUpdate(entry_idx);
@@ -72,13 +92,14 @@ pub const RouteTable = struct {
 
     /// 增量更新路由表
     fn incrementalUpdate(self: *RouteTable, entry_idx: u32) !void {
+        const dir24 = self.dir24 orelse return;
         const entry = self.entries.items[entry_idx];
 
         if (entry.mask_len == 0) {
             // 默认路由
             var idx24: u32 = 0;
             while (idx24 < (1 << 24)) : (idx24 += 1) {
-                const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+                const val = @atomicLoad(u32, &dir24[idx24], .acquire);
 
                 if ((val & 0x8000_0000) != 0) {
                     const dir8_base = val & 0x7FFF_FFFF;
@@ -94,7 +115,7 @@ pub const RouteTable = struct {
                     const old_idx = val;
                     const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
                     if (entry.mask_len >= old_mask_len) {
-                        @atomicStore(u32, &self.dir24[idx24], entry_idx, .release);
+                        @atomicStore(u32, &dir24[idx24], entry_idx, .release);
                     }
                 }
             }
@@ -106,7 +127,7 @@ pub const RouteTable = struct {
             var i: u32 = 0;
             while (i < count) : (i += 1) {
                 const idx24 = (base << @as(u5, @intCast(24 - entry.mask_len))) + i;
-                const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+                const val = @atomicLoad(u32, &dir24[idx24], .acquire);
 
                 if ((val & 0x8000_0000) != 0) {
                     // 已经被细化到 dir8，遍历 dir8 块进行增量覆盖
@@ -123,7 +144,7 @@ pub const RouteTable = struct {
                     const old_idx = val;
                     const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
                     if (entry.mask_len >= old_mask_len) {
-                        @atomicStore(u32, &self.dir24[idx24], entry_idx, .release);
+                        @atomicStore(u32, &dir24[idx24], entry_idx, .release);
                     }
                 }
             }
@@ -131,7 +152,7 @@ pub const RouteTable = struct {
             // mask_len > 24
             const idx24 = entry.prefix >> 8;
             var dir8_base: u32 = 0;
-            const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+            const val = @atomicLoad(u32, &dir24[idx24], .acquire);
 
             if ((val & 0x8000_0000) == 0) {
                 // 需要分配一个新的 dir8 块
@@ -139,7 +160,7 @@ pub const RouteTable = struct {
                 dir8_base = @as(u32, @intCast(self.dir8.items.len));
                 try self.dir8.appendNTimes(self.allocator, old_idx, 256);
                 // 发布新的 dir8 块指针
-                @atomicStore(u32, &self.dir24[idx24], 0x8000_0000 | dir8_base, .release);
+                @atomicStore(u32, &dir24[idx24], 0x8000_0000 | dir8_base, .release);
             } else {
                 dir8_base = val & 0x7FFF_FFFF;
             }
@@ -162,7 +183,12 @@ pub const RouteTable = struct {
 
     /// 全量重建路由表结构 (保留用于垃圾回收或碎片整理)
     fn rebuild(self: *RouteTable) !void {
-        @memset(self.dir24, 0);
+        const dir24 = self.dir24 orelse return;
+        if (self.default_route_idx == 0) {
+            @memset(dir24, 0);
+        } else {
+            @memset(dir24, self.default_route_idx);
+        }
         self.dir8.clearRetainingCapacity();
 
         // 按 mask_len 从小到大排序 (短前缀先插入，长前缀后插入会覆盖)
@@ -193,8 +219,8 @@ pub const RouteTable = struct {
                 while (i < count) : (i += 1) {
                     const idx24 = (base << @as(u5, @intCast(24 - entry.mask_len))) + i;
                     // 如果该槽位已经被更长的前缀转换成了 dir8 (最高位为1)，则只更新 dir8 中的条目
-                    if ((self.dir24[idx24] & 0x8000_0000) != 0) {
-                        const dir8_base = self.dir24[idx24] & 0x7FFF_FFFF;
+                    if ((dir24[idx24] & 0x8000_0000) != 0) {
+                        const dir8_base = dir24[idx24] & 0x7FFF_FFFF;
                         var j: u32 = 0;
                         while (j < 256) : (j += 1) {
                             if (self.dir8.items[dir8_base + j] == 0) {
@@ -202,7 +228,7 @@ pub const RouteTable = struct {
                             }
                         }
                     } else {
-                        self.dir24[idx24] = entry_idx;
+                        dir24[idx24] = entry_idx;
                     }
                 }
             } else {
@@ -210,14 +236,14 @@ pub const RouteTable = struct {
                 const idx24 = entry.prefix >> 8;
                 var dir8_base: u32 = 0;
 
-                if ((self.dir24[idx24] & 0x8000_0000) == 0) {
+                if ((dir24[idx24] & 0x8000_0000) == 0) {
                     // 需要分配一个 dir8 块
-                    const old_entry = self.dir24[idx24];
+                    const old_entry = dir24[idx24];
                     dir8_base = @as(u32, @intCast(self.dir8.items.len));
                     try self.dir8.appendNTimes(old_entry, 256);
-                    self.dir24[idx24] = 0x8000_0000 | dir8_base;
+                    dir24[idx24] = 0x8000_0000 | dir8_base;
                 } else {
-                    dir8_base = self.dir24[idx24] & 0x7FFF_FFFF;
+                    dir8_base = dir24[idx24] & 0x7FFF_FFFF;
                 }
 
                 const shift = 32 - entry.mask_len;
@@ -235,8 +261,12 @@ pub const RouteTable = struct {
 
     /// O(1) 最长前缀匹配
     pub fn lookup(self: *const RouteTable, ip: core.Ipv4Addr) ?*const RouteEntry {
+        const dir24 = self.dir24 orelse {
+            if (self.default_route_idx == 0) return null;
+            return &self.entries.items[self.default_route_idx];
+        };
         const idx24 = ip >> 8;
-        const val = @atomicLoad(u32, &self.dir24[idx24], .acquire);
+        const val = @atomicLoad(u32, &dir24[idx24], .acquire);
 
         var entry_idx: u32 = 0;
         if ((val & 0x8000_0000) != 0) {

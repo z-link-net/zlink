@@ -56,6 +56,9 @@ pub const TableConfig = struct {
     max_events: u32 = engine_helpers.MAX_PENDING_EVENTS,
     /// UDP 会话空闲超时（纳秒），默认 30s
     udp_idle_timeout_ns: u64 = 30 * 1000 * 1000 * 1000,
+    /// 定时器容量（必须是 2 的幂次，默认 4096 减少冷启动页故障）
+    /// 对于高连接数场景可调大到 16384 或 65536
+    timer_capacity: u32 = 4096,
 };
 
 /// 协议计时配置
@@ -96,6 +99,8 @@ pub const Config = struct {
     enable_stats: bool = true,
     /// 启用调试模式
     debug_mode: bool = false,
+    /// 单线程模式：如果为 true，则 Engine 和 App 在同一线程，内部 SpscRing 将移除原子操作
+    single_threaded: bool = true,
     /// 硬件卸载配置
     offload: OffloadConfig = .{},
 };

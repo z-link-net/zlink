@@ -1,0 +1,203 @@
+/// Warm Benchmark - 隔离 init/deinit 噪音的稳态吞吐量测试
+///
+/// 与 benchmark_tcp/udp.zig 的区别：
+/// 1. 先初始化引擎 + 建连 + 预热（触发 page fault）
+/// 2. 再重新计时，测量纯协议逻辑吞吐量
+/// 3. 消除 alloc_anon_folio / clear_page_erms / munmap 对 perf 样本的干扰
+const std = @import("std");
+const zlink = @import("zlink");
+const engine_mod = zlink.engine;
+const config_mod = zlink.config;
+const buffer_mod = zlink.buffer;
+const tcp_rtx = zlink.tcp_rtx;
+
+fn getTimeNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn drainTx(engine: *engine_mod.Engine) void {
+    var out: [128]*buffer_mod.PacketBuf = undefined;
+    while (true) {
+        const n = engine.flushTx(&out);
+        if (n == 0) break;
+        for (out[0..n]) |pkt| engine.pool.free(pkt);
+    }
+}
+
+fn drainEvents(engine: *engine_mod.Engine) void {
+    while (engine.pollEvent()) |ev| {
+        if (ev.typ == .recv_ready) {
+            if (ev.conn) |conn| {
+                while (true) {
+                    const pkt = engine.recvPacket(conn) catch break;
+                    engine.releaseRxPacket(pkt);
+                }
+            }
+        }
+    }
+}
+
+fn buildUdpFrame() [64]u8 {
+    var frame: [64]u8 = [_]u8{0} ** 64;
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    frame[14] = 0x45;
+    frame[23] = 17;
+    std.mem.writeInt(u16, frame[16..18], 40, .big);
+    std.mem.writeInt(u32, frame[26..30], 0x01010101, .big);
+    std.mem.writeInt(u32, frame[30..34], 0x7f000001, .big);
+    std.mem.writeInt(u16, frame[34..36], 12345, .big);
+    std.mem.writeInt(u16, frame[36..38], 53, .big);
+    std.mem.writeInt(u16, frame[38..40], 20, .big);
+    return frame;
+}
+
+const WARMUP_ITERS = 10_000;
+const BENCH_ITERS = 500_000;
+const BATCH = 64;
+
+test "warm_tcp_tx" {
+    const allocator = std.heap.page_allocator;
+    std.debug.print("\n--- ZLink Warm TCP TX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
+
+    const remote_ip: u32 = 0x01010101;
+    const fake_mac = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    const payload = "benchmark";
+
+    const cfg = config_mod.defaultConfig();
+    var engine = try engine_mod.Engine.init(allocator, cfg);
+    defer engine.deinit();
+
+    engine.arp_cache.insert(remote_ip, fake_mac, 0);
+    const handle = try engine.connect(remote_ip, 80);
+
+    const session = engine.sessions.getByConnHandle(handle).?;
+    session.tcp_state = .established;
+    const tcp_ctrl = engine.sessions.getTcpCtrl(session);
+    tcp_ctrl.snd_wnd = 1 << 30;
+    tcp_ctrl.rcv_wnd = 65535;
+    tcp_ctrl.dst_mac = fake_mac;
+    drainTx(&engine);
+    drainEvents(&engine);
+
+    // ── 预热阶段：触发 page fault，填充 TLB 和 L1/L2 缓存 ──
+    var wi: usize = 0;
+    while (wi < WARMUP_ITERS) : (wi += 1) {
+        _ = try engine.send(handle, payload);
+        if (wi % BATCH == BATCH - 1) {
+            _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+            drainTx(&engine);
+            drainEvents(&engine);
+        }
+    }
+    _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+    drainTx(&engine);
+    drainEvents(&engine);
+
+    // ── 计时阶段：仅测量纯协议逻辑 ──
+    const batch_iters = BENCH_ITERS / BATCH;
+    const start = getTimeNs();
+    for (0..batch_iters) |_| {
+        for (0..BATCH) |_| {
+            _ = try engine.send(handle, payload);
+        }
+        _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+        drainTx(&engine);
+        drainEvents(&engine);
+    }
+    const elapsed_ns = getTimeNs() - start;
+
+    const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    const frame_bytes: u64 = payload.len + 14 + 20 + 20;
+    const gbps = (@as(f64, @floatFromInt(BENCH_ITERS * frame_bytes)) * 8.0) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
+    std.debug.print("TCP TX [Warm, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)\n", .{ BATCH, mpps, gbps, payload.len, frame_bytes });
+}
+
+test "warm_udp_rx" {
+    const allocator = std.heap.page_allocator;
+    std.debug.print("\n--- ZLink Warm UDP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
+
+    const cfg = config_mod.defaultConfig();
+    var engine = try engine_mod.Engine.init(allocator, cfg);
+    defer engine.deinit();
+    _ = try engine.openUdp(53);
+
+    const frame = buildUdpFrame();
+
+    // 预热：填充 pool/session/ring
+    var wi: usize = 0;
+    while (wi < WARMUP_ITERS) : (wi += 1) {
+        var batch: [BATCH]*buffer_mod.PacketBuf = undefined;
+        for (0..BATCH) |k| {
+            const buf = try engine.pool.alloc(0, @intCast(frame.len));
+            @memcpy(buf.buf_addr[0..frame.len], &frame);
+            buf.data_len = @intCast(frame.len);
+            batch[k] = buf;
+        }
+        engine.ingestBatch(&batch, 0);
+        drainEvents(&engine);
+        wi += BATCH - 1;
+    }
+
+    const batch_iters = BENCH_ITERS / BATCH;
+    const start = getTimeNs();
+    for (0..batch_iters) |_| {
+        var batch: [BATCH]*buffer_mod.PacketBuf = undefined;
+        for (0..BATCH) |k| {
+            const buf = try engine.pool.alloc(0, @intCast(frame.len));
+            @memcpy(buf.buf_addr[0..frame.len], &frame);
+            buf.data_len = @intCast(frame.len);
+            batch[k] = buf;
+        }
+        engine.ingestBatch(&batch, 0);
+        drainEvents(&engine);
+    }
+    const elapsed_ns = getTimeNs() - start;
+
+    const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    std.debug.print("UDP RX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
+}
+
+test "warm_udp_tx" {
+    const allocator = std.heap.page_allocator;
+    std.debug.print("\n--- ZLink Warm UDP TX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
+
+    const remote_ip: u32 = 0x01010101;
+    const fake_mac = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+
+    const cfg = config_mod.defaultConfig();
+    var engine = try engine_mod.Engine.init(allocator, cfg);
+    defer engine.deinit();
+    const handle = try engine.openUdp(12345);
+    engine.arp_cache.insert(remote_ip, fake_mac, 0);
+
+    const payload = "benchmark";
+
+    // 预热
+    var wi: usize = 0;
+    while (wi < WARMUP_ITERS) : (wi += 1) {
+        _ = engine.sendTo(handle, remote_ip, 12345, payload) catch {};
+        if (wi % BATCH == BATCH - 1) {
+            drainTx(&engine);
+            drainEvents(&engine);
+        }
+    }
+    drainTx(&engine);
+    drainEvents(&engine);
+
+    const batch_iters = BENCH_ITERS / BATCH;
+    const start = getTimeNs();
+    for (0..batch_iters) |_| {
+        for (0..BATCH) |_| {
+            _ = engine.sendTo(handle, remote_ip, 12345, payload) catch {};
+        }
+        drainTx(&engine);
+        drainEvents(&engine);
+    }
+    const elapsed_ns = getTimeNs() - start;
+
+    const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    std.debug.print("UDP TX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
+}

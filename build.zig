@@ -165,4 +165,23 @@ pub fn build(b: *std.Build) void {
     bench_udp_cmd.setCwd(b.path("."));
     const bench_udp_step = b.step("bench-udp", "Run UDP throughput benchmark (ReleaseFast)");
     bench_udp_step.dependOn(&bench_udp_cmd.step);
+
+    // Warm benchmark (isolates init/deinit from measurement)
+    const bench_warm_cmd = b.addSystemCommand(&[_][]const u8{
+        b.graph.zig_exe,
+        "test",
+        "-O",
+        "ReleaseFast",
+        "--dep",
+        "zlink",
+        "-Mroot=benchmark_warm.zig",
+        "-Mzlink=src/lib.zig",
+    });
+    bench_warm_cmd.stdio = .inherit;
+    bench_warm_cmd.setCwd(b.path("."));
+    if (b.args) |args| {
+        bench_warm_cmd.addArgs(args);
+    }
+    const bench_warm_step = b.step("bench-warm", "Run warm benchmark (pre-heated, isolates pure protocol throughput)");
+    bench_warm_step.dependOn(&bench_warm_cmd.step);
 }

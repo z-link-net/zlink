@@ -187,6 +187,8 @@ pub const PacketView = struct {
 };
 
 const MAX_PENDING_EVENTS = 32768;
+const RECV_READY_EVENT_IDX_INVALID = std.math.maxInt(u32);
+const SEND_READY_EVENT_IDX_INVALID = std.math.maxInt(u32);
 /// 协议核心引擎
 /// Protocol core engine
 pub const Engine = struct {
@@ -213,6 +215,8 @@ pub const Engine = struct {
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
     pending_event_count: usize = 0,
+    recv_ready_event_idx: []u32,
+    send_ready_event_idx: []u32,
     pending_tx: ?TxFrameMeta = null,
     pending_tx_data: [1500]u8 = undefined,
     tx_ring: spsc_ring_mod.SpscRing,
@@ -249,7 +253,7 @@ pub const Engine = struct {
         errdefer sessions.deinit();
         sessions.setLookupStatsEnabled(cfg.debug_mode);
 
-        var timer = try Timer.init(allocator);
+        var timer = try Timer.initWithCapacity(allocator, cfg.tables.timer_capacity);
         errdefer timer.deinit();
 
         const handle_slots = @as(usize, @intCast(session_table_mod.MAX_SESSIONS)) * 2;
@@ -271,12 +275,22 @@ pub const Engine = struct {
         errdefer allocator.free(partial_rx);
         @memset(partial_rx, .{ .pkt = null, .offset = 0 });
 
+        const recv_ready_event_idx = allocator.alloc(u32, handle_slots) catch return types.Error.NoMem;
+        errdefer allocator.free(recv_ready_event_idx);
+        @memset(recv_ready_event_idx, RECV_READY_EVENT_IDX_INVALID);
+
+        const send_ready_event_idx = allocator.alloc(u32, handle_slots) catch return types.Error.NoMem;
+        errdefer allocator.free(send_ready_event_idx);
+        @memset(send_ready_event_idx, SEND_READY_EVENT_IDX_INVALID);
+
         // 预触所有大型分配的内存页，将 page fault 从热路径移到初始化阶段
         prefaultSlice(std.mem.sliceAsBytes(rx_rings));
         prefaultSlice(std.mem.sliceAsBytes(partial_rx));
         prefaultSlice(std.mem.sliceAsBytes(rx_ring_storage));
+        prefaultSlice(std.mem.sliceAsBytes(recv_ready_event_idx));
+        prefaultSlice(std.mem.sliceAsBytes(send_ready_event_idx));
 
-        var tx_ring = try spsc_ring_mod.SpscRing.init(allocator, ringCapacity(cfg));
+        var tx_ring = try spsc_ring_mod.SpscRing.initWithOpt(allocator, ringCapacity(cfg), !cfg.single_threaded);
         errdefer tx_ring.deinit(allocator);
 
         var pool = try pool_mod.Pool.initWithConfig(allocator, 0, cfg.memory.packet_headroom);
@@ -312,6 +326,8 @@ pub const Engine = struct {
             .pending_events = undefined,
             .pending_event_head = 0,
             .pending_event_count = 0,
+            .recv_ready_event_idx = recv_ready_event_idx,
+            .send_ready_event_idx = send_ready_event_idx,
             .pending_tx = null,
             .pending_tx_data = undefined,
             .tx_ring = tx_ring,
@@ -328,6 +344,8 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.reassembly.deinit(&self.pool);
         session_api.deinitEngine(self);
+        self.allocator.free(self.recv_ready_event_idx);
+        self.allocator.free(self.send_ready_event_idx);
     }
 
     pub fn resetPerfProbe(self: *Engine) void {
@@ -409,7 +427,7 @@ pub const Engine = struct {
         const debug_mode = self.cfg.debug_mode;
         const batch_t0 = self.probeNow(debug_mode);
         const count = @min(frames.len, 64);
-        
+
         // 1. 数据预取阶段 (Stage 1: Data Prefetch)
         for (frames[0..count]) |pkt| {
             @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
@@ -460,7 +478,11 @@ pub const Engine = struct {
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
-                            tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
+                            if (self.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
+                                tcp_ptrs[i] = self.sessions.getByConnHandle(cached_conn);
+                            } else {
+                                tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
+                            }
                         }
                     } else if (proto == 17) { // UDP
                         const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
@@ -498,13 +520,14 @@ pub const Engine = struct {
             if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
                 const m = &metas[j];
                 if (is_udp[j]) {
-                    udp_ptrs[j] = self.sessions.findUdpByLocalPortFamily(m.meta.dst_port, .ipv4);
+                    if (udp_ptrs[j] == null) {
+                        udp_ptrs[j] = self.sessions.findUdpByLocalPortFamily(m.meta.dst_port, .ipv4);
+                    }
                     tcp_ptrs[j] = null;
                 } else {
-                    tcp_ptrs[j] = self.sessions.findTcpConnByTupleFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
                     udp_ptrs[j] = null;
                 }
-                
+
                 if (tcp_ptrs[j]) |s| {
                     @prefetch(self.sessions.getTcpCtrl(s), .{ .cache = .data, .rw = .read, .locality = 3 });
                 }
@@ -541,7 +564,7 @@ pub const Engine = struct {
                             const src_ip = std.mem.readInt(u32, pkt_data[l3_offs[j] + 12 .. l3_offs[j] + 16][0..4], .big);
                             const dst_ip = std.mem.readInt(u32, pkt_data[l3_offs[j] + 16 .. l3_offs[j] + 20][0..4], .big);
                             const src_mac = @as(*const [6]u8, @ptrCast(pkt_data + 6)).*;
-                            
+
                             // 实际发送 ICMP 反馈
                             self.sendIcmpUnreachable(src_ip, dst_ip, src_mac, pkt);
                         }
@@ -561,14 +584,12 @@ pub const Engine = struct {
             }
         }
 
-
         if (frames.len > count) {
             try self.processFrameBatch(frames[count..]);
         }
 
         self.probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
     }
-
 
     /// 高级硬件加速解析器
     const FastParser = struct {
@@ -586,7 +607,7 @@ pub const Engine = struct {
             const ip_ver_ihl = data[14];
             const ip_proto = data[23];
             if (ip_ver_ihl != 0x45 or ip_proto != 6) return null;
-            
+
             const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
             const tcp_off = 14 + 20;
             const tcp_flags_raw = std.mem.readInt(u16, data[tcp_off + 12 .. tcp_off + 14], .big);
@@ -919,7 +940,7 @@ pub const Engine = struct {
                         };
                         reply.data_off = self.cfg.memory.packet_headroom;
                         reply.data_len = 0;
-                        
+
                         arp_mod.writeReply(reply, self.cfg.iface, arp_hdr.sha, arp_hdr.spa) catch {
                             self.pool.free(reply);
                             self.pool.free(l2_buf);
@@ -1062,7 +1083,7 @@ pub const Engine = struct {
         while (gc_count < 64) : (gc_count += 1) {
             const idx = self.gc_udp_index;
             self.gc_udp_index = (self.gc_udp_index + 1) % max_sessions;
-            
+
             const session = &self.sessions.udp.hot[idx];
             if (session.in_use) {
                 if (now_ns > session.last_rx_ns + udp_idle_timeout) {
@@ -1206,18 +1227,18 @@ pub const Engine = struct {
         const entry = self.arp_cache.get(ip) orelse return;
         var curr = entry.pending_queue;
         entry.pending_queue = null;
-        
+
         while (curr) |pkt| {
             const next = pkt.next;
             pkt.next = null;
-            
+
             // 填充以太网头并发送
             ethernet.buildFrame(pkt, mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4) catch {
                 self.pool.free(pkt);
                 curr = next;
                 continue;
             };
-            
+
             if (!self.tx_ring.push(pkt)) {
                 self.pool.free(pkt);
             }
@@ -1233,11 +1254,13 @@ pub const Engine = struct {
 
         // ICMP Unreachable 需要包含原 IP 头 + 8 字节数据
         const original_l3_off = original_pkt.l3_len; // 假设 l3_len 存储了偏移或直接从 l3_offs 获取
-        _ = original_l3_off; 
-        
+        _ = original_l3_off;
+
         // 简化实现：仅发送基础 Echo Reply 风格的响应或占位
         // 实际上应从 engine_icmp.zig 调用扩展方法
-        _ = target_ip; _ = local_ip; _ = target_mac;
+        _ = target_ip;
+        _ = local_ip;
+        _ = target_mac;
         self.pool.free(reply);
     }
 
@@ -1396,7 +1419,7 @@ pub const Engine = struct {
         if (slot >= self.rx_rings.len) return types.Error.NotFound;
         if (self.rx_rings[slot]) |ring| return ring;
         const ring_ptr = &self.rx_ring_storage[slot];
-        ring_ptr.* = spsc_ring_mod.SpscRing.init(self.allocator, self.cfg.tables.default_ring_capacity) catch |err| {
+        ring_ptr.* = spsc_ring_mod.SpscRing.initWithOpt(self.allocator, self.cfg.tables.default_ring_capacity, !self.cfg.single_threaded) catch |err| {
             self.stats.rx_ring_alloc_failures += 1;
             return err;
         };

@@ -35,13 +35,14 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         free_head: ?u32,
         allocated_count: u32,
         owner_core: core.CoreId,
+        initialized: bool,
 
         const BufferSlot = struct {
             meta: buffer.Buffer,
             data: [size]u8 align(BUFFER_ALIGN),
             next_free: ?u32,
             _padding: [computePadding(size)]u8 = undefined,
-            
+
             fn computePadding(comptime s: u16) usize {
                 const total = @sizeOf(buffer.Buffer) + s + 4;
                 const aligned = ((total + BUFFER_ALIGN - 1) / BUFFER_ALIGN) * BUFFER_ALIGN;
@@ -50,33 +51,50 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         };
 
         pub fn init(allocator: std.mem.Allocator, owner: core.CoreId) core.Error!Self {
-            const slots = allocator.alloc(BufferSlot, pool_size) catch return core.Error.NoMem;
+            var self = initEmpty(allocator, owner);
+            try self.ensureInit();
+            return self;
+        }
+
+        pub fn initEmpty(allocator: std.mem.Allocator, owner: core.CoreId) Self {
+            return Self{
+                .allocator = allocator,
+                .buffers = &.{},
+                .free_head = null,
+                .allocated_count = 0,
+                .owner_core = owner,
+                .initialized = false,
+            };
+        }
+
+        fn ensureInit(self: *Self) core.Error!void {
+            if (self.initialized) return;
+            const slots = self.allocator.alloc(BufferSlot, pool_size) catch return core.Error.NoMem;
 
             for (slots, 0..) |*slot, i| {
                 slot.meta = buffer.Buffer.init(@ptrCast(&slot.data));
                 slot.meta.data_off = size;
                 slot.meta.buf_len = size;
-                slot.meta.owner_core = owner;
+                slot.meta.owner_core = self.owner_core;
                 slot.meta.refcnt = 0;
                 slot.next_free = if (i < pool_size - 1) @as(u32, @intCast(i + 1)) else null;
             }
 
-            return Self{
-                .allocator = allocator,
-                .buffers = slots,
-                .free_head = 0,
-                .allocated_count = 0,
-                .owner_core = owner,
-            };
+            self.buffers = slots;
+            self.free_head = 0;
+            self.allocated_count = 0;
+            self.initialized = true;
         }
 
         pub fn deinit(self: *Self) void {
-            self.allocator.free(self.buffers);
+            if (self.initialized) self.allocator.free(self.buffers);
             self.buffers = undefined;
             self.free_head = null;
+            self.initialized = false;
         }
 
         pub fn alloc(self: *Self, owner: core.CoreId) core.Error!*buffer.Buffer {
+            try self.ensureInit();
             const idx = self.free_head orelse return core.Error.NoMem;
 
             const slot = &self.buffers[idx];
@@ -101,6 +119,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         }
 
         pub fn allocFast(self: *Self) core.Error!*buffer.Buffer {
+            try self.ensureInit();
             const idx = self.free_head orelse return core.Error.NoMem;
 
             const slot = &self.buffers[idx];
@@ -117,6 +136,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         }
 
         pub fn free(self: *Self, buf: *buffer.Buffer) void {
+            if (!self.initialized) return;
             const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
             const offset = @intFromPtr(slot_ptr) - @intFromPtr(self.buffers.ptr);
             const idx = offset / @sizeOf(BufferSlot);
@@ -128,10 +148,12 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         }
 
         pub fn available(self: *const Self) u32 {
+            if (!self.initialized) return pool_size;
             return pool_size - self.allocated_count;
         }
 
         pub fn contains(self: *const Self, buf: *const buffer.Buffer) bool {
+            if (!self.initialized) return false;
             const buf_ptr: usize = @intFromPtr(buf);
             const base_ptr: usize = @intFromPtr(self.buffers.ptr);
             const end_ptr: usize = base_ptr + self.buffers.len * @sizeOf(BufferSlot);
@@ -155,19 +177,10 @@ pub const Pool = struct {
     }
 
     pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, packet_headroom: u16) core.Error!Pool {
-        var s2048 = try SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048).init(allocator, owner);
-        errdefer s2048.deinit();
-
-        var s512 = try SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512).init(allocator, owner);
-        errdefer s512.deinit();
-
-        var s256 = try SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256).init(allocator, owner);
-        errdefer s256.deinit();
-
         return Pool{
-            .slab_2048 = s2048,
-            .slab_512 = s512,
-            .slab_256 = s256,
+            .slab_2048 = SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048).initEmpty(allocator, owner),
+            .slab_512 = SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512).initEmpty(allocator, owner),
+            .slab_256 = SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256).initEmpty(allocator, owner),
             .owner_core = owner,
             .packet_headroom = packet_headroom,
         };

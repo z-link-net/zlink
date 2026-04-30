@@ -10,6 +10,13 @@ const buffer_mod = @import("../mem/buffer.zig");
 pub const TABLE_SIZE = 131072;
 pub const MAX_SESSIONS = 65536;
 pub const INVALID_IDX = 0xFFFFFFFF;
+pub const TOMBSTONE_IDX = 0xFFFFFFFE;
+pub const SOCKET_ID_INVALID: u32 = 0;
+
+pub const SocketIndexEntry = struct {
+    id: u32 = SOCKET_ID_INVALID,
+    slot: u32 = INVALID_IDX,
+};
 
 /// 会话状态
 pub const SessionState = enum(u8) {
@@ -206,7 +213,8 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.count += 1;
 
             self.hot[idx].in_use = true;
-            @memset(std.mem.asBytes(&self.cold[idx]), 0);
+            // 使用默认值初始化 cold 数据，避免对大型可选数组（如 ooo_bitmap_slots）的全量 memset
+            self.cold[idx] = .{};
             return idx;
         }
 
@@ -253,6 +261,10 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         pub fn find(self: *const Self, key: types.PcbKey, seed: [16]u8) ?*THot {
             const h1 = self.hashKey(key, seed);
+            return self.findByHash(key, h1);
+        }
+
+        pub fn findByHash(self: *const Self, key: types.PcbKey, h1: u32) ?*THot {
             const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
 
             // Level 1: SwissTable Group
@@ -310,12 +322,48 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.buckets[h1] = slot_idx;
         }
 
+        pub fn unbind(self: *Self, session: *THot, h1: u32) void {
+            const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
+            const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
+
+            // 优先尝试 Level 1
+            const g1_idx = (h1 / 8) % self.level1_groups.len;
+            if (self.removeFromGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
+
+            // 尝试 Level 2
+            const h2 = self.hashKeyL2(h1);
+            const g2_idx = (h2 / 8) % self.level2_groups.len;
+            if (self.removeFromGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
+
+            // 从链表移除
+            var cur_idx = &self.buckets[h1];
+            while (cur_idx.* != INVALID_IDX) {
+                if (cur_idx.* == slot_idx) {
+                    cur_idx.* = self.hot[slot_idx].next;
+                    return;
+                }
+                cur_idx = &self.hot[cur_idx.*].next;
+            }
+        }
+
         inline fn insertIntoGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {
             _ = self;
             for (0..8) |i| {
                 if (group.control[i] == 0x80) {
                     group.control[i] = h2_ctrl;
                     group.slots[i] = slot_idx;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        inline fn removeFromGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {
+            _ = self;
+            for (0..8) |i| {
+                if (group.control[i] == h2_ctrl and group.slots[i] == slot_idx) {
+                    group.control[i] = 0x80;
+                    group.slots[i] = 0;
                     return true;
                 }
             }
@@ -335,7 +383,7 @@ pub const SessionTable = struct {
     listener_buckets: []u32,
     listener_groups: []SessionGroup,
     pending_tcp_buckets: []u32,
-    socket_index: []u32,
+    socket_index: []SocketIndexEntry,
     pcb_index: []u32,
 
     sock_opts: []types.SockOpt,
@@ -345,6 +393,95 @@ pub const SessionTable = struct {
     next_conn_generation: u32 = 1,
     next_listener_generation: u32 = 1,
     next_ephemeral_port: u16 = 49152,
+
+    inline fn pcbIndexMask(self: *const SessionTable) u32 {
+        return @as(u32, @intCast(self.pcb_index.len - 1));
+    }
+
+    fn indexTcpPcb(self: *SessionTable, session: *const TcpSessionEntry) void {
+        if (session.pcb_id == types.PCB_ID_INVALID) return;
+
+        const slot_idx = session.slot_index - 1;
+        var pos = session.pcb_id & self.pcbIndexMask();
+        var first_tombstone: u32 = INVALID_IDX;
+        var probes: usize = 0;
+        while (probes < self.pcb_index.len) : (probes += 1) {
+            const existing = self.pcb_index[pos];
+            if (existing == INVALID_IDX) {
+                const target = if (first_tombstone != INVALID_IDX) first_tombstone else pos;
+                self.pcb_index[target] = slot_idx;
+                return;
+            }
+            if (existing == TOMBSTONE_IDX) {
+                if (first_tombstone == INVALID_IDX) first_tombstone = pos;
+            } else if (existing == slot_idx) {
+                return;
+            }
+            pos = (pos + 1) & self.pcbIndexMask();
+        }
+
+        if (first_tombstone != INVALID_IDX) self.pcb_index[first_tombstone] = slot_idx;
+    }
+
+    fn removeTcpPcbIndex(self: *SessionTable, pcb_id: types.PcbId, slot_idx: u32) void {
+        if (pcb_id == types.PCB_ID_INVALID) return;
+
+        var pos = pcb_id & self.pcbIndexMask();
+        var probes: usize = 0;
+        while (probes < self.pcb_index.len) : (probes += 1) {
+            const existing = self.pcb_index[pos];
+            if (existing == INVALID_IDX) return;
+            if (existing == slot_idx) {
+                self.pcb_index[pos] = TOMBSTONE_IDX;
+                return;
+            }
+            pos = (pos + 1) & self.pcbIndexMask();
+        }
+    }
+
+    fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
+        if (id == SOCKET_ID_INVALID) return;
+        var pos = id & (self.socket_index.len - 1);
+        var probes: usize = 0;
+        while (probes < self.socket_index.len) : (probes += 1) {
+            if (self.socket_index[pos].id == SOCKET_ID_INVALID or self.socket_index[pos].id == 0xFFFFFFFF) {
+                self.socket_index[pos] = .{ .id = id, .slot = slot };
+                return;
+            }
+            if (self.socket_index[pos].id == id) {
+                self.socket_index[pos].slot = slot;
+                return;
+            }
+            pos = (pos + 1) & (self.socket_index.len - 1);
+        }
+    }
+
+    fn unindexSocketId(self: *SessionTable, id: u32) void {
+        if (id == SOCKET_ID_INVALID) return;
+        var pos = id & (self.socket_index.len - 1);
+        var probes: usize = 0;
+        while (probes < self.socket_index.len) : (probes += 1) {
+            if (self.socket_index[pos].id == SOCKET_ID_INVALID) return;
+            if (self.socket_index[pos].id == id) {
+                self.socket_index[pos].id = 0xFFFFFFFF; // Tombstone
+                self.socket_index[pos].slot = INVALID_IDX;
+                return;
+            }
+            pos = (pos + 1) & (self.socket_index.len - 1);
+        }
+    }
+
+    fn getSlotBySocketId(self: *const SessionTable, id: u32) u32 {
+        if (id == SOCKET_ID_INVALID) return INVALID_IDX;
+        var pos = id & (self.socket_index.len - 1);
+        var probes: usize = 0;
+        while (probes < self.socket_index.len) : (probes += 1) {
+            if (self.socket_index[pos].id == SOCKET_ID_INVALID) return INVALID_IDX;
+            if (self.socket_index[pos].id == id) return self.socket_index[pos].slot;
+            pos = (pos + 1) & (self.socket_index.len - 1);
+        }
+        return INVALID_IDX;
+    }
 
     pub fn initWithPlatform(allocator: std.mem.Allocator, cfg: anytype, platform: traits.Platform) core.Error!SessionTable {
         var self: SessionTable = undefined;
@@ -361,8 +498,8 @@ pub const SessionTable = struct {
         self.pending_tcp_buckets = allocator.alloc(u32, TABLE_SIZE) catch return core.Error.NoMem;
         @memset(self.pending_tcp_buckets, INVALID_IDX);
 
-        self.socket_index = allocator.alloc(u32, TABLE_SIZE * 2) catch return core.Error.NoMem;
-        @memset(self.socket_index, INVALID_IDX);
+        self.socket_index = allocator.alloc(SocketIndexEntry, TABLE_SIZE * 2) catch return core.Error.NoMem;
+        @memset(self.socket_index, .{ .id = SOCKET_ID_INVALID, .slot = INVALID_IDX });
 
         self.pcb_index = allocator.alloc(u32, MAX_SESSIONS * 2) catch return core.Error.NoMem;
         @memset(self.pcb_index, INVALID_IDX);
@@ -410,8 +547,10 @@ pub const SessionTable = struct {
 
     pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         _ = family;
-        _ = opt_hash;
         const key = types.PcbKey{ .proto = .tcp, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        if (opt_hash) |h| {
+            if (self.tcp.findByHash(key, h & self.tcp.mask)) |s| return s;
+        }
         return self.tcp.find(key, self.hash_seed);
     }
 
@@ -463,6 +602,13 @@ pub const SessionTable = struct {
         return null;
     }
 
+    pub fn getByListenerHandle(self: *const SessionTable, listener: types.ListenerHandle) ?*TcpSessionEntry {
+        if (listener.slot == 0 or listener.slot > MAX_SESSIONS) return null;
+        const s = &self.tcp.hot[listener.slot - 1];
+        if (s.in_use and s.listener_generation == listener.generation) return s;
+        return null;
+    }
+
     pub fn getBySocket(self: *const SessionTable, socket_id: types.SocketId) ?*TcpSessionEntry {
         for (self.tcp.hot) |*s| {
             if (s.in_use and s.socket_id == socket_id) return s;
@@ -478,6 +624,7 @@ pub const SessionTable = struct {
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
+        self.indexSocketId(s.socket_id, idx);
         self.next_conn_generation += 1;
 
         const h1 = self.udp.hashKey(s.key, self.hash_seed);
@@ -499,6 +646,7 @@ pub const SessionTable = struct {
         s.listener_generation = @as(u16, @intCast(self.next_listener_generation & 0xFFFF));
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
+        self.indexSocketId(s.socket_id, idx);
         self.next_listener_generation += 1;
 
         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
@@ -524,10 +672,18 @@ pub const SessionTable = struct {
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
         self.next_pcb_id += 1;
+        self.indexTcpPcb(s);
+        self.indexSocketId(s.socket_id, idx);
         const tcp_ctrl = &self.tcp.cold[idx];
         tcp_ctrl.snd_wnd = 65535;
         tcp_ctrl.rcv_wnd = 65535;
         return s.connHandle();
+    }
+
+    pub fn createAcceptedTcpHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
+        const conn = try self.createAcceptedTcpHandle(local_port);
+        if (self.getByConnHandle(conn)) |s| s.addr_family = .ipv6;
+        return conn;
     }
 
     pub fn connectTcpHandle(self: *SessionTable, remote_ip: core.Ipv4Addr, remote_port: core.Port) core.Error!types.ConnHandle {
@@ -548,6 +704,7 @@ pub const SessionTable = struct {
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
         self.next_pcb_id += 1;
+        self.indexTcpPcb(s);
 
         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
         self.tcp.bind(s, h1);
@@ -560,8 +717,17 @@ pub const SessionTable = struct {
     }
 
     pub fn getByPcb(self: *const SessionTable, pcb_id: types.PcbId) ?*TcpSessionEntry {
-        for (self.tcp.hot) |*s| {
-            if (s.in_use and s.pcb_id == pcb_id) return s;
+        if (pcb_id == types.PCB_ID_INVALID) return null;
+        var pos = pcb_id & self.pcbIndexMask();
+        var probes: usize = 0;
+        while (probes < self.pcb_index.len) : (probes += 1) {
+            const slot_idx = self.pcb_index[pos];
+            if (slot_idx == INVALID_IDX) return null;
+            if (slot_idx != TOMBSTONE_IDX and slot_idx < self.tcp.hot.len) {
+                const s = &self.tcp.hot[slot_idx];
+                if (s.in_use and s.pcb_id == pcb_id) return s;
+            }
+            pos = (pos + 1) & self.pcbIndexMask();
         }
         return null;
     }
@@ -569,6 +735,38 @@ pub const SessionTable = struct {
     pub fn setLookupStatsEnabled(self: *SessionTable, enabled: bool) void {
         _ = self;
         _ = enabled;
+    }
+
+    pub fn getLookupHits(self: *const SessionTable) u64 {
+        _ = self;
+        return 0;
+    }
+
+    pub fn getLookupMisses(self: *const SessionTable) u64 {
+        _ = self;
+        return 0;
+    }
+
+    pub fn getListenerLookupHits(self: *const SessionTable) u64 {
+        _ = self;
+        return 0;
+    }
+
+    pub fn getListenerLookupMisses(self: *const SessionTable) u64 {
+        _ = self;
+        return 0;
+    }
+
+    pub fn getMaxCollisionChainLength(self: *const SessionTable, listener: bool) u32 {
+        _ = self;
+        _ = listener;
+        return 0;
+    }
+
+    pub fn getAverageBucketDepthX100(self: *const SessionTable, listener: bool) u32 {
+        _ = self;
+        _ = listener;
+        return 0;
     }
 
     pub fn prefetchByHash(self: *const SessionTable, hash: u32) void {
@@ -592,16 +790,30 @@ pub const SessionTable = struct {
     }
 
     pub fn close(self: *SessionTable, socket_id: types.SocketId) void {
-        for (self.tcp.hot, 0..) |*s, i| {
+        const slot = self.getSlotBySocketId(socket_id);
+        if (slot == INVALID_IDX) return;
+
+        // 尝试从 TCP table 移除
+        if (slot < self.tcp.hot.len) {
+            const s = &self.tcp.hot[slot];
             if (s.in_use and s.socket_id == socket_id) {
-                // TODO: 从 Hash Group 中移除 (Lazy or Active)
-                self.tcp.free(@as(u32, @intCast(i)));
+                const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+                self.tcp.unbind(s, h1);
+                self.removeTcpPcbIndex(s.pcb_id, slot);
+                self.unindexSocketId(socket_id);
+                self.tcp.free(slot);
                 return;
             }
         }
-        for (self.udp.hot, 0..) |*s, i| {
+
+        // 尝试从 UDP table 移除
+        if (slot < self.udp.hot.len) {
+            const s = &self.udp.hot[slot];
             if (s.in_use and s.socket_id == socket_id) {
-                self.udp.free(@as(u32, @intCast(i)));
+                const h1 = self.udp.hashKey(s.key, self.hash_seed);
+                self.udp.unbind(s, h1);
+                self.unindexSocketId(socket_id);
+                self.udp.free(slot);
                 return;
             }
         }
@@ -616,10 +828,25 @@ pub const SessionTable = struct {
     }
 
     pub fn closeTcp(self: *SessionTable, slot_idx: u32) void {
+        if (slot_idx < self.tcp.hot.len) {
+            const s = &self.tcp.hot[slot_idx];
+            if (s.in_use) {
+                const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+                self.tcp.unbind(s, h1);
+                self.removeTcpPcbIndex(s.pcb_id, slot_idx);
+            }
+        }
         self.tcp.free(slot_idx);
     }
 
     pub fn closeUdp(self: *SessionTable, slot_idx: u32) void {
+        if (slot_idx < self.udp.hot.len) {
+            const s = &self.udp.hot[slot_idx];
+            if (s.in_use) {
+                const h1 = self.udp.hashKey(s.key, self.hash_seed);
+                self.udp.unbind(s, h1);
+            }
+        }
         self.udp.free(slot_idx);
     }
 
@@ -629,3 +856,30 @@ pub const SessionTable = struct {
         return std.mem.zeroes(types.SockOpt);
     }
 };
+
+test "session table indexes tcp pcb ids for timer lookup" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const conn = try table.connectTcpHandle(0x0A00_0001, 443);
+    const session = table.getByConnHandle(conn).?;
+    const pcb_id = session.pcb_id;
+
+    try testing.expectEqual(session, table.getByPcb(pcb_id).?);
+}
+
+test "session table removes tcp pcb index on close" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const conn = try table.connectTcpHandle(0x0A00_0001, 443);
+    const session = table.getByConnHandle(conn).?;
+    const pcb_id = session.pcb_id;
+    table.close(session.socket_id);
+
+    try testing.expect(table.getByPcb(pcb_id) == null);
+}

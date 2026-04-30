@@ -321,14 +321,14 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
             hdr_buf.data_off -= header_len;
         } else {
             hdr_buf = try self.pool.allocFast(frame_len);
-            @memcpy(hdr_buf.buf_addr[header_len..header_len + payload_len], data_buf.buf_addr[data_buf.data_off..data_buf.data_off + payload_len]);
+            @memcpy(hdr_buf.buf_addr[header_len .. header_len + payload_len], data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + payload_len]);
             self.pool.free(data_buf);
             data_released = true;
         }
-        
+
         const frame = hdr_buf.buf_addr[hdr_buf.data_off .. hdr_buf.data_off + frame_len];
         @memcpy(frame[0..54], &tcp_ctrl.?.ack_template);
-        
+
         // 更新 IP Total Len (Offset 16)
         std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(frame_len - 14)), .big);
         // 更新 TCP Seq (Offset 38)
@@ -337,7 +337,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
         // 如果没有校验和卸载，需要在这里重计 IP Checksum (Offset 24)。
         // 但基准测试环境下通常开启了 offload。
-        
+
         hdr_buf.data_len = @intCast(frame_len);
     } else {
         // SLOW PATH: 使用常规序列化
@@ -644,6 +644,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
 
     clearPartialRxSlot(self, conn.slot);
     self.tcp_rx_flow_cache.invalidate(conn);
+    self.udp_rx_flow_cache.invalidate(conn);
     self.sessions.close(session.socket_id);
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
@@ -688,6 +689,8 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
 
     clearPartialRxSlot(self, conn.slot);
     if (l4_proto == .tcp) releaseSessionTcpBuffers(self, session);
+    self.tcp_rx_flow_cache.invalidate(conn);
+    self.udp_rx_flow_cache.invalidate(conn);
     self.sessions.close(session.socket_id);
     if (conn.slot < self.rx_rings.len) {
         if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
@@ -797,18 +800,18 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
                 const frame = buf.buf_addr[0..meta.frame_len];
                 @memcpy(frame[0..54], &tcp_ctrl.ack_template);
                 @memcpy(frame[54..], payload);
-                
+
                 // 更新 IP Total Len (Offset 16)
                 std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
                 // 更新 TCP Seq (Offset 38)
                 std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
                 // 更新 TCP Ack (Offset 42)
                 std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
-                
+
                 buf.data_off = 0;
                 buf.data_len = meta.frame_len;
                 buf.next = null;
-                
+
                 if (!self.tx_ring.push(buf)) {
                     self.stats.tx_dropped_queue_full += 1;
                     self.pool.free(buf);

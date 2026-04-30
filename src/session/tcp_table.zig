@@ -50,6 +50,7 @@ pub const TcpSession = struct {
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     recv_sack_blocks_len: u8 = 0,
     rtx_list: ?*buffer_mod.PacketBuf = null,
+    rtx_tail: ?*buffer_mod.PacketBuf = null,
     ooo_list: ?*buffer_mod.PacketBuf = null,
     ooo_bytes: u32 = 0,
     ooo_slots: [8]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 8,

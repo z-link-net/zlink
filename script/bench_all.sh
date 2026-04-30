@@ -29,10 +29,13 @@ run_bench() {
 # 1. TCP TX
 run_bench "TCP TX 吞吐量" "warm_tcp_tx"
 
-# 2. UDP RX
+# 2. TCP RX
+run_bench "TCP RX 吞吐量" "warm_tcp_rx"
+
+# 3. UDP RX
 run_bench "UDP RX 吞吐量" "warm_udp_rx"
 
-# 3. UDP TX
+# 4. UDP TX
 run_bench "UDP TX 吞吐量" "warm_udp_tx"
 
 echo -e "\n${BLUE}===============================================${NC}"

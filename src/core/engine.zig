@@ -101,6 +101,8 @@ pub const PerfProbe = struct {
 };
 
 const TCP_RX_FLOW_CACHE_SIZE = 16384;
+const UDP_RX_FLOW_CACHE_SIZE = 4096;
+const FLOW_CACHE_CONN_MAP_SIZE = session_table_mod.MAX_SESSIONS * 2 + 2;
 
 const TcpRxFlowCacheEntry = struct {
     src_ip: u32 = 0,
@@ -110,11 +112,17 @@ const TcpRxFlowCacheEntry = struct {
     conn: ConnHandle = ConnHandle.invalid(),
 };
 
+const UdpRxFlowCacheEntry = struct {
+    dst_ip: u32 = 0,
+    dst_port: types.Port = 0,
+    src_ip: u32 = 0,
+    src_port: types.Port = 0,
+    conn: ConnHandle = ConnHandle.invalid(),
+};
+
 const TcpRxFlowCache = struct {
     entries: [TCP_RX_FLOW_CACHE_SIZE]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** TCP_RX_FLOW_CACHE_SIZE,
-    cursor: usize = 0,
-    // 反向映射表：conn.slot -> 缓存索引，用于 O(1) invalidate
-    conn_to_index: [session_table_mod.MAX_SESSIONS * 2]usize = [_]usize{TCP_RX_FLOW_CACHE_SIZE} ** (session_table_mod.MAX_SESSIONS * 2),
+    conn_to_index: [FLOW_CACHE_CONN_MAP_SIZE]usize = [_]usize{TCP_RX_FLOW_CACHE_SIZE} ** FLOW_CACHE_CONN_MAP_SIZE,
 
     /// 计算流哈希（内联优化）
     /// Calculate flow hash (inline optimization)
@@ -164,9 +172,60 @@ const TcpRxFlowCache = struct {
     pub fn invalidate(self: *TcpRxFlowCache, conn: ConnHandle) void {
         if (conn.slot >= self.conn_to_index.len) return;
         const idx = self.conn_to_index[conn.slot];
-        if (idx < TCP_RX_FLOW_CACHE_SIZE) {
+        if (idx < TCP_RX_FLOW_CACHE_SIZE and self.entries[idx].conn.slot == conn.slot) {
             self.entries[idx] = .{};
             self.conn_to_index[conn.slot] = TCP_RX_FLOW_CACHE_SIZE;
+        }
+    }
+};
+
+const UdpRxFlowCache = struct {
+    entries: [UDP_RX_FLOW_CACHE_SIZE]UdpRxFlowCacheEntry = [_]UdpRxFlowCacheEntry{.{}} ** UDP_RX_FLOW_CACHE_SIZE,
+    conn_to_index: [FLOW_CACHE_CONN_MAP_SIZE]usize = [_]usize{UDP_RX_FLOW_CACHE_SIZE} ** FLOW_CACHE_CONN_MAP_SIZE,
+
+    inline fn flowHash(dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) usize {
+        var h: usize = @as(usize, dst_ip) *% 2654435761;
+        h ^= @as(usize, dst_port) *% 2246822519;
+        h ^= @as(usize, src_ip) *% 3266489917;
+        h ^= @as(usize, src_port) *% 668265263;
+        return h % UDP_RX_FLOW_CACHE_SIZE;
+    }
+
+    pub fn lookup(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) ?ConnHandle {
+        const idx = flowHash(dst_ip, dst_port, src_ip, src_port);
+        const entry = &self.entries[idx];
+        if (entry.dst_ip == dst_ip and entry.dst_port == dst_port and entry.src_ip == src_ip and entry.src_port == src_port) {
+            return entry.conn;
+        }
+        return null;
+    }
+
+    pub fn insert(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, conn: ConnHandle) void {
+        const idx = flowHash(dst_ip, dst_port, src_ip, src_port);
+        if (self.entries[idx].conn.slot != ConnHandle.invalid().slot) {
+            const old_slot = self.entries[idx].conn.slot;
+            if (old_slot < self.conn_to_index.len) {
+                self.conn_to_index[old_slot] = UDP_RX_FLOW_CACHE_SIZE;
+            }
+        }
+        self.entries[idx] = .{
+            .dst_ip = dst_ip,
+            .dst_port = dst_port,
+            .src_ip = src_ip,
+            .src_port = src_port,
+            .conn = conn,
+        };
+        if (conn.slot < self.conn_to_index.len) {
+            self.conn_to_index[conn.slot] = idx;
+        }
+    }
+
+    pub fn invalidate(self: *UdpRxFlowCache, conn: ConnHandle) void {
+        if (conn.slot >= self.conn_to_index.len) return;
+        const idx = self.conn_to_index[conn.slot];
+        if (idx < UDP_RX_FLOW_CACHE_SIZE and self.entries[idx].conn.slot == conn.slot) {
+            self.entries[idx] = .{};
+            self.conn_to_index[conn.slot] = UDP_RX_FLOW_CACHE_SIZE;
         }
     }
 };
@@ -211,6 +270,7 @@ pub const Engine = struct {
     stats: Stats = .{},
     perf_probe: PerfProbe = .{},
     tcp_rx_flow_cache: TcpRxFlowCache = .{},
+    udp_rx_flow_cache: UdpRxFlowCache = .{},
     reassembly: ipv4_reassembly.ReassemblyBuffer,
     pending_events: [MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
@@ -323,6 +383,7 @@ pub const Engine = struct {
             .stats = .{},
             .perf_probe = .{},
             .tcp_rx_flow_cache = .{},
+            .udp_rx_flow_cache = .{},
             .pending_events = undefined,
             .pending_event_head = 0,
             .pending_event_count = 0,
@@ -508,7 +569,10 @@ pub const Engine = struct {
                             },
                             .peer_mac = [_]u8{0} ** 6,
                         };
-                        udp_ptrs[i] = self.sessions.findUdpByTupleFamily(dst_ip, dst_port, src_ip, src_port, .ipv4);
+                        udp_ptrs[i] = if (self.udp_rx_flow_cache.lookup(dst_ip, dst_port, src_ip, src_port)) |cached_conn|
+                            self.sessions.getByUdpConnHandle(cached_conn)
+                        else
+                            self.sessions.findUdpByTupleFamily(dst_ip, dst_port, src_ip, src_port, .ipv4);
                     }
                 }
             }
@@ -547,6 +611,9 @@ pub const Engine = struct {
 
                     if (udp_ptrs[j]) |s| {
                         s.last_rx_ns = self.last_now_ns;
+                        if (self.udp_rx_flow_cache.lookup(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port) == null) {
+                            self.udp_rx_flow_cache.insert(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port, s.connHandle());
+                        }
                         pkt.data_off += l3_offs[j] + 8;
                         pkt.data_len = udp_payload_len;
                         if (self.ensureRxRing(s.connHandle().slot)) |ring| {
@@ -1087,7 +1154,8 @@ pub const Engine = struct {
             const session = &self.sessions.udp.hot[idx];
             if (session.in_use) {
                 if (now_ns > session.last_rx_ns + udp_idle_timeout) {
-                    // Close idle UDP session
+                    const conn = ConnHandle{ .slot = @intCast(idx + session_table_mod.MAX_SESSIONS + 1), .generation = session.conn_generation };
+                    self.udp_rx_flow_cache.invalidate(conn);
                     self.sessions.closeUdp(idx);
                 }
             }

@@ -5,8 +5,14 @@ const types = @import("types.zig");
 pub const TABLE_SIZE = 131072;
 pub const MAX_SESSIONS = 65536;
 pub const INVALID_IDX = 0xFFFFFFFF;
+pub const TOMBSTONE_IDX = 0xFFFFFFFE;
+pub const SOCKET_ID_INVALID: u32 = 0;
 
-/// 会话状态
+pub const SocketIndexEntry = struct {
+    id: u32 = SOCKET_ID_INVALID,
+    slot: u32 = INVALID_IDX,
+};
+
 pub const SessionState = enum(u8) {
     closed = 0,
     listening = 1,
@@ -22,14 +28,12 @@ pub const SessionState = enum(u8) {
     udp_active = 11,
 };
 
-/// 维度 2: 角度分组
 pub const SessionGroup = struct {
     control: [8]u8 align(64),
     slots: [8]u32,
     _padding: [24]u8 = undefined,
 };
 
-/// 协议专用会话表 (Generic Protocol Table)
 pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime TCold: type) type {
     return struct {
         const Self = @This();
@@ -139,6 +143,10 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         pub fn find(self: *const Self, key: types.PcbKey, seed: [16]u8) ?*THot {
             const h1 = self.hashKey(key, seed);
+            return self.findByHash(key, h1);
+        }
+
+        pub fn findByHash(self: *const Self, key: types.PcbKey, h1: u32) ?*THot {
             const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
 
             const g1_idx = (h1 / 8) % self.level1_groups.len;
@@ -190,12 +198,45 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.buckets[h1] = slot_idx;
         }
 
+        pub fn unbind(self: *Self, session: *THot, h1: u32) void {
+            const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
+            const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
+
+            const g1_idx = (h1 / 8) % self.level1_groups.len;
+            if (self.removeFromGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
+
+            const h2 = self.hashKeyL2(h1);
+            const g2_idx = (h2 / 8) % self.level2_groups.len;
+            if (self.removeFromGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
+
+            var cur_idx = &self.buckets[h1];
+            while (cur_idx.* != INVALID_IDX) {
+                if (cur_idx.* == slot_idx) {
+                    cur_idx.* = self.hot[slot_idx].next;
+                    return;
+                }
+                cur_idx = &self.hot[cur_idx.*].next;
+            }
+        }
+
         inline fn insertIntoGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {
             _ = self;
             for (0..8) |i| {
                 if (group.control[i] == 0x80) {
                     group.control[i] = h2_ctrl;
                     group.slots[i] = slot_idx;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        inline fn removeFromGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {
+            _ = self;
+            for (0..8) |i| {
+                if (group.control[i] == h2_ctrl and group.slots[i] == slot_idx) {
+                    group.control[i] = 0x80;
+                    group.slots[i] = 0;
                     return true;
                 }
             }

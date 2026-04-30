@@ -201,3 +201,85 @@ test "warm_udp_tx" {
     const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
     std.debug.print("UDP TX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
 }
+
+fn buildTcpFrame(seq: u32, ack: u32) [64]u8 {
+    var frame: [64]u8 = [_]u8{0} ** 64;
+    // Ethernet
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    // IPv4
+    frame[14] = 0x45;
+    frame[23] = 6; // TCP
+    std.mem.writeInt(u16, frame[16..18], 40 + 9, .big); // Total Len (Header 40 + Payload 9)
+    std.mem.writeInt(u32, frame[26..30], 0x01010101, .big); // Src IP
+    std.mem.writeInt(u32, frame[30..34], 0x7f000001, .big); // Dst IP
+    // TCP
+    std.mem.writeInt(u16, frame[34..36], 80, .big); // Src Port
+    std.mem.writeInt(u16, frame[36..38], 12345, .big); // Dst Port
+    std.mem.writeInt(u32, frame[38..42], seq, .big); // Seq
+    std.mem.writeInt(u32, frame[42..46], ack, .big); // Ack
+    frame[46] = 0x50; // Data Off
+    frame[47] = 0x10; // Flags (ACK)
+    std.mem.writeInt(u16, frame[48..50], 0xFFFF, .big); // Window
+    return frame;
+}
+
+test "warm_tcp_rx" {
+    const allocator = std.heap.page_allocator;
+    std.debug.print("\n--- ZLink Warm TCP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
+
+    const cfg = config_mod.defaultConfig();
+    var engine = try engine_mod.Engine.init(allocator, cfg);
+    defer engine.deinit();
+
+    // 模拟一个建立好的 TCP 连接
+    const remote_ip: u32 = 0x01010101;
+    const handle = try engine.connect(remote_ip, 80);
+    const session = engine.sessions.getByConnHandle(handle).?;
+    session.tcp_state = .established;
+    const tcp_ctrl = engine.sessions.getTcpCtrl(session);
+    tcp_ctrl.rcv_nxt = 1000;
+    tcp_ctrl.snd_nxt = 2000;
+
+    drainTx(&engine);
+    drainEvents(&engine);
+
+    // 预热
+    var wi: usize = 0;
+    var seq = tcp_ctrl.rcv_nxt;
+    while (wi < WARMUP_ITERS) : (wi += 1) {
+        var batch: [BATCH]*buffer_mod.PacketBuf = undefined;
+        for (0..BATCH) |k| {
+            const frame = buildTcpFrame(seq, tcp_ctrl.snd_nxt);
+            const buf = try engine.pool.alloc(0, 64);
+            @memcpy(buf.buf_addr[0..64], &frame);
+            buf.data_len = 64;
+            batch[k] = buf;
+            seq +%= 9;
+        }
+        engine.ingestBatch(&batch, 0);
+        drainEvents(&engine);
+        wi += BATCH - 1;
+    }
+
+    // 计时
+    const batch_iters = BENCH_ITERS / BATCH;
+    const start = getTimeNs();
+    for (0..batch_iters) |_| {
+        var batch: [BATCH]*buffer_mod.PacketBuf = undefined;
+        for (0..BATCH) |k| {
+            const frame = buildTcpFrame(seq, tcp_ctrl.snd_nxt);
+            const buf = try engine.pool.alloc(0, 64);
+            @memcpy(buf.buf_addr[0..64], &frame);
+            buf.data_len = 64;
+            batch[k] = buf;
+            seq +%= 9;
+        }
+        engine.ingestBatch(&batch, 0);
+        drainEvents(&engine);
+    }
+    const elapsed_ns = getTimeNs() - start;
+
+    const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    std.debug.print("TCP RX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
+}

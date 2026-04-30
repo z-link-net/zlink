@@ -86,3 +86,7 @@ pub const mem_pool = @import("mem/pool.zig");
 pub const tcp_rtx = @import("l4/tcp/tcp_rtx.zig");
 /// @internal
 pub const session_table = @import("session/table.zig");
+/// @internal
+pub const tcp_table = @import("session/tcp_table.zig");
+/// @internal
+pub const udp_table = @import("session/udp_table.zig");

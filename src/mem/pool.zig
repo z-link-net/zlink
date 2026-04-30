@@ -13,6 +13,7 @@
 const std = @import("std");
 const core = @import("../core/types.zig");
 const buffer = @import("buffer.zig");
+const linux = std.os.linux;
 
 /// 内存池配置常量
 pub const POOL_SIZE_2048 = 131072; // 默认数据包缓冲池大小
@@ -36,6 +37,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         allocated_count: u32,
         owner_core: core.CoreId,
         initialized: bool,
+        mmap_size: usize,
 
         const BufferSlot = struct {
             meta: buffer.Buffer,
@@ -64,12 +66,26 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 .allocated_count = 0,
                 .owner_core = owner,
                 .initialized = false,
+                .mmap_size = 0,
             };
         }
 
         fn ensureInit(self: *Self) core.Error!void {
             if (self.initialized) return;
-            const slots = self.allocator.alloc(BufferSlot, pool_size) catch return core.Error.NoMem;
+            const byte_count = pool_size * @sizeOf(BufferSlot);
+            const aligned_count = (byte_count + 4095) & ~@as(usize, 4095);
+
+            const ptr = linux.mmap(
+                null,
+                aligned_count,
+                linux.PROT{ .READ = true, .WRITE = true },
+                linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                -1,
+                0,
+            );
+            if (ptr == std.math.maxInt(usize)) return core.Error.NoMem;
+
+            const slots: []BufferSlot = @as([*]BufferSlot, @ptrFromInt(ptr))[0..pool_size];
 
             for (slots, 0..) |*slot, i| {
                 slot.meta = buffer.Buffer.init(@ptrCast(&slot.data));
@@ -84,13 +100,16 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.free_head = 0;
             self.allocated_count = 0;
             self.initialized = true;
+            self.mmap_size = aligned_count;
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.initialized) self.allocator.free(self.buffers);
+            if (!self.initialized) return;
+            _ = linux.munmap(@ptrCast(self.buffers.ptr), self.mmap_size);
             self.buffers = undefined;
             self.free_head = null;
             self.initialized = false;
+            self.mmap_size = 0;
         }
 
         pub fn alloc(self: *Self, owner: core.CoreId) core.Error!*buffer.Buffer {
@@ -177,10 +196,16 @@ pub const Pool = struct {
     }
 
     pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, packet_headroom: u16) core.Error!Pool {
+        const slab_2048 = try SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048).init(allocator, owner);
+        errdefer _ = linux.munmap(@ptrCast(slab_2048.buffers.ptr), slab_2048.mmap_size);
+        const slab_512 = try SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512).init(allocator, owner);
+        errdefer _ = linux.munmap(@ptrCast(slab_512.buffers.ptr), slab_512.mmap_size);
+        const slab_256 = try SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256).init(allocator, owner);
+
         return Pool{
-            .slab_2048 = SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048).initEmpty(allocator, owner),
-            .slab_512 = SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512).initEmpty(allocator, owner),
-            .slab_256 = SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256).initEmpty(allocator, owner),
+            .slab_2048 = slab_2048,
+            .slab_512 = slab_512,
+            .slab_256 = slab_256,
             .owner_core = owner,
             .packet_headroom = packet_headroom,
         };

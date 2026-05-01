@@ -280,6 +280,8 @@ pub const Engine = struct {
     pending_tx: ?TxFrameMeta = null,
     pending_tx_data: [1500]u8 = undefined,
     tx_ring: spsc_ring_mod.SpscRing,
+    tx_buf_cache: [128]*buffer_mod.PacketBuf = undefined,
+    tx_buf_cache_count: u32 = 0,
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
@@ -392,6 +394,7 @@ pub const Engine = struct {
             .pending_tx = null,
             .pending_tx_data = undefined,
             .tx_ring = tx_ring,
+            .tx_buf_cache_count = 0,
             .pool = pool,
             .deadline = null,
             .last_now_ns = 0,
@@ -405,6 +408,11 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.reassembly.deinit(&self.pool);
         session_api.deinitEngine(self);
+        if (self.tx_buf_cache_count > 0) {
+            self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
+            self.tx_buf_cache_count = 0;
+        }
+        self.pool.deinit();
         self.allocator.free(self.recv_ready_event_idx);
         self.allocator.free(self.send_ready_event_idx);
     }
@@ -1237,6 +1245,43 @@ pub const Engine = struct {
     /// - `data` 由调用方拥有
     /// - 当前最小实现不保留 payload 内容，只建立待发送元数据占位
     /// - 后续实现应在调用期间 copy-in 到 Engine 内部发送结构
+    pub fn allocPacket(self: *Engine, size: u16) types.Error!*buffer_mod.PacketBuf {
+        const needed = size + self.pool.packet_headroom;
+        if (self.tx_buf_cache_count > 0) {
+            const buf = self.tx_buf_cache[self.tx_buf_cache_count - 1];
+            // 简单校验大小规格是否匹配 (目前 cache 主要服务于同规格的小包)
+            if (buf.buf_len >= needed) {
+                self.tx_buf_cache_count -= 1;
+                buf.refcnt = 1;
+                buf.ol_flags = 0;
+                buf.free_cb = null;
+                buf.free_ctx = null;
+                return buf;
+            } else {
+                // 如果规格不匹配，清空当前 cache 并释放（避免碎片）
+                self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
+                self.tx_buf_cache_count = 0;
+            }
+        }
+
+        var refill: [64]*buffer_mod.PacketBuf = undefined;
+        const n = self.pool.allocBatch(size, &refill);
+        if (n == 0) return types.Error.NoMem;
+
+        const last = refill[n - 1];
+        if (n > 1) {
+            const to_copy = @min(n - 1, self.tx_buf_cache.len);
+            for (refill[0..to_copy], 0..) |b, i| {
+                self.tx_buf_cache[i] = b;
+            }
+            self.tx_buf_cache_count = @intCast(to_copy);
+            if (n - 1 > to_copy) {
+                self.pool.freeBatch(refill[to_copy .. n - 1]);
+            }
+        }
+        return last;
+    }
+
     pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) types.Error!usize {
         return session_api.send(self, conn, data);
     }

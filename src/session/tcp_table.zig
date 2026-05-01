@@ -126,82 +126,64 @@ pub const TcpTable = struct {
         if (s.in_use and s.listener_generation == listener.generation) return s;
         return null;
     }
-
-    pub fn connectTcpHandle(self: *TcpTable, remote_ip: core.Ipv4Addr, remote_port: core.Port, socket_id: types.SocketId, conn_gen: types.HandleGeneration) core.Error!types.ConnHandle {
-        const idx = try self.alloc();
-        const s = self.getEntry(idx);
-        s.slot_index = @as(u32, @intCast(idx + 1));
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = 0, .remote_ip = remote_ip, .remote_port = remote_port };
-        s.addr_family = .ipv4;
-        s.state = .syn_sent;
-        s.tcp_state = .syn_sent;
-        s.conn_generation = conn_gen;
-        s.socket_id = socket_id;
-        return s.connHandle();
-    }
-
-    pub fn connectTcpHandleV6(self: *TcpTable, remote_ip: [16]u8, remote_port: core.Port, socket_id: types.SocketId, conn_gen: types.HandleGeneration) core.Error!types.ConnHandle {
-        const idx = try self.alloc();
-        const s = self.getEntry(idx);
-        s.slot_index = @as(u32, @intCast(idx + 1));
-        // NOTE: PcbKey only supports Ipv4 for now, we use Ipv4Addr(0) and store IPv6 in cold session if needed
-        // Or we might need to extend PcbKey. For now, let's keep consistency with current PcbKey.
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = 0, .remote_ip = 0, .remote_port = remote_port };
-        s.addr_family = .ipv6;
-        s.state = .syn_sent;
-        s.tcp_state = .syn_sent;
-        s.conn_generation = conn_gen;
-        s.socket_id = socket_id;
-
-        const cold = self.getCtrl(idx);
-        @memcpy(&cold.remote_ip6, &remote_ip);
-
-        return s.connHandle();
-    }
-
-    pub fn createTcpListenerHandle(self: *TcpTable, local_port: core.Port, socket_id: types.SocketId, listener_gen: types.HandleGeneration, seed: [16]u8) core.Error!types.ListenerHandle {
-        const idx = try self.alloc();
-        const s = self.getEntry(idx);
-        s.slot_index = @as(u32, @intCast(idx + 1));
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        s.addr_family = .ipv4;
-        s.state = .listening;
-        s.tcp_state = .listen;
-        s.listener_generation = listener_gen;
-        s.socket_id = socket_id;
-
-        const h1 = self.hashKey(s.key, seed);
-        self.bind(s, h1);
-
-        return s.listenerHandle();
-    }
-
-    pub fn createTcpListenerHandleV6(self: *TcpTable, local_port: core.Port, socket_id: types.SocketId, listener_gen: types.HandleGeneration, seed: [16]u8) core.Error!types.ListenerHandle {
-        const idx = try self.alloc();
-        const s = self.getEntry(idx);
-        s.slot_index = @as(u32, @intCast(idx + 1));
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        s.addr_family = .ipv6;
-        s.state = .listening;
-        s.tcp_state = .listen;
-        s.listener_generation = listener_gen;
-        s.socket_id = socket_id;
-
-        const h1 = self.hashKey(s.key, seed);
-        self.bind(s, h1);
-
-        return s.listenerHandle();
-    }
-
-    pub fn createAcceptedTcpHandle(self: *TcpTable, local_port: core.Port, socket_id: types.SocketId, conn_gen: types.HandleGeneration) core.Error!types.ConnHandle {
-        const idx = try self.alloc();
-        const s = self.getEntry(idx);
-        s.slot_index = @as(u32, @intCast(idx + 1));
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        s.state = .established;
-        s.tcp_state = .established;
-        s.conn_generation = conn_gen;
-        s.socket_id = socket_id;
-        return s.connHandle();
-    }
 };
+
+pub fn indexTcpPcb(pcb_index: []u32, session: *const TcpSessionEntry) void {
+    if (session.pcb_id == types.PCB_ID_INVALID) return;
+
+    const slot_idx = session.slot_index - 1;
+    const mask: u32 = @as(u32, @intCast(pcb_index.len - 1));
+    var pos = session.pcb_id & mask;
+    var first_tombstone: u32 = common.INVALID_IDX;
+    var probes: usize = 0;
+    while (probes < pcb_index.len) : (probes += 1) {
+        const existing = pcb_index[pos];
+        if (existing == common.INVALID_IDX) {
+            const target = if (first_tombstone != common.INVALID_IDX) first_tombstone else pos;
+            pcb_index[target] = slot_idx;
+            return;
+        }
+        if (existing == common.TOMBSTONE_IDX) {
+            if (first_tombstone == common.INVALID_IDX) first_tombstone = pos;
+        } else if (existing == slot_idx) {
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+
+    if (first_tombstone != common.INVALID_IDX) pcb_index[first_tombstone] = slot_idx;
+}
+
+pub fn removeTcpPcbIndex(pcb_index: []u32, pcb_id: types.PcbId, slot_idx: u32) void {
+    if (pcb_id == types.PCB_ID_INVALID) return;
+
+    const mask: u32 = @as(u32, @intCast(pcb_index.len - 1));
+    var pos = pcb_id & mask;
+    var probes: usize = 0;
+    while (probes < pcb_index.len) : (probes += 1) {
+        const existing = pcb_index[pos];
+        if (existing == common.INVALID_IDX) return;
+        if (existing == slot_idx) {
+            pcb_index[pos] = common.TOMBSTONE_IDX;
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+pub fn getByPcb(pcb_index: []const u32, tcp_hot: []const TcpSessionEntry, pcb_id: types.PcbId) ?*TcpSessionEntry {
+    if (pcb_id == types.PCB_ID_INVALID) return null;
+    const mask: u32 = @as(u32, @intCast(pcb_index.len - 1));
+    var pos = pcb_id & mask;
+    var probes: usize = 0;
+    while (probes < pcb_index.len) : (probes += 1) {
+        const slot_idx = pcb_index[pos];
+        if (slot_idx == common.INVALID_IDX) return null;
+        if (slot_idx != common.TOMBSTONE_IDX and slot_idx < tcp_hot.len) {
+            const s = &tcp_hot[slot_idx];
+            if (s.in_use and s.pcb_id == pcb_id) return @constCast(s);
+        }
+        pos = (pos + 1) & mask;
+    }
+    return null;
+}

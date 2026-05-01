@@ -100,7 +100,6 @@ pub fn deinitEngine(self: anytype) void {
     self.timer.deinit();
     self.sessions.deinit();
     self.routes.deinit();
-    self.pool.deinit();
 }
 
 pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types.Error!void {
@@ -781,7 +780,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 }
 
 pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
-    const buf = self.pool.allocFast(meta.frame_len) catch {
+    const buf = self.allocPacket(meta.frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };

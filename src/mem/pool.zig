@@ -154,6 +154,43 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             return &slot.meta;
         }
 
+        pub fn allocBatch(self: *Self, out: []*buffer.Buffer) usize {
+            self.ensureInit() catch return 0;
+            var i: usize = 0;
+            while (i < out.len) : (i += 1) {
+                const idx = self.free_head orelse break;
+                const slot = &self.buffers[idx];
+                self.free_head = slot.next_free;
+                self.allocated_count += 1;
+
+                slot.meta.owner_core = self.owner_core;
+                slot.meta.refcnt = 1;
+                slot.meta.ol_flags = 0;
+                slot.meta.free_cb = null;
+                slot.meta.free_ctx = null;
+                slot.meta.data_off = size;
+                slot.meta.data_len = 0;
+                slot.meta.next = null;
+                out[i] = &slot.meta;
+            }
+            return i;
+        }
+
+        pub fn freeBatch(self: *Self, bufs: []const *buffer.Buffer) void {
+            if (!self.initialized) return;
+            for (bufs) |buf| {
+                buf.refcnt = 0;
+                const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
+                const offset = @intFromPtr(slot_ptr) - @intFromPtr(self.buffers.ptr);
+                const idx = offset / @sizeOf(BufferSlot);
+
+                const slot = &self.buffers[idx];
+                slot.next_free = self.free_head;
+                self.free_head = @intCast(idx);
+                self.allocated_count -= 1;
+            }
+        }
+
         pub fn free(self: *Self, buf: *buffer.Buffer) void {
             if (!self.initialized) return;
             const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
@@ -261,6 +298,31 @@ pub const Pool = struct {
         }
 
         return core.Error.NoMem;
+    }
+
+    pub fn allocBatch(self: *Pool, requested_size: u16, out: []*buffer.Buffer) usize {
+        const needed = requested_size + self.packet_headroom;
+        if (needed <= BUFFER_SIZE_256) {
+            return self.slab_256.allocBatch(out);
+        } else if (needed <= BUFFER_SIZE_512) {
+            return self.slab_512.allocBatch(out);
+        } else if (needed <= BUFFER_SIZE_2048) {
+            return self.slab_2048.allocBatch(out);
+        }
+        return 0;
+    }
+
+    pub fn freeBatch(self: *Pool, bufs: []const *buffer.Buffer) void {
+        for (bufs) |buf| {
+            const slab_size = buf.buf_len;
+            if (slab_size == BUFFER_SIZE_2048) {
+                self.slab_2048.free(buf);
+            } else if (slab_size == BUFFER_SIZE_512) {
+                self.slab_512.free(buf);
+            } else if (slab_size == BUFFER_SIZE_256) {
+                self.slab_256.free(buf);
+            }
+        }
     }
 
     /// 释放一个缓冲区

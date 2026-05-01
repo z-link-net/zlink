@@ -49,52 +49,7 @@ pub const SessionTable = struct {
     next_listener_generation: u32 = 1,
     next_ephemeral_port: u16 = 49152,
 
-    inline fn pcbIndexMask(self: *const SessionTable) u32 {
-        return @as(u32, @intCast(self.pcb_index.len - 1));
-    }
-
-    fn indexTcpPcb(self: *SessionTable, session: *const TcpSessionEntry) void {
-        if (session.pcb_id == types.PCB_ID_INVALID) return;
-
-        const slot_idx = session.slot_index - 1;
-        var pos = session.pcb_id & self.pcbIndexMask();
-        var first_tombstone: u32 = INVALID_IDX;
-        var probes: usize = 0;
-        while (probes < self.pcb_index.len) : (probes += 1) {
-            const existing = self.pcb_index[pos];
-            if (existing == INVALID_IDX) {
-                const target = if (first_tombstone != INVALID_IDX) first_tombstone else pos;
-                self.pcb_index[target] = slot_idx;
-                return;
-            }
-            if (existing == TOMBSTONE_IDX) {
-                if (first_tombstone == INVALID_IDX) first_tombstone = pos;
-            } else if (existing == slot_idx) {
-                return;
-            }
-            pos = (pos + 1) & self.pcbIndexMask();
-        }
-
-        if (first_tombstone != INVALID_IDX) self.pcb_index[first_tombstone] = slot_idx;
-    }
-
-    fn removeTcpPcbIndex(self: *SessionTable, pcb_id: types.PcbId, slot_idx: u32) void {
-        if (pcb_id == types.PCB_ID_INVALID) return;
-
-        var pos = pcb_id & self.pcbIndexMask();
-        var probes: usize = 0;
-        while (probes < self.pcb_index.len) : (probes += 1) {
-            const existing = self.pcb_index[pos];
-            if (existing == INVALID_IDX) return;
-            if (existing == slot_idx) {
-                self.pcb_index[pos] = TOMBSTONE_IDX;
-                return;
-            }
-            pos = (pos + 1) & self.pcbIndexMask();
-        }
-    }
-
-    fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
+    pub fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
         if (id == SOCKET_ID_INVALID) return;
         var pos = id & (self.socket_index.len - 1);
         var probes: usize = 0;
@@ -255,18 +210,22 @@ pub const SessionTable = struct {
         return null;
     }
 
-    pub fn getByListenerHandle(self: *const SessionTable, listener: types.ListenerHandle) ?*TcpSessionEntry {
+    pub fn getByListenerHandle(self: *SessionTable, listener: types.ListenerHandle) ?*TcpSessionEntry {
         if (listener.slot == 0 or listener.slot > MAX_SESSIONS) return null;
         const s = &self.tcp.hot[listener.slot - 1];
         if (s.in_use and s.listener_generation == listener.generation) return s;
         return null;
     }
 
-    pub fn getBySocket(self: *const SessionTable, socket_id: types.SocketId) ?*TcpSessionEntry {
+    pub fn getBySocket(self: *SessionTable, socket_id: types.SocketId) ?*TcpSessionEntry {
         for (self.tcp.hot) |*s| {
             if (s.in_use and s.socket_id == socket_id) return s;
         }
         return null;
+    }
+
+    pub fn getByPcb(self: *const SessionTable, pcb_id: types.PcbId) ?*TcpSessionEntry {
+        return tcp_table_mod.getByPcb(self.pcb_index, self.tcp.hot, pcb_id);
     }
 
     pub fn createUdpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
@@ -325,7 +284,7 @@ pub const SessionTable = struct {
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
         self.next_pcb_id += 1;
-        self.indexTcpPcb(s);
+        tcp_table_mod.indexTcpPcb(self.pcb_index, s);
         self.indexSocketId(s.socket_id, idx);
         const tcp_ctrl = &self.tcp.cold[idx];
         tcp_ctrl.snd_wnd = 65535;
@@ -357,7 +316,7 @@ pub const SessionTable = struct {
         self.next_socket_id += 1;
         self.next_conn_generation += 1;
         self.next_pcb_id += 1;
-        self.indexTcpPcb(s);
+        tcp_table_mod.indexTcpPcb(self.pcb_index, s);
 
         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
         self.tcp.bind(s, h1);
@@ -367,22 +326,6 @@ pub const SessionTable = struct {
         tcp_ctrl.rcv_wnd = 65535;
 
         return s.connHandle();
-    }
-
-    pub fn getByPcb(self: *const SessionTable, pcb_id: types.PcbId) ?*TcpSessionEntry {
-        if (pcb_id == types.PCB_ID_INVALID) return null;
-        var pos = pcb_id & self.pcbIndexMask();
-        var probes: usize = 0;
-        while (probes < self.pcb_index.len) : (probes += 1) {
-            const slot_idx = self.pcb_index[pos];
-            if (slot_idx == INVALID_IDX) return null;
-            if (slot_idx != TOMBSTONE_IDX and slot_idx < self.tcp.hot.len) {
-                const s = &self.tcp.hot[slot_idx];
-                if (s.in_use and s.pcb_id == pcb_id) return s;
-            }
-            pos = (pos + 1) & self.pcbIndexMask();
-        }
-        return null;
     }
 
     pub fn setLookupStatsEnabled(self: *SessionTable, enabled: bool) void {
@@ -445,7 +388,7 @@ pub const SessionTable = struct {
             if (s.in_use and s.socket_id == socket_id) {
                 const h1 = self.tcp.hashKey(s.key, self.hash_seed);
                 self.tcp.unbind(s, h1);
-                self.removeTcpPcbIndex(s.pcb_id, slot);
+                tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
                 self.unindexSocketId(socket_id);
                 self.tcp.free(slot);
                 return;
@@ -478,7 +421,7 @@ pub const SessionTable = struct {
             if (s.in_use) {
                 const h1 = self.tcp.hashKey(s.key, self.hash_seed);
                 self.tcp.unbind(s, h1);
-                self.removeTcpPcbIndex(s.pcb_id, slot_idx);
+                tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);
             }
         }
         self.tcp.free(slot_idx);

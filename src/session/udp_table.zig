@@ -85,18 +85,4 @@ pub const UdpTable = struct {
         if (s.in_use and s.conn_generation == conn.generation) return s;
         return null;
     }
-
-    pub fn createUdpHandle(self: *UdpTable, local_port: core.Port, socket_id: types.SocketId, conn_gen: types.HandleGeneration, max_sessions: u32, seed: [16]u8) core.Error!types.ConnHandle {
-        const idx = try self.alloc();
-        const s = self.getEntry(idx);
-        s.slot_index = @as(u32, @intCast(idx + 1 + max_sessions));
-        s.key = .{ .proto = .udp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        s.conn_generation = conn_gen;
-        s.socket_id = socket_id;
-
-        const h1 = self.hashKey(s.key, seed);
-        self.bind(s, h1);
-
-        return s.connHandle();
-    }
 };

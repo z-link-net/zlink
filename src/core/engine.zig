@@ -1342,6 +1342,22 @@ pub const Engine = struct {
         return session_api.abort(self, conn);
     }
 
+    pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!types.SockOpt {
+        return session_api.getSockOpt(self, conn);
+    }
+
+    pub fn setSockOpt(self: *Engine, conn: ConnHandle, opt: types.SockOpt) types.Error!void {
+        return session_api.setSockOpt(self, conn, opt);
+    }
+
+    pub fn getSockName(self: *Engine, conn: ConnHandle) types.Error!types.SockAddr {
+        return session_api.getSockName(self, conn);
+    }
+
+    pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!types.SockAddr {
+        return session_api.getPeerName(self, conn);
+    }
+
     // ═══════════════════════════════════════════════════════════════════════════
     // MARK: - TX 路径（帧序列化 / 发送队列）
     // 序列化实现在 engine_tx.zig；本节负责状态更新与统计

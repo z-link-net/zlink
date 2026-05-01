@@ -90,6 +90,36 @@ pub const RouteTable = struct {
         try self.incrementalUpdate(entry_idx);
     }
 
+    pub fn removeRoute(self: *RouteTable, prefix: core.Ipv4Addr, mask_len: u8) !void {
+        if (mask_len > 32) return error.InvalidMask;
+
+        var found_idx: ?u32 = null;
+        for (self.entries.items, 0..) |entry, idx| {
+            if (idx == 0) continue;
+            if (entry.prefix == prefix and entry.mask_len == mask_len) {
+                found_idx = @intCast(idx);
+                break;
+            }
+        }
+
+        const target_idx = found_idx orelse return;
+
+        if (target_idx == self.default_route_idx) {
+            self.default_route_idx = 0;
+        }
+
+        _ = self.entries.orderedRemove(target_idx);
+
+        for (self.entries.items, 0..) |*entry, idx| {
+            if (idx == 0) continue;
+            if (entry.mask_len == 0 and self.default_route_idx == 0) {
+                self.default_route_idx = @intCast(idx);
+            }
+        }
+
+        try self.rebuild();
+    }
+
     /// 增量更新路由表
     fn incrementalUpdate(self: *RouteTable, entry_idx: u32) !void {
         const dir24 = self.dir24 orelse return;

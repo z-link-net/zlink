@@ -738,6 +738,23 @@ test "engine get and set sock opt" {
     try testing.expectEqual(@as(u32, 1048576), new_opt.recv_buf_size);
 }
 
+test "engine getsockname and getpeername" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0x0A000001, 443);
+    _ = engine.pollEvent();
+
+    const local = try engine.getSockName(conn);
+    try testing.expectEqual(@as(types.Port, 49152), local.port);
+
+    const peer = try engine.getPeerName(conn);
+    try testing.expectEqual(@as(types.Ipv4Addr, 0x0A000001), peer.ip);
+    try testing.expectEqual(@as(types.Port, 443), peer.port);
+}
+
 test "engine openUdp6 allocates ipv6 udp connection handle" {
     const testing = std.testing;
 

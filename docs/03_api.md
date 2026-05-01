@@ -46,6 +46,13 @@ pub fn initWithCc(
     cc: CongestionControl,
 ) Error!Engine
 
+pub fn initWithFull(
+    allocator: std.mem.Allocator,
+    cfg: Config,
+    cc: CongestionControl,
+    platform: Platform,
+) Error!Engine
+
 pub fn deinit(self: *Engine) void
 pub fn advance(self: *Engine, now_ns: u64) Error!void
 pub fn pollEvent(self: *Engine) ?Event
@@ -351,20 +358,22 @@ pub fn pollEvents(self: *Engine, out: []Event) usize
 
 ## 帧处理
 
-### ingestFrame
+### ingestBatch
 
-接收并处理一个网络帧。
+接收并处理一批原始网络帧。配合高性能驱动（如 DPDK, AF_XDP）使用。
 
 ```zig
-pub fn ingestFrame(self: *Engine, frame: Frame) Error!void
+pub fn ingestBatch(self: *Engine, frames: []const *PacketBuf, now_ns: u64) void
 ```
 
 **参数**：
-- `frame`：网络帧数据
+- `frames`：`PacketBuf` 指针数组
+- `now_ns`：当前纳秒时间戳
 
 **说明**：
-- 当前 RX 路径遇到 IPv4 分片会直接丢弃，并返回 `NotSupported`。
-- 不支持的 IPv4 协议号或不支持的 IPv6 Next Header 也会返回 `NotSupported`。
+- 内部采用 AVX-512 向量化解析优化。
+- 会自动处理 L2 解析、L3/L4 分发以及会话匹配。
+- 采用零拷贝设计，`PacketBuf` 应从 `Engine.pool` 分配。
 
 **稳定性**：`STABLE`
 
@@ -414,9 +423,13 @@ pub const Config = struct {
     tables: TableConfig = .{},
     timers: TimerConfig = .{},
     tcp: TcpConfig = .{},
+    hash_seed: ?[16]u8 = null,
     enable_stats: bool = true,
     debug_mode: bool = false,
+    single_threaded: bool = true,
+    offload: OffloadConfig = .{},
 }
+```
 ```
 
 ### defaultConfig
@@ -450,15 +463,22 @@ pub const Error = error{
 ```zig
 pub const Stats = struct {
     rx_frames: u64 = 0,
-    rx_bytes: u64 = 0,
     tx_frames: u64 = 0,
-    tx_bytes: u64 = 0,
+    dropped_frames: u64 = 0,
+    udp_datagrams: u64 = 0,
     tcp_segments: u64 = 0,
     rx_dropped_unsupported_proto: u64 = 0,
     rx_dropped_invalid_frame: u64 = 0,
     rx_dropped_checksum_fail: u64 = 0,
     tx_dropped_queue_full: u64 = 0,
+    pool_alloc_failures: u64 = 0,
+    rx_ring_alloc_failures: u64 = 0,
+    session_lookup_hits: u64 = 0,
+    session_lookup_misses: u64 = 0,
+    tx_ring_depth: u32 = 0,
+    event_queue_depth: u32 = 0,
 }
+```
 ```
 
 ### getStats

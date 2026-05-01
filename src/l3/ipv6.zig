@@ -66,13 +66,45 @@ pub const Ipv6Hdr = struct {
 /// IPv6解析结果
 /// IPv6 parse result
 pub const Ipv6View = struct {
-    /// IPv6头
     hdr: Ipv6Hdr,
-    /// 负载偏移量
     payload_offset: u16,
-    /// 负载长度
     payload_len: u16,
 };
+
+pub const Ipv6FragHdr = struct {
+    next_header: u8,
+    reserved: u8,
+    frag_offset: u16,
+    more: bool,
+    id: u32,
+};
+
+pub const IPV6_FRAG_HDR_SIZE: u16 = 8;
+
+pub fn parseFragHdr(data: []const u8, offset: u16) core.Error!Ipv6FragHdr {
+    if (offset + IPV6_FRAG_HDR_SIZE > data.len) return core.Error.Invalid;
+
+    const base = data[offset..];
+    const frag_off_raw = std.mem.readInt(u16, base[2..4], .big);
+    return Ipv6FragHdr{
+        .next_header = base[0],
+        .reserved = base[1],
+        .frag_offset = (frag_off_raw >> 3) & 0x1FFF,
+        .more = (frag_off_raw & 0x0001) != 0,
+        .id = std.mem.readInt(u32, base[4..8], .big),
+    };
+}
+
+pub fn isFragmented(next_header: u8) bool {
+    return next_header == IPV6_NEXT_FRAGMENT;
+}
+
+pub const ExtHdrResult = struct {
+    final_next: u8,
+    payload_offset: u16,
+};
+
+pub const IPV6_MAX_EXT_HOPS: u8 = 8;
 
 /// 获取IPv6版本
 /// Get IPv6 version (hdr fields in native byte order)
@@ -129,6 +161,54 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
         .hdr = hdr,
         .payload_offset = IPV6_HDR_SIZE,
         .payload_len = payload_len,
+    };
+}
+
+pub fn parseExtHeaders(data: []const u8, base_offset: u16, first_next: u8) core.Error!ExtHdrResult {
+    var next_hdr = first_next;
+    var offset: u16 = base_offset;
+    var hops: u8 = 0;
+
+    while (switch (next_hdr) {
+        IPV6_NEXT_HOPBYHOP,
+        IPV6_NEXT_ROUTING,
+        IPV6_NEXT_DSTOPTS,
+        IPV6_NEXT_FRAGMENT,
+        IPV6_NEXT_AUTH,
+        => true,
+        else => false,
+    }) {
+        if (hops >= IPV6_MAX_EXT_HOPS) return core.Error.Invalid;
+        hops += 1;
+
+        if (offset + 2 > data.len) return core.Error.Invalid;
+
+        const new_next = data[offset];
+        const hdr_len_raw = data[offset + 1];
+
+        switch (next_hdr) {
+            IPV6_NEXT_FRAGMENT => {
+                if (offset + 8 > data.len) return core.Error.Invalid;
+                offset += 8;
+            },
+            IPV6_NEXT_AUTH => {
+                const total_len = (@as(u16, hdr_len_raw) + 2) * 4;
+                if (offset + total_len > data.len) return core.Error.Invalid;
+                offset += total_len;
+            },
+            else => {
+                const total_len = (@as(u16, hdr_len_raw) + 1) * 8;
+                if (offset + total_len > data.len) return core.Error.Invalid;
+                offset += total_len;
+            },
+        }
+
+        next_hdr = new_next;
+    }
+
+    return ExtHdrResult{
+        .final_next = next_hdr,
+        .payload_offset = offset,
     };
 }
 
@@ -405,4 +485,99 @@ test "ipv6 parse checks minimal limits and structural faults" {
     try write(&buf, hdr_zero);
     const parsed_zero = try parse(&buf);
     try testing.expectEqual(@as(u16, 0), parsed_zero.payload_len);
+}
+
+test "ipv6 parseExtHeaders skips hop-by-hop then finds TCP" {
+    const testing = std.testing;
+
+    var pkt: [128]u8 = undefined;
+    @memset(&pkt, 0);
+
+    const base: u16 = 40;
+    pkt[base + 0] = IPV6_NEXT_TCP;
+    pkt[base + 1] = 0;
+    const result = try parseExtHeaders(&pkt, base, IPV6_NEXT_HOPBYHOP);
+    try testing.expectEqual(IPV6_NEXT_TCP, result.final_next);
+    try testing.expectEqual(@as(u16, 48), result.payload_offset);
+}
+
+test "ipv6 parseExtHeaders traverses routing then destination options" {
+    const testing = std.testing;
+
+    var pkt: [256]u8 = undefined;
+    @memset(&pkt, 0);
+
+    var off: u16 = 40;
+    pkt[off + 0] = IPV6_NEXT_DSTOPTS;
+    pkt[off + 1] = 1;
+    off += 16;
+
+    pkt[off + 0] = IPV6_NEXT_UDP;
+    pkt[off + 1] = 0;
+    off += 8;
+
+    const result = try parseExtHeaders(&pkt, 40, IPV6_NEXT_ROUTING);
+    try testing.expectEqual(IPV6_NEXT_UDP, result.final_next);
+    try testing.expectEqual(off, result.payload_offset);
+}
+
+test "ipv6 parseExtHeaders handles fragment header" {
+    const testing = std.testing;
+
+    var pkt: [128]u8 = undefined;
+    @memset(&pkt, 0);
+
+    const base: u16 = 40;
+    pkt[base + 0] = IPV6_NEXT_ICMPV6;
+    pkt[base + 1] = 0;
+    pkt[base + 2] = 0;
+    pkt[base + 3] = 0;
+    pkt[base + 4] = 0;
+    pkt[base + 5] = 0;
+    pkt[base + 6] = 0;
+    pkt[base + 7] = 0;
+
+    const result = try parseExtHeaders(&pkt, base, IPV6_NEXT_FRAGMENT);
+    try testing.expectEqual(IPV6_NEXT_ICMPV6, result.final_next);
+    try testing.expectEqual(@as(u16, 48), result.payload_offset);
+}
+
+test "ipv6 parseExtHeaders rejects too many hops" {
+    const testing = std.testing;
+
+    var pkt: [512]u8 = undefined;
+    @memset(&pkt, 0);
+
+    var off: u16 = 40;
+    var i: u8 = 0;
+    while (i < IPV6_MAX_EXT_HOPS + 1) : (i += 1) {
+        pkt[off + 0] = IPV6_NEXT_DSTOPTS;
+        pkt[off + 1] = 0;
+        off += 8;
+    }
+    pkt[off - 8 + 0] = IPV6_NEXT_TCP;
+
+    try testing.expectError(core.Error.Invalid, parseExtHeaders(&pkt, 40, IPV6_NEXT_DSTOPTS));
+}
+
+test "ipv6 parseExtHeaders stops at ESP" {
+    const testing = std.testing;
+
+    var pkt: [128]u8 = undefined;
+    @memset(&pkt, 0);
+
+    const result = try parseExtHeaders(&pkt, 40, IPV6_NEXT_ENCAPSEC);
+    try testing.expectEqual(IPV6_NEXT_ENCAPSEC, result.final_next);
+    try testing.expectEqual(@as(u16, 40), result.payload_offset);
+}
+
+test "ipv6 parseExtHeaders no extension headers" {
+    const testing = std.testing;
+
+    var pkt: [128]u8 = undefined;
+    @memset(&pkt, 0);
+
+    const result = try parseExtHeaders(&pkt, 40, IPV6_NEXT_TCP);
+    try testing.expectEqual(IPV6_NEXT_TCP, result.final_next);
+    try testing.expectEqual(@as(u16, 40), result.payload_offset);
 }

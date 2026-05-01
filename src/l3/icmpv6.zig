@@ -82,11 +82,34 @@ pub const NeighborSolicit = struct {
 /// Neighbor Advertisement message
 pub const NeighborAdvert = struct {
     hdr: Icmpv6Hdr,
-    /// 标志位 (R=路由器, S=请求, O=覆盖)
     flags: u32,
-    /// 目标地址
     target_addr: core.Ipv6Addr,
 };
+
+pub const RouterSolicit = struct {
+    hdr: Icmpv6Hdr,
+    reserved: u32,
+};
+
+pub const RouterAdvert = struct {
+    hdr: Icmpv6Hdr,
+    hop_limit: u8,
+    flags: u8,
+    router_lifetime: u16,
+    reachable_time: u32,
+    retrans_timer: u32,
+};
+
+pub const PrefixInfo = struct {
+    prefix_len: u8,
+    flags: u8,
+    valid_lifetime: u32,
+    preferred_lifetime: u32,
+    prefix: core.Ipv6Addr,
+};
+
+pub const PREFIX_FLAG_ON_LINK: u8 = 0x80;
+pub const PREFIX_FLAG_AUTO: u8 = 0x40;
 
 /// NDP选项类型
 /// NDP option types
@@ -283,14 +306,139 @@ pub fn buildNeighborAdvert(target: core.Ipv6Addr, mac: core.MacAddr, is_router: 
     @memcpy(opt_space[26..32], &mac);
 }
 
+pub fn buildRouterSolicit(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, src_mac: core.MacAddr, buf: *mem.Buffer) core.Error!void {
+    const opt_space = try mem.prepend(buf, 8);
+    opt_space[0] = NDP_OPT_SRC_LINK_ADDR;
+    opt_space[1] = 1;
+    @memcpy(opt_space[2..8], &src_mac);
+
+    const hdr_space = try mem.prepend(buf, 8);
+    hdr_space[0] = ICMPV6_ROUTER_SOLICIT;
+    hdr_space[1] = 0;
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
+    std.mem.writeInt(u32, hdr_space[4..8], 0, .big);
+
+    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
+}
+
+pub fn buildRouterSolicitNoOption(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, buf: *mem.Buffer) core.Error!void {
+    const hdr_space = try mem.prepend(buf, 8);
+    hdr_space[0] = ICMPV6_ROUTER_SOLICIT;
+    hdr_space[1] = 0;
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
+    std.mem.writeInt(u32, hdr_space[4..8], 0, .big);
+
+    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
+}
+
+pub fn buildRouterAdvert(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, hop_limit: u8, is_router: bool, lifetime: u16, reachable_time: u32, retrans_timer: u32, src_mac: core.MacAddr, buf: *mem.Buffer) core.Error!void {
+    const opt_space = try mem.prepend(buf, 8);
+    opt_space[0] = NDP_OPT_SRC_LINK_ADDR;
+    opt_space[1] = 1;
+    @memcpy(opt_space[2..8], &src_mac);
+
+    const hdr_space = try mem.prepend(buf, 16);
+    hdr_space[0] = ICMPV6_ROUTER_ADVERT;
+    hdr_space[1] = hop_limit;
+    var flags: u8 = 0;
+    if (is_router) flags |= 0x80;
+    hdr_space[2] = flags;
+    std.mem.writeInt(u16, hdr_space[3..5], lifetime, .big);
+    std.mem.writeInt(u32, hdr_space[5..9], reachable_time, .big);
+    std.mem.writeInt(u32, hdr_space[9..13], retrans_timer, .big);
+    std.mem.writeInt(u32, hdr_space[13..17], 0, .big);
+
+    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
+}
+
+pub fn parseRouterSolicit(data: []const u8) core.Error!RouterSolicit {
+    if (data.len < 8) return core.Error.Invalid;
+    return RouterSolicit{
+        .hdr = Icmpv6Hdr{
+            .msg_type = data[0],
+            .code = data[1],
+            .checksum = std.mem.readInt(u16, data[2..4], .big),
+        },
+        .reserved = std.mem.readInt(u32, data[4..8], .big),
+    };
+}
+
+pub fn parseRouterAdvert(data: []const u8) core.Error!RouterAdvert {
+    if (data.len < 16) return core.Error.Invalid;
+    return RouterAdvert{
+        .hdr = Icmpv6Hdr{
+            .msg_type = data[0],
+            .code = data[1],
+            .checksum = std.mem.readInt(u16, data[2..4], .big),
+        },
+        .hop_limit = data[4],
+        .flags = data[5],
+        .router_lifetime = std.mem.readInt(u16, data[6..8], .big),
+        .reachable_time = std.mem.readInt(u32, data[8..12], .big),
+        .retrans_timer = std.mem.readInt(u32, data[12..16], .big),
+    };
+}
+
+pub fn parsePrefixInfo(data: []const u8) core.Error!PrefixInfo {
+    if (data.len < 32) return core.Error.Invalid;
+    var prefix: core.Ipv6Addr = undefined;
+    @memcpy(&prefix, data[16..32]);
+    return PrefixInfo{
+        .prefix_len = data[0],
+        .flags = data[1],
+        .valid_lifetime = std.mem.readInt(u32, data[4..8], .big),
+        .preferred_lifetime = std.mem.readInt(u32, data[8..12], .big),
+        .prefix = prefix,
+    };
+}
+
 /// 处理ICMPv6消息
 pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr, now_ns: u64) core.Error!void {
-    _ = src_ip;
     const hdr = try parse(buf);
     const data = mem.slice(buf);
 
     switch (hdr.msg_type) {
         ICMPV6_ECHO_REQUEST => {},
+        ICMPV6_ROUTER_SOLICIT => {
+            if (buf.data_len >= 8) {
+                var offset: usize = 8;
+                while (offset + 2 <= data.len) {
+                    const opt_type = data[offset];
+                    const opt_len_bytes = @as(usize, data[offset + 1]) * 8;
+                    if (opt_len_bytes == 0) break;
+                    if (offset + opt_len_bytes > data.len) break;
+                    if (opt_type == NDP_OPT_SRC_LINK_ADDR and opt_len_bytes >= 8) {
+                        var mac: core.MacAddr = undefined;
+                        @memcpy(&mac, data[offset + 2 .. offset + 8]);
+                        cache.insert(src_ip, mac, false, now_ns);
+                    }
+                    offset += opt_len_bytes;
+                }
+            }
+        },
+        ICMPV6_ROUTER_ADVERT => {
+            if (buf.data_len >= 16) {
+                const ra = try parseRouterAdvert(data);
+                const is_router = (ra.flags & 0x80) != 0;
+
+                var offset: usize = 16;
+                while (offset + 2 <= data.len) {
+                    const opt_type = data[offset];
+                    const opt_len_bytes = @as(usize, data[offset + 1]) * 8;
+                    if (opt_len_bytes == 0) break;
+                    if (offset + opt_len_bytes > data.len) break;
+                    if (opt_type == NDP_OPT_SRC_LINK_ADDR and opt_len_bytes >= 8) {
+                        var mac: core.MacAddr = undefined;
+                        @memcpy(&mac, data[offset + 2 .. offset + 8]);
+                        cache.insert(src_ip, mac, is_router, now_ns);
+                    }
+                    offset += opt_len_bytes;
+                }
+            }
+        },
         ICMPV6_NEIGHBOR_SOLICIT => {
             if (buf.data_len >= 24) {
                 // handle solicit if needed
@@ -369,4 +517,109 @@ test "icmpv6 echo request" {
     try testing.expectEqual(ICMPV6_ECHO_REQUEST, msg.hdr.msg_type);
     try testing.expect(msg.hdr.checksum != 0);
     try testing.expectEqual(checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)), msg.hdr.checksum);
+}
+
+test "icmpv6 router solicit build and parse" {
+    const testing = std.testing;
+
+    var data: [128]u8 = undefined;
+    var buf = mem.Buffer{
+        .buf_addr = &data,
+        .data_off = 128,
+        .data_len = 0,
+        .buf_len = 128,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+
+    const src_ip = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const dst_ip = [_]u8{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const src_mac = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+    try buildRouterSolicit(src_ip, dst_ip, src_mac, &buf);
+
+    const buf_data = mem.sliceConst(&buf);
+    const rs = try parseRouterSolicit(buf_data);
+    try testing.expectEqual(ICMPV6_ROUTER_SOLICIT, rs.hdr.msg_type);
+    try testing.expectEqual(@as(u32, 0), rs.reserved);
+
+    try testing.expect(buf.data_len >= 16);
+    try testing.expectEqual(@as(u8, NDP_OPT_SRC_LINK_ADDR), buf_data[8]);
+    try testing.expectEqual(@as(u8, 1), buf_data[9]);
+    try testing.expectEqualSlices(u8, &src_mac, buf_data[10..16]);
+}
+
+test "icmpv6 router advert build and parse" {
+    const testing = std.testing;
+
+    var data: [256]u8 = undefined;
+    var buf = mem.Buffer{
+        .buf_addr = &data,
+        .data_off = 256,
+        .data_len = 0,
+        .buf_len = 256,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+
+    const src_ip = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const dst_ip = [_]u8{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const src_mac = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+    try buildRouterAdvert(src_ip, dst_ip, 64, true, 1800, 30000, 1000, src_mac, &buf);
+
+    const buf_data = mem.sliceConst(&buf);
+    const ra = try parseRouterAdvert(buf_data);
+    try testing.expectEqual(ICMPV6_ROUTER_ADVERT, ra.hdr.msg_type);
+    try testing.expectEqual(@as(u8, 64), ra.hop_limit);
+    try testing.expect(ra.flags & 0x80 != 0);
+    try testing.expectEqual(@as(u16, 1800), ra.router_lifetime);
+    try testing.expectEqual(@as(u32, 30000), ra.reachable_time);
+    try testing.expectEqual(@as(u32, 1000), ra.retrans_timer);
+}
+
+test "icmpv6 handleMsg processes router advert" {
+    const testing = std.testing;
+
+    var cache = NeighborCache.init();
+
+    var data: [256]u8 = undefined;
+    var buf = mem.Buffer{
+        .buf_addr = &data,
+        .data_off = 256,
+        .data_len = 0,
+        .buf_len = 256,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+
+    const src_ip = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const dst_ip = [_]u8{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const src_mac = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+
+    try buildRouterAdvert(src_ip, dst_ip, 64, true, 1800, 0, 0, src_mac, &buf);
+
+    try handleMsg(&cache, &buf, src_ip, 0);
+
+    const found = cache.lookup(src_ip, 0);
+    try testing.expect(found != null);
+    try testing.expectEqualSlices(u8, &src_mac, &found.?);
 }

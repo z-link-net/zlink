@@ -733,6 +733,60 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     return types.Error.NotFound;
 }
 
+pub fn getSockOpt(self: anytype, conn: ConnHandle) types.Error!types.SockOpt {
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        return self.sessions.getSockOptConst(session);
+    }
+    if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        return self.sessions.getSockOptUdp(session);
+    }
+    return types.Error.NotFound;
+}
+
+pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: types.SockOpt) types.Error!void {
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        self.sessions.setSockOpt(session, opt);
+        return;
+    }
+    if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        self.sessions.setSockOptUdp(session, opt);
+        return;
+    }
+    return types.Error.NotFound;
+}
+
+pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        return types.SockAddr{
+            .ip = session.key.local_ip,
+            .port = session.key.local_port,
+        };
+    }
+    if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        return types.SockAddr{
+            .ip = session.key.local_ip,
+            .port = session.key.local_port,
+        };
+    }
+    return types.Error.NotFound;
+}
+
+pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        return types.SockAddr{
+            .ip = session.key.remote_ip,
+            .port = session.key.remote_port,
+        };
+    }
+    if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        return types.SockAddr{
+            .ip = session.key.remote_ip,
+            .port = session.key.remote_port,
+        };
+    }
+    return types.Error.NotFound;
+}
+
 fn countActiveUdpSessions(self: anytype) u32 {
     return stats_impl.countActiveUdpSessions(&self.sessions);
 }

@@ -440,9 +440,31 @@ pub const SessionTable = struct {
     }
 
     pub fn getSockOptConst(self: *const SessionTable, session: *const TcpSessionEntry) types.SockOpt {
-        _ = self;
-        _ = session;
-        return std.mem.zeroes(types.SockOpt);
+        if (session.slot_index == 0) return std.mem.zeroes(types.SockOpt);
+        const idx = session.slot_index - 1;
+        if (idx >= self.sock_opts.len) return std.mem.zeroes(types.SockOpt);
+        return self.sock_opts[idx];
+    }
+
+    pub fn setSockOpt(self: *SessionTable, session: *const TcpSessionEntry, opt: types.SockOpt) void {
+        if (session.slot_index == 0) return;
+        const idx = session.slot_index - 1;
+        if (idx >= self.sock_opts.len) return;
+        self.sock_opts[idx] = opt;
+    }
+
+    pub fn getSockOptUdp(self: *const SessionTable, session: *const UdpSessionEntry) types.SockOpt {
+        if (session.slot_index <= MAX_SESSIONS) return std.mem.zeroes(types.SockOpt);
+        const idx = session.slot_index - MAX_SESSIONS - 1;
+        if (idx >= self.sock_opts.len) return std.mem.zeroes(types.SockOpt);
+        return self.sock_opts[idx];
+    }
+
+    pub fn setSockOptUdp(self: *SessionTable, session: *const UdpSessionEntry, opt: types.SockOpt) void {
+        if (session.slot_index <= MAX_SESSIONS) return;
+        const idx = session.slot_index - MAX_SESSIONS - 1;
+        if (idx >= self.sock_opts.len) return;
+        self.sock_opts[idx] = opt;
     }
 };
 

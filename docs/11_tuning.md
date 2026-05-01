@@ -47,9 +47,19 @@
   - `max_retrans`
   - `default_ctrl_window`
   - `rx_fastpath_enabled`
+  - `ooo_mode`
   - `tx_inline_payload_cap`
   - `icmp_rate_window_frames`
   - `icmp_rate_budget_frames`
+- `OffloadConfig.*`
+  - `rx_checksum`
+  - `tx_ip_checksum`
+  - `tx_tcp_checksum`
+  - `tx_udp_checksum`
+  - `tx_tso`
+- 全局核心开关
+  - `single_threaded`: **单线程模式开关**。开启后消除原子操作，适合绑定核心的 Worker。
+  - `hash_seed`: 哈希种子设置。
 
 ## 二、建议导出为连接级调参（Conn 级）
 

@@ -824,6 +824,9 @@ pub fn handleTcpRx(
 
         if (matched_fast) |session| {
             const conn = session.connHandle();
+            if (family == .ipv4) {
+                self.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
+            }
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, has_payload, has_ack, max_ooo_bytes, persist_interval_ns, true);
             if (outcome.free_buf) self.pool.free(buf);
             if (outcome.event_type) |event_type| {

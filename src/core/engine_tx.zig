@@ -99,8 +99,6 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
                 .tcp   => @intFromEnum(types.Proto.tcp),
                 .icmpv6 => return types.Error.NotSupported,
             };
-            const total_len: u16 = @intCast(l4_hdr_len + meta.payload_len + ipv4_mod.IPV4_HDR_MIN_SIZE - ipv4_mod.IPV4_HDR_MIN_SIZE);
-            _ = total_len;
             const ip_hdr = ipv4_mod.buildHeader(
                 cfg.iface.ip,
                 meta.dst_ip orelse 0,
@@ -163,20 +161,36 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
             off += udp_mod.UDP_HDR_SIZE;
         },
         .tcp => {
-            const use_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_TCP_CSUM) != 0 or
+            const use_tcp_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_TCP_CSUM) != 0 or
                                 (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
                                 cfg.offload.tx_tcp_checksum;
-            _ = use_offload;
             std.mem.writeInt(u16, out[off .. off + 2][0..2], meta.src_port, .big);
             std.mem.writeInt(u16, out[off + 2 .. off + 4][0..2], meta.dst_port, .big);
             std.mem.writeInt(u32, out[off + 4 .. off + 8][0..4], meta.tcp_seq_num, .big);
             std.mem.writeInt(u32, out[off + 8 .. off + 12][0..4], meta.tcp_ack_num, .big);
-            // data_offset(4b) | reserved(3b) | flags(9b)  → 0x5000 | flags
             const offset_flags: u16 = (5 << 12) | @as(u16, meta.tcp_flags);
             std.mem.writeInt(u16, out[off + 12 .. off + 14][0..2], offset_flags, .big);
-            std.mem.writeInt(u16, out[off + 14 .. off + 16][0..2], 65535, .big); // window
-            std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], 0, .big);     // checksum (offload)
-            std.mem.writeInt(u16, out[off + 18 .. off + 20][0..2], 0, .big);     // urgent
+            std.mem.writeInt(u16, out[off + 14 .. off + 16][0..2], 65535, .big);
+            if (!use_tcp_offload) {
+                const tcp_len: u16 = tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len;
+                const tcp_checksum: u16 = switch (meta.l3_proto) {
+                    .ipv4 => blk: {
+                        const p = if (payload_data) |d| d else out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len];
+                        break :blk tcp_mod.checksumIpv4(cfg.iface.ip, meta.dst_ip orelse 0, tcp_len, p);
+                    },
+                    .ipv6 => blk: {
+                        const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
+                        const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
+                        const p = if (payload_data) |d| d else out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len];
+                        break :blk tcp_mod.checksumIpv6(src6, dst6, tcp_len, p);
+                    },
+                    .arp => 0,
+                };
+                std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], tcp_checksum, .big);
+            } else {
+                std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], 0, .big);
+            }
+            std.mem.writeInt(u16, out[off + 18 .. off + 20][0..2], 0, .big);
             off += tcp_mod.TCP_HDR_MIN_SIZE;
         },
         .icmpv6 => return types.Error.NotSupported,

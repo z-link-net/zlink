@@ -433,6 +433,7 @@ pub const SessionTable = struct {
             if (s.in_use) {
                 const h1 = self.udp.hashKey(s.key, self.hash_seed);
                 self.udp.unbind(s, h1);
+                self.unindexSocketId(s.socket_id);
             }
         }
         self.udp.free(slot_idx);

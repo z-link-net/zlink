@@ -136,7 +136,10 @@ fn parseOptions(view: *TcpView) void {
                 if (len == 4) view.mss = (@as(u16, opts[i + 2]) << 8) | @as(u16, opts[i + 3]);
             },
             OPT_WSCALE => {
-                if (len == 3) view.wscale = opts[i + 2];
+                if (len == 3) {
+                    const raw = opts[i + 2];
+                    view.wscale = if (raw > 14) 14 else raw;
+                }
             },
             OPT_SACK_PERM => {
                 if (len == 2) view.sack_permitted = true;

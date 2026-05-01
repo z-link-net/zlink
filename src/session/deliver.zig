@@ -76,7 +76,7 @@ pub const ConnRxQueue = RxQueue;
 pub const ConnRxEntry = RxEntry;
 
 fn validSock(queues: []ConnRxQueue, sock: types.SocketId) bool {
-    return sock != types.SOCKET_ID_INVALID and sock < queues.len;
+    return sock > 0 and sock < queues.len;
 }
 
 pub fn enqueuePacket(

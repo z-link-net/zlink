@@ -196,7 +196,7 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv4Hdr) core.Error!void {
 
     // 计算校验和（直接在输出缓冲区上计算），除非开启了硬件卸载
     if ((buf.ol_flags & mem.OL_TX_IP_CSUM) == 0) {
-        const cs = computeChecksumBytes(hdr_space[0..IPV4_HDR_MIN_SIZE]);
+        const cs = computeChecksumBytes(hdr_space[0..hlen]);
         std.mem.writeInt(u16, hdr_space[10..12], cs, .big);
     }
 }
@@ -254,7 +254,6 @@ pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
 /// 参数 buf: 缓冲区指针
 /// 返回: 校验和是否正确
 pub fn verifyChecksum(buf: *mem.Buffer) bool {
-    // 如果硬件已校验成功，直接返回 true
     if ((buf.ol_flags & mem.OL_RX_CSUM_OK) != 0) return true;
 
     if (buf.data_len < IPV4_HDR_MIN_SIZE) return false;
@@ -262,8 +261,10 @@ pub fn verifyChecksum(buf: *mem.Buffer) bool {
     const data = mem.slice(buf);
     if (data.len < IPV4_HDR_MIN_SIZE) return false;
 
-    // 包含校验和字段计算结果应为 0
-    const computed = computeChecksumBytes(data[0..IPV4_HDR_MIN_SIZE]);
+    const ihl = (@as(u16, data[0] & 0x0F)) * 4;
+    if (ihl < IPV4_HDR_MIN_SIZE or ihl > data.len) return false;
+
+    const computed = computeChecksumBytes(data[0..ihl]);
     return computed == 0;
 }
 

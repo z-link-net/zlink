@@ -330,12 +330,25 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
         // 更新 IP Total Len (Offset 16)
         std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(frame_len - 14)), .big);
-        // 更新 TCP Seq (Offset 38)
         std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
-        // 更新 TCP Ack (Offset 42)
         std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
-        // 如果没有校验和卸载，需要在这里重计 IP Checksum (Offset 24)。
-        // 但基准测试环境下通常开启了 offload。
+
+        if (!self.cfg.offload.tx_tcp_checksum) {
+            const tcp_off = 14 + 20;
+            std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
+            const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
+            const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
+            const tcp_len: u16 = @intCast(frame_len - tcp_off);
+            const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..frame_len]);
+            std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
+        }
+        if (!self.cfg.offload.tx_ip_checksum) {
+            frame[24] = 0;
+            frame[25] = 0;
+            const ip_hdr_len: u16 = @intCast((frame[14] & 0x0F) * 4);
+            const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14 .. 14 + ip_hdr_len]);
+            std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+        }
 
         hdr_buf.data_len = @intCast(frame_len);
     } else {
@@ -825,6 +838,23 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
                 std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
                 // 更新 TCP Ack (Offset 42)
                 std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
+
+                if (!self.cfg.offload.tx_tcp_checksum) {
+                    const tcp_off = 14 + 20;
+                    std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
+                    const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
+                    const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
+                    const tcp_len: u16 = @intCast(meta.frame_len - tcp_off);
+                    const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..meta.frame_len]);
+                    std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
+                }
+                if (!self.cfg.offload.tx_ip_checksum) {
+                    frame[24] = 0;
+                    frame[25] = 0;
+                    const ip_hdr_len: u16 = @intCast((frame[14] & 0x0F) * 4);
+                    const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14 .. 14 + ip_hdr_len]);
+                    std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+                }
 
                 buf.data_off = 0;
                 buf.data_len = meta.frame_len;

@@ -371,9 +371,17 @@ pub fn enqueueTemplatedAck(
 
             // 更新 TCP seq_num（模板偏移 14+20+4=38）和 ack_num（+40 偏移 42）
             // TCP header 布局: src_port(2) dst_port(2) seq(4) ack(4) ...
-            const tcp_off = 14 + 20; // ETH + IP
+            const tcp_off = 14 + 20;
             std.mem.writeInt(u32, frame[tcp_off + 4 ..][0..4], seq_num, .big);
             std.mem.writeInt(u32, frame[tcp_off + 8 ..][0..4], ack_num, .big);
+
+            if (!self.cfg.offload.tx_tcp_checksum) {
+                std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
+                const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
+                const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
+                const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, 20, frame[tcp_off..54]);
+                std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
+            }
 
             if (!self.tx_ring.push(pkt)) {
                 self.pool.free(pkt);
@@ -597,9 +605,11 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const ring = try self.ensureRxRing(conn.slot);
+        const ring = self.ensureRxRing(conn.slot) catch {
+            outcome.free_buf = true;
+            return outcome;
+        };
 
-        // In-order fast path deliver
         if (ring.push(buf)) {
             self.sessions.getTcpCtrl(session).rcv_nxt += buf.data_len;
             outcome.delivered = buf.data_len;
@@ -653,7 +663,10 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const ring = try self.ensureRxRing(conn.slot);
+        const ring = self.ensureRxRing(conn.slot) catch {
+            outcome.free_buf = true;
+            return outcome;
+        };
         outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
@@ -731,7 +744,10 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const ring = try self.ensureRxRing(conn.slot);
+        const ring = self.ensureRxRing(conn.slot) catch {
+            outcome.free_buf = true;
+            return outcome;
+        };
         outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);

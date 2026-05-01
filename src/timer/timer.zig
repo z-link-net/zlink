@@ -252,6 +252,7 @@ pub const Timer = struct {
             self.wheel.current_tick = now_tick;
             self.wheel_next_deadline = null;
             self.wheel_next_deadline_dirty = false;
+            if (self.deadline_heap.items.len > 0) self.compactHeap();
             return 0;
         }
 
@@ -259,7 +260,6 @@ pub const Timer = struct {
         var need_recompute_wheel_deadline = false;
         self.wheel.advance(now_tick);
 
-        // 批处理：尽可能填满 out 数组
         const batch_size = @min(out.len, self.wheel_fired_count);
         var i: usize = 0;
         while (i < batch_size) : (i += 1) {
@@ -293,6 +293,10 @@ pub const Timer = struct {
             self.wheel_next_deadline_dirty = false;
         }
 
+        if (self.deadline_heap.items.len > self.active_count * 2 + 64) {
+            self.compactHeap();
+        }
+
         return count;
     }
 
@@ -319,6 +323,19 @@ pub const Timer = struct {
     }
 
     fn enqueueWheelFired(self: *Timer, entry_idx: u32) void {
+        if (self.wheel_fired_count >= self.capacity) {
+            var i: usize = 0;
+            while (i < self.wheel_fired_count) : (i += 1) {
+                const idx = self.wheel_fired[(self.wheel_fired_head + i) & self.fired_mask];
+                const entry = &self.entries[idx];
+                if (!entry.active) {
+                    const src = (self.wheel_fired_head + i + 1) & self.fired_mask;
+                    const dst = (self.wheel_fired_head + i) & self.fired_mask;
+                    self.wheel_fired[dst] = self.wheel_fired[src];
+                }
+            }
+            self.wheel_fired_count = @intCast(i);
+        }
         if (self.wheel_fired_count >= self.capacity) return;
         const tail = (self.wheel_fired_head + self.wheel_fired_count) & self.fired_mask;
         self.wheel_fired[tail] = entry_idx;
@@ -350,6 +367,46 @@ pub const Timer = struct {
             return entry.active and entry.id == item.id and entry.deadline_ns == item.deadline_ns;
         }
         return false;
+    }
+
+    fn compactHeap(self: *Timer) void {
+        var write: usize = 0;
+        for (self.deadline_heap.items, 0..) |item, read| {
+            if (self.isValidDeadlineItem(item)) {
+                if (write != read) {
+                    self.deadline_heap.items[write] = item;
+                }
+                write += 1;
+            }
+        }
+        self.deadline_heap.items.len = write;
+        self.rebuildHeap();
+    }
+
+    fn rebuildHeap(self: *Timer) void {
+        const len = self.deadline_heap.items.len;
+        if (len <= 1) return;
+        var i = len / 2;
+        while (i > 0) {
+            i -= 1;
+            self.siftDown(i);
+        }
+    }
+
+    fn siftDown(self: *Timer, start: usize) void {
+        var idx = start;
+        while (true) {
+            const left = idx * 2 + 1;
+            if (left >= self.deadline_heap.items.len) break;
+            const right = left + 1;
+            var smallest = left;
+            if (right < self.deadline_heap.items.len and deadlineItemLess(self.deadline_heap.items[right], self.deadline_heap.items[left])) {
+                smallest = right;
+            }
+            if (!deadlineItemLess(self.deadline_heap.items[smallest], self.deadline_heap.items[idx])) break;
+            std.mem.swap(DeadlineHeapItem, &self.deadline_heap.items[idx], &self.deadline_heap.items[smallest]);
+            idx = smallest;
+        }
     }
 
     fn deadlineItemLess(a: DeadlineHeapItem, b: DeadlineHeapItem) bool {

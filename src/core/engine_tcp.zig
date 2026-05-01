@@ -184,6 +184,17 @@ pub fn processTcpAck(
         tcp_ctrl.recv_sack_blocks_len = 0;
     }
 
+    if (tcp_ctrl.recv_sack_blocks_len > 0 and tcp.ack_num > prev_snd_una) {
+        var write_idx: u8 = 0;
+        for (tcp_ctrl.recv_sack_blocks[0..tcp_ctrl.recv_sack_blocks_len]) |block| {
+            if (tcp_mod.seqGt(block.right, tcp.ack_num)) {
+                tcp_ctrl.recv_sack_blocks[write_idx] = block;
+                write_idx += 1;
+            }
+        }
+        tcp_ctrl.recv_sack_blocks_len = write_idx;
+    }
+
     if (scaled_window == 0 and prev_snd_wnd > 0) {
         _ = timer.schedule(now_ns + persist_interval_ns, .{ .tcp_persist = pcb_id }) catch {};
     }
@@ -195,10 +206,8 @@ pub fn processTcpAck(
 
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
         notifyLoss(cc, .dup_ack);
-        // 通知 CC 模块当前的 recover_seq
         const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
-        newreno.recover_seq = tcp_ctrl.snd_nxt -% prev_snd_una;
-        if (newreno.recover_seq == 0) newreno.recover_seq = 1;
+        newreno.recover_seq = tcp_ctrl.snd_nxt;
 
         if (!tx_ring.push(rtx_pkt)) {
             tcp_ctrl.fast_retx_sent = false;
@@ -211,13 +220,17 @@ pub fn processTcpAck(
         }
     }
     if (tcp.ack_num > prev_snd_una) {
+        const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
+        if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
+            newreno.in_recovery = false;
+            newreno.recover_seq = 0;
+            newreno.cwnd = newreno.ssthresh;
+        }
         cc.on_ack(cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una);
-        // 如果还有待重传报文，重新调度 RTO
         if (tcp_ctrl.rtx_list != null) {
             _ = timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch {};
         }
     } else if (tcp.ack_num == prev_snd_una and tcp_ctrl.rtx_list != null) {
-        // DupACK: 通知 CC 可能需要膨胀 cwnd
         cc.on_ack(cc.ctx, 0, 0);
     }
 
@@ -410,10 +423,13 @@ pub fn shouldDropForPaws(
     session_table: *const session_table_mod.SessionTable,
     session: *const session_table_mod.Session,
     tcp: tcp_mod.TcpView,
+    now_ns: u64,
 ) bool {
     const tcp_ctrl = session_table.getTcpCtrlConst(session);
     if (tcp_ctrl.ts_enabled and tcp.tsval != null) {
-        if (tcp_mod.seqLt(tcp.tsval.?, tcp_ctrl.ts_recent) and
+        const paws_expired = (now_ns -% tcp_ctrl.ts_recent_update) > 24 * std.time.ns_per_s;
+        if (!paws_expired and
+            tcp_mod.seqLt(tcp.tsval.?, tcp_ctrl.ts_recent) and
             (tcp.flags & tcp_mod.TCP_FLAG_RST) == 0)
         {
             return true;
@@ -588,15 +604,16 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).rcv_nxt += buf.data_len;
             outcome.delivered = buf.data_len;
             outcome.free_buf = false;
-            outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, self.cfg.tcp.ooo_mode);
+            outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, &self.pool, self.cfg.tcp.ooo_mode);
 
-            // Cumulative ACK: every 4 packets send an ACK to reduce overhead
+            self.sessions.getTcpCtrl(session).rcv_wnd = ring.available();
             self.sessions.getTcpCtrl(session).unacked_pkts += 1;
             if (self.sessions.getTcpCtrl(session).unacked_pkts >= 4) {
                 enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
                 self.sessions.getTcpCtrl(session).unacked_pkts = 0;
             }
         } else {
+            self.sessions.getTcpCtrl(session).rcv_wnd = 0;
             self.stats.dropped_frames += 1;
             outcome.free_buf = true;
         }
@@ -607,7 +624,7 @@ fn processMatchedSession(
         return outcome;
     }
 
-    if (shouldDropForPaws(&self.sessions, session, tcp)) {
+    if (shouldDropForPaws(&self.sessions, session, tcp, self.last_now_ns)) {
         self.pool.free(buf);
         enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);

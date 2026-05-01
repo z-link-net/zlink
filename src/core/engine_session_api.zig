@@ -145,7 +145,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
         },
         .tcp_close_timeout => |pcb_id| {
             if (self.sessions.getByPcb(pcb_id)) |session| {
-                if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_2) {
+                if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_1 or session.tcp_state == .fin_wait_2 or session.tcp_state == .last_ack or session.tcp_state == .closing or session.tcp_state == .close_wait) {
                     try pushEvent(self, .{
                         .typ = .closed,
                         .conn = session.connHandle(),
@@ -166,8 +166,8 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         .payload_len = 0,
                         .l3_proto = l3_proto,
                         .l4_proto = l4_proto,
-                        .src_port = session.key.remote_port,
-                        .dst_port = session.key.local_port,
+                        .src_port = session.key.local_port,
+                        .dst_port = session.key.remote_port,
                         .dst_ip = session.key.remote_ip,
                         .dst_ip6 = null,
                         .tcp_flags = tcp_mod.TCP_FLAG_ACK,
@@ -188,8 +188,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 .l3_proto = sessionL3Proto(session),
                                 .l4_proto = .tcp,
                             });
-                            session.tcp_state = .closed;
-                            session.in_use = false;
+                            closeTimedOutTcpSession(self, session);
                         } else {
                             const l3_proto = sessionL3Proto(session);
 
@@ -210,10 +209,11 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 .urgent_ptr = 0,
                             });
                             if (l3_proto == .ipv4) {
-                                try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(session.key.remote_ip, session.key.local_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
+                                try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(session.key.local_ip, session.key.remote_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
                                 try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4);
                             } else {
-                                try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(self.sessions.getTcpCtrl(session).remote_ip6, self.cfg.ipv6_addr orelse [_]u8{0} ** 16, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
+                                const src_ip6 = self.cfg.ipv6_addr orelse [_]u8{0} ** 16;
+                                try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(src_ip6, self.sessions.getTcpCtrl(session).remote_ip6, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
                                 try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6);
                             }
                             if (!self.tx_ring.push(probe_buf)) {
@@ -775,15 +775,18 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
         }
     }
 
-    const tail = (self.pending_event_head + self.pending_event_count) & event_q.EVENT_QUEUE_MASK;
     var ctx = event_q.EventQueueCtx{
         .events = &self.pending_events,
         .head = &self.pending_event_head,
         .count = &self.pending_event_count,
         .max_capacity = event_q.capacityFromConfig(self.cfg),
     };
-    try event_q.push(&ctx, ev);
+    event_q.push(&ctx, ev) catch {
+        self.stats.event_queue_dropped += 1;
+        return;
+    };
 
+    const tail = (self.pending_event_head + self.pending_event_count -% 1) & event_q.EVENT_QUEUE_MASK;
     if (ev.conn) |conn| {
         if (conn.slot < self.recv_ready_event_idx.len) {
             if (ev.typ == .recv_ready) {

@@ -103,9 +103,16 @@ pub inline fn seqLt(a: u32, b: u32) bool {
     return (a -% b) & 0x8000_0000 != 0;
 }
 
-/// 判断序列号 a 是否在序列号 b 之前或相等
 pub inline fn seqLe(a: u32, b: u32) bool {
     return a == b or seqLt(a, b);
+}
+
+pub inline fn seqGt(a: u32, b: u32) bool {
+    return seqLt(b, a);
+}
+
+pub inline fn seqGe(a: u32, b: u32) bool {
+    return a == b or seqGt(a, b);
 }
 
 /// 解析TCP选项

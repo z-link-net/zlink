@@ -19,6 +19,7 @@ const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const iface_mod = @import("../l3/iface.zig");
+const ethernet = @import("ethernet.zig");
 
 /// ARP操作码
 /// ARP operation codes
@@ -215,22 +216,24 @@ pub const ArpCache = struct {
 
 
     /// 收到 ARP Reply 时的回放处理
-    pub fn onArpReply(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64, tx_ring: *spsc_ring_mod.SpscRing) void {
+    pub fn onArpReply(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64, local_mac: core.MacAddr, tx_ring: *spsc_ring_mod.SpscRing) void {
         if (self.get(ip)) |entry| {
             entry.mac = mac;
             entry.state = .reachable;
             entry.updated_at = now_ns;
 
             var curr = entry.pending_queue;
-            entry.pending_queue = null; // 清空挂起队列
+            entry.pending_queue = null;
 
-            // 回放所有被挂起的报文
             while (curr) |pkt| {
                 const next = pkt.next;
                 pkt.next = null;
-                // 这里应该填充 MAC 头，实际通过 engine_tx 或是直接操作 buffer
-                // 由于此处没有 engine local_mac，简化处理为由外层负责或假设 MAC 已经填好
-                _ = tx_ring.push(pkt); // 重新进入发送队列
+                if (pkt.data_len >= ethernet.ETH_HDR_SIZE) {
+                    const data = mem.slice(pkt);
+                    @memcpy(data[0..6], &mac);
+                    @memcpy(data[6..12], &local_mac);
+                }
+                _ = tx_ring.push(pkt);
                 curr = next;
             }
         }
@@ -367,6 +370,32 @@ pub const ArpCache = struct {
 
         self.free_next[idx] = self.free_head;
         self.free_head = idx;
+    }
+
+    pub fn gc(self: *ArpCache, now_ns: u64) void {
+        var idx = self.lru_tail;
+        while (idx) |i| {
+            const entry = &self.entries[i];
+            if (entry.valid and now_ns > entry.expires_at_ns) {
+                const prev_lru = self.lru_prev[i];
+                entry.valid = false;
+                const h = hash(entry.ip);
+                var curr = self.buckets[h];
+                var prev: ?u32 = null;
+                while (curr) |c| {
+                    if (c == i) {
+                        self.removeNode(i, prev, h);
+                        self.count -= 1;
+                        break;
+                    }
+                    prev = c;
+                    curr = self.next[c];
+                }
+                idx = prev_lru;
+            } else {
+                break;
+            }
+        }
     }
 };
 

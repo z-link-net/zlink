@@ -6,15 +6,13 @@ pub const NewReno = struct {
     ssthresh: u32,
     mss: u32,
 
-    // 恢复状态
     in_recovery: bool,
-    // 兼容字段名：实际语义为“恢复阶段剩余待确认字节数”
     recover_seq: u32,
 
     pub fn init(mss: u32) NewReno {
         return .{
-            .cwnd = mss * 10, // 初始窗口为 10 MSS
-            .ssthresh = 65535, // 初始 ssthresh 足够大
+            .cwnd = mss * 10,
+            .ssthresh = 65535,
             .mss = mss,
             .in_recovery = false,
             .recover_seq = 0,
@@ -45,38 +43,24 @@ pub const NewReno = struct {
         const self: *NewReno = @ptrCast(@alignCast(ctx));
         if (bytes_acked == 0) {
             if (self.in_recovery) {
-                // DupACK during recovery: inflate cwnd
                 self.cwnd +|= self.mss;
             }
             return;
         }
 
         if (self.in_recovery) {
-            if (self.recover_seq > bytes_acked) {
-                self.recover_seq -= bytes_acked;
-                // Partial ACK: deflate cwnd by bytes acknowledged, then add one MSS
-                // This is a simplified partial ACK handling
-                if (self.cwnd > bytes_acked) {
-                    self.cwnd -= bytes_acked;
-                } else {
-                    self.cwnd = self.mss;
-                }
-                self.cwnd +|= self.mss;
-                return;
+            if (self.cwnd > bytes_acked) {
+                self.cwnd -= bytes_acked;
             } else {
-                // Full ACK: exit recovery
-                self.in_recovery = false;
-                self.recover_seq = 0;
-                self.cwnd = self.ssthresh;
-                return;
+                self.cwnd = self.mss;
             }
+            self.cwnd +|= self.mss;
+            return;
         }
 
         if (self.cwnd < self.ssthresh) {
-            // 慢启动阶段
             self.cwnd +|= @min(bytes_acked, self.mss);
         } else {
-            // 拥塞避免阶段
             const inc = (self.mss * self.mss) / self.cwnd;
             self.cwnd +|= if (inc > 0) inc else 1;
         }
@@ -88,21 +72,18 @@ pub const NewReno = struct {
 
     fn ccOnLossEx(ctx: *anyopaque, reason: traits.LossReason) void {
         const self: *NewReno = @ptrCast(@alignCast(ctx));
-        // 发生丢包，减半 ssthresh
         self.ssthresh = @max(self.cwnd / 2, self.mss * 2);
 
         switch (reason) {
             .dup_ack => {
                 if (!self.in_recovery) {
                     self.in_recovery = true;
-                    // Fast Recovery: cwnd = ssthresh + 3 * MSS
                     self.cwnd = self.ssthresh +| 3 * self.mss;
                 } else {
                     self.cwnd = self.ssthresh;
                 }
             },
             .timeout => {
-                // RTO: 退出恢复并回到慢启动
                 self.cwnd = self.mss;
                 self.in_recovery = false;
                 self.recover_seq = 0;
@@ -124,16 +105,13 @@ test "NewReno slow start and congestion avoidance" {
     iface.init(iface.ctx);
     try testing.expectEqual(@as(u32, 14600), iface.cwnd(iface.ctx));
 
-    // Slow start
     iface.on_ack(iface.ctx, 0, 1460);
     try testing.expectEqual(@as(u32, 16060), iface.cwnd(iface.ctx));
 
-    // Fast retransmit loss (DupACK)
     iface.on_loss(iface.ctx);
     try testing.expectEqual(@as(u32, 8030), cc.ssthresh);
     try testing.expectEqual(@as(u32, 12410), iface.cwnd(iface.ctx));
 
-    // Recovery exit (full ACK)
     cc.recover_seq = 1460;
     iface.on_ack(iface.ctx, 0, 1460);
     try testing.expectEqual(false, cc.in_recovery);

@@ -85,4 +85,10 @@ pub const SpscRing = struct {
         const current_tail = @atomicLoad(u32, &self.tail, .acquire);
         return current_head - current_tail;
     }
+
+    pub fn available(self: *const SpscRing) u16 {
+        const d = self.depth();
+        const avail = self.capacity - d;
+        return @intCast(@min(avail, std.math.maxInt(u16)));
+    }
 };

@@ -217,6 +217,7 @@ pub const Stats = struct {
     avg_listener_bucket_depth_x100: u32 = 0,
     tx_ring_depth: u32 = 0,
     event_queue_depth: u32 = 0,
+    event_queue_dropped: u64 = 0,
     pool_available_2048: u32 = 0,
     pool_available_512: u32 = 0,
     pool_available_256: u32 = 0,

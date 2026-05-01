@@ -327,6 +327,7 @@ pub const Pool = struct {
 
     /// 释放一个缓冲区
     pub fn free(self: *Pool, buf: *buffer.Buffer) void {
+        if (buf.refcnt == 0) return;
         if (buf.refcnt > 1) {
             buf.refcnt -= 1;
             return;
@@ -346,14 +347,15 @@ pub const Pool = struct {
         } else if (buf.buf_len == BUFFER_SIZE_256) {
             self.slab_256.free(buf);
         } else {
-            unreachable; // 无法识别的 buf
+            unreachable;
         }
     }
 
     /// 增加缓冲区引用计数
     pub fn ref(self: *Pool, buf: *buffer.Buffer) void {
         _ = self;
-        buf.refcnt += 1;
+        if (buf.refcnt == 0) return;
+        buf.refcnt +|= 1;
     }
 
     /// 获取默认可用缓冲区数量 (向下兼容接口，返回最大的 2048 slab 余量)

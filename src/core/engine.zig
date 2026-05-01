@@ -539,6 +539,22 @@ pub const Engine = struct {
                             self.stats.rx_dropped_invalid_frame += 1;
                             continue;
                         }
+                        if (proto == 6 or proto == 17) {
+                            const src_ip_v4 = std.mem.readInt(u32, ip_data[12..16], .big);
+                            const dst_ip_v4 = std.mem.readInt(u32, ip_data[16..20], .big);
+                            const l4_off: u16 = @intCast(l3_off + @as(u16, (ip_data[0] & 0x0F)) * 4);
+                            const saved_off2 = pkt.data_off;
+                            pkt.data_off = l4_off;
+                            const l4_cs_ok = if (proto == 6)
+                                tcp_mod.verifyChecksumIpv4(pkt, src_ip_v4, dst_ip_v4)
+                            else
+                                udp_mod.verifyChecksumIpv4(pkt, src_ip_v4, dst_ip_v4);
+                            pkt.data_off = saved_off2;
+                            if (!l4_cs_ok) {
+                                self.stats.rx_dropped_checksum_fail += 1;
+                                continue;
+                            }
+                        }
                     }
 
                     if (proto == 6) { // TCP
@@ -1150,6 +1166,7 @@ pub const Engine = struct {
 
         self.deadline = result.new_deadline;
         self.reassembly.gc(now_ns, &self.pool);
+        self.arp_cache.gc(now_ns);
 
         // UDP Session GC (Incremental scan)
         const udp_idle_timeout = self.cfg.tables.udp_idle_timeout_ns;

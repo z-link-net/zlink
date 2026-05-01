@@ -39,10 +39,25 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
     session.ooo_bytes += pkt.data_len;
 }
 
-pub fn deliverOoo(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing) u32 {
+pub fn deliverOoo(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing, pool: *pool_mod.Pool) u32 {
     var delivered: u32 = 0;
     while (session.ooo_list) |head| {
         if (head.seq > session.rcv_nxt) break;
+
+        if (head.seq < session.rcv_nxt) {
+            const overlap: u16 = @intCast(session.rcv_nxt - head.seq);
+            if (overlap >= head.data_len) {
+                session.ooo_list = head.next;
+                head.next = null;
+                session.ooo_bytes -= head.data_len;
+                pool.free(head);
+                continue;
+            }
+            head.data_off += overlap;
+            head.data_len -= overlap;
+            head.seq = session.rcv_nxt;
+        }
+
         session.ooo_list = head.next;
         head.next = null;
         session.ooo_bytes -= head.data_len;
@@ -103,11 +118,11 @@ fn deliverBitmap(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing) 
     return delivered;
 }
 
-pub fn drainBuffered(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing, mode: config_mod.OooMode) u32 {
+pub fn drainBuffered(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing, pool: *pool_mod.Pool, mode: config_mod.OooMode) u32 {
     return switch (mode) {
-        .list => deliverOoo(session, ring),
-        .fast_slots => deliverFastSlots(session, ring) +% deliverOoo(session, ring),
-        .bitmap_segmented => deliverBitmap(session, ring) +% deliverOoo(session, ring),
+        .list => deliverOoo(session, ring, pool),
+        .fast_slots => deliverFastSlots(session, ring) +% deliverOoo(session, ring, pool),
+        .bitmap_segmented => deliverBitmap(session, ring) +% deliverOoo(session, ring, pool),
     };
 }
 
@@ -118,7 +133,7 @@ fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, 
     if (diff == 0) {
         if (ring.push(pkt)) {
             session.rcv_nxt +%= pkt.data_len;
-            return pkt.data_len +% drainBuffered(session, ring, .fast_slots);
+            return pkt.data_len +% drainBuffered(session, ring, pool, .fast_slots);
         }
     }
 
@@ -140,7 +155,7 @@ fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, 
 
     // 兜底：进入传统链表
     insertOoo(session, pkt, seq, pool, max_ooo_bytes);
-    return deliverOoo(session, ring);
+    return deliverOoo(session, ring, pool);
 }
 
 /// 方案 3: 分段位图实现 (Segmented Bitmap)
@@ -151,7 +166,7 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
     if (diff == 0) {
         if (ring.push(pkt)) {
             session.rcv_nxt +%= pkt.data_len;
-            return pkt.data_len +% drainBuffered(session, ring, .bitmap_segmented);
+            return pkt.data_len +% drainBuffered(session, ring, pool, .bitmap_segmented);
         }
     }
 
@@ -176,7 +191,7 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
 
     // 兜底
     insertOoo(session, pkt, seq, pool, max_ooo_bytes);
-    return deliverOoo(session, ring);
+    return deliverOoo(session, ring, pool);
 }
 
 pub fn processRxData(
@@ -197,7 +212,7 @@ pub fn processRxData(
                 }
             }
             insertOoo(session, pkt, seq, pool, max_ooo_bytes);
-            return deliverOoo(session, ring);
+            return deliverOoo(session, ring, pool);
         },
         .fast_slots => processFastSlots(session, pkt, seq, ring, pool, max_ooo_bytes),
         .bitmap_segmented => processBitmap(session, pkt, seq, ring, pool, max_ooo_bytes),

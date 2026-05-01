@@ -207,13 +207,22 @@ pub fn validate(cfg: *const Config) types.Error!void {
 
     // 计时器验证
     if (cfg.timers.tcp_persist_interval_ms == 0) return types.Error.Invalid;
+    if (cfg.timers.tcp_init_rto_ms == 0) return types.Error.Invalid;
+    if (cfg.timers.arp_cache_timeout_ms == 0) return types.Error.Invalid;
 
     // TCP 配置验证
+    if (cfg.tcp.init_cwnd_segments == 0) return types.Error.Invalid;
+    if (cfg.tcp.max_retrans == 0) return types.Error.Invalid;
+    if (cfg.tcp.rcv_wscale > 14) return types.Error.Invalid;
     if (cfg.tcp.tx_inline_payload_cap == 0) return types.Error.Invalid;
-    if (cfg.tcp.tx_inline_payload_cap > 9000) return types.Error.Invalid; // 支持 Jumbo Frame
+    if (cfg.tcp.tx_inline_payload_cap > 9000) return types.Error.Invalid;
     if (cfg.tcp.default_ctrl_window == 0) return types.Error.Invalid;
     if (cfg.tcp.icmp_rate_window_frames == 0) return types.Error.Invalid;
     if (cfg.tcp.icmp_rate_budget_frames > cfg.tcp.icmp_rate_window_frames) return types.Error.Invalid;
+
+    // 定时器容量必须是 2 的幂
+    if (cfg.tables.timer_capacity == 0) return types.Error.Invalid;
+    if ((cfg.tables.timer_capacity & (cfg.tables.timer_capacity - 1)) != 0) return types.Error.Invalid;
 
     // 网络接口验证
     if (cfg.iface.mtu < 64 or cfg.iface.mtu > 9000) return types.Error.Invalid;

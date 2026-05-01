@@ -92,8 +92,20 @@ pub const ReassemblyBuffer = struct {
 
         const entry = self.entries.get(key) orelse blk: {
             if (self.entries.count() >= self.max_entries) {
-                // TODO: 驱逐最旧的条目
-                return core.Error.NoMem;
+                var oldest_key: ?ReassemblyKey = null;
+                var oldest_expires: u64 = std.math.maxInt(u64);
+                var it = self.entries.iterator();
+                while (it.next()) |kv| {
+                    if (kv.value_ptr.*.expires_ns < oldest_expires) {
+                        oldest_expires = kv.value_ptr.*.expires_ns;
+                        oldest_key = kv.key_ptr.*;
+                    }
+                }
+                if (oldest_key) |ok| {
+                    if (self.entries.get(ok)) |old_entry| {
+                        self.dropEntry(ok, old_entry, pool);
+                    }
+                }
             }
             const new_entry = self.allocator.create(ReassemblyEntry) catch return core.Error.NoMem;
             new_entry.* = .{

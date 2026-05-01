@@ -18,6 +18,7 @@ const ethernet = @import("../l2/ethernet.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
+const udp_mod = @import("../l4/udp/udp.zig");
 const tx_impl = @import("engine_tx.zig");
 const tcp_impl = @import("engine_tcp.zig");
 const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
@@ -480,7 +481,6 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
 
 pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
     const session = self.sessions.getByUdpConnHandle(conn) orelse {
-        std.debug.print("sendTo: conn handle {any} not found (max_sessions={d})\n", .{ conn, 65536 });
         return types.Error.NotFound;
     };
     if (session.key.proto != .udp) return types.Error.NotSupported;
@@ -497,13 +497,20 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
 
     const udp_ctrl = self.sessions.getUdpCtrl(session);
     var dst_mac: ?[6]u8 = null;
-    if (udp_ctrl.remote_ip == dst_ip and !std.mem.eql(u8, &udp_ctrl.dst_mac, &([_]u8{0} ** 6))) {
+    if (udp_ctrl.remote_ip == dst_ip and udp_ctrl.remote_port == dst_port and udp_ctrl.tx_template_valid) {
         dst_mac = udp_ctrl.dst_mac;
-    } else if (self.arp_cache.getNoLru(dst_ip)) |entry| {
-        if (entry.state == .reachable) {
-            dst_mac = entry.mac;
-            udp_ctrl.remote_ip = dst_ip;
-            udp_ctrl.dst_mac = entry.mac;
+    } else {
+        if (self.arp_cache.getNoLru(dst_ip)) |entry| {
+            if (entry.state == .reachable) {
+                dst_mac = entry.mac;
+                udp_ctrl.remote_ip = dst_ip;
+                udp_ctrl.remote_port = dst_port;
+                udp_ctrl.dst_mac = entry.mac;
+
+                if (session.addr_family == .ipv4) {
+                    buildUdpTxTemplate(udp_ctrl, session, dst_ip, dst_port, entry.mac, self.cfg);
+                }
+            }
         }
     }
 
@@ -937,6 +944,49 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
         }
     }
 
+    if (meta.l4_proto == .udp and conn != null) {
+        if (self.sessions.getByUdpConnHandle(conn.?)) |session| {
+            const udp_ctrl = self.sessions.getUdpCtrl(session);
+            if (udp_ctrl.tx_template_valid and meta.l3_proto == .ipv4) {
+                const frame = buf.buf_addr[0..meta.frame_len];
+                @memcpy(frame[0..42], &udp_ctrl.tx_template);
+                @memcpy(frame[42..], payload);
+
+                std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
+                const udp_len: u16 = udp_mod.UDP_HDR_SIZE + meta.payload_len;
+                std.mem.writeInt(u16, frame[38..40], udp_len, .big);
+
+                if (!self.cfg.offload.tx_udp_checksum) {
+                    const src_ip = std.mem.readInt(u32, frame[26..30], .big);
+                    const dst_ip_raw = std.mem.readInt(u32, frame[30..34], .big);
+                    const udp_checksum = udp_mod.checksumIpv4(src_ip, dst_ip_raw, udp_len, frame[34..meta.frame_len]);
+                    std.mem.writeInt(u16, frame[40..42], udp_checksum, .big);
+                } else {
+                    std.mem.writeInt(u16, frame[40..42], 0, .big);
+                }
+
+                if (!self.cfg.offload.tx_ip_checksum) {
+                    frame[24] = 0;
+                    frame[25] = 0;
+                    const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14..34]);
+                    std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+                }
+
+                buf.data_off = 0;
+                buf.data_len = meta.frame_len;
+                buf.next = null;
+
+                if (!self.tx_ring.push(buf)) {
+                    self.stats.tx_dropped_queue_full += 1;
+                    self.pool.free(buf);
+                    return types.Error.NoMem;
+                }
+                self.stats.tx_frames += 1;
+                return;
+            }
+        }
+    }
+
     const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);
     buf.data_off = 0;
     buf.data_len = @intCast(frame_len);
@@ -966,6 +1016,38 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     }
 
     self.pending_tx = meta;
+}
+
+fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port: u16, dst_mac: [6]u8, cfg: anytype) void {
+    var tpl: [42]u8 = [_]u8{0} ** 42;
+
+    @memcpy(tpl[0..6], &dst_mac);
+    @memcpy(tpl[6..12], &cfg.iface.mac);
+    std.mem.writeInt(u16, tpl[12..14], 0x0800, .big);
+
+    tpl[14] = 0x45;
+    tpl[15] = 0;
+    std.mem.writeInt(u16, tpl[16..18], 0, .big);
+    std.mem.writeInt(u16, tpl[18..20], 0, .big);
+    tpl[20] = 0;
+    tpl[21] = 0;
+    tpl[22] = 0;
+    tpl[23] = 17;
+    tpl[24] = 0;
+    tpl[25] = 0;
+    std.mem.writeInt(u32, tpl[26..30], cfg.iface.ip, .big);
+    std.mem.writeInt(u32, tpl[30..34], dst_ip, .big);
+
+    std.mem.writeInt(u16, tpl[34..36], session.key.local_port, .big);
+    std.mem.writeInt(u16, tpl[36..38], dst_port, .big);
+    std.mem.writeInt(u16, tpl[38..40], 0, .big);
+    std.mem.writeInt(u16, tpl[40..42], 0, .big);
+
+    const ip_checksum = ipv4_mod.computeChecksumBytes(tpl[14..34]);
+    std.mem.writeInt(u16, tpl[24..26], ip_checksum, .big);
+
+    udp_ctrl.tx_template = tpl;
+    udp_ctrl.tx_template_valid = true;
 }
 
 pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {

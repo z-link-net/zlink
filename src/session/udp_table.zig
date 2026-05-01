@@ -27,6 +27,9 @@ pub const UdpSessionEntry = struct {
 pub const UdpSession = struct {
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     remote_ip: u32 = 0,
+    remote_port: u16 = 0,
+    tx_template: [42]u8 = [_]u8{0} ** 42,
+    tx_template_valid: bool = false,
 };
 
 pub const UdpTable = struct {

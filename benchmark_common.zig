@@ -153,12 +153,12 @@ fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps\n", .{mpps});
 }
 
-fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_mod.Engine) !void {
+fn runUdpRxV4BenchmarkWithEngine(rx_engine: *engine_mod.Engine) !void {
     const iterations = 500_000;
     const batch_size = 64;
     const batch_iterations = iterations / batch_size;
 
-    std.debug.print("\n--- ZLink UDP Stress Test ({d} iterations) ---\n", .{iterations});
+    std.debug.print("\n--- ZLink UDPv4 RX Stress Test ({d} iterations) ---\n", .{iterations});
 
     _ = try rx_engine.openUdp(53);
     const frame = buildUdpFrame();
@@ -175,7 +175,16 @@ fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_m
         drainEvents(rx_engine);
     }
     const rx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - rx_start)) / 1e9)) / 1e6;
-    std.debug.print("UDP RX [Batch=64]: {d:2.2} Mpps\n", .{rx_mpps});
+    const stats = rx_engine.getStats();
+    std.debug.print("UDPv4 RX [Batch=64]: {d:2.2} Mpps  [cache hit={d} miss={d}]\n", .{ rx_mpps, stats.udp_flow_cache_hits, stats.udp_flow_cache_misses });
+}
+
+fn runUdpTxV4BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
+    const iterations = 500_000;
+    const batch_size = 64;
+    const batch_iterations = iterations / batch_size;
+
+    std.debug.print("\n--- ZLink UDPv4 TX Stress Test ({d} iterations) ---\n", .{iterations});
 
     const handle = try tx_engine.openUdp(12345);
     const remote_ip: u32 = 0x01010101;
@@ -193,13 +202,14 @@ fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_m
     }
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
     const stats = tx_engine.getStats();
-    std.debug.print("UDP TX [Batch=64]: {d:2.2} Mpps  [cache hit={d} miss={d}]\n", .{ tx_mpps, stats.udp_flow_cache_hits, stats.udp_flow_cache_misses });
+    std.debug.print("UDPv4 TX [Batch=64]: {d:2.2} Mpps  [cache hit={d} miss={d}]\n", .{ tx_mpps, stats.udp_flow_cache_hits, stats.udp_flow_cache_misses });
 }
 
-fn runUdpV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
+fn runUdpTxV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     const iterations = 200_000;
     const batch_size = 64;
     const batch_iterations = iterations / batch_size;
+    std.debug.print("\n--- ZLink UDPv6 TX Stress Test ({d} iterations) ---\n", .{iterations});
     const handle = try tx_engine.openUdp6(12345);
     const dst_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
     const payload = "benchmark";
@@ -213,6 +223,11 @@ fn runUdpV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     }
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
     std.debug.print("UDPv6 TX [Batch=64]: {d:2.2} Mpps\n", .{tx_mpps});
+}
+
+fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_mod.Engine) !void {
+    try runUdpRxV4BenchmarkWithEngine(rx_engine);
+    try runUdpTxV4BenchmarkWithEngine(tx_engine);
 }
 
 pub fn runTcpTxBenchmarkForTests(allocator: std.mem.Allocator) !void {
@@ -232,6 +247,30 @@ pub fn runTcpTxBenchmarkDirect(allocator: std.mem.Allocator) !void {
     try runTcpV6TxBenchmarkWithEngine(&engine);
 }
 
+pub fn runUdpRxV4BenchmarkDirect(allocator: std.mem.Allocator) !void {
+    var cfg = benchmarkConfigUdp();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+    var rx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer rx_engine.deinit();
+    try runUdpRxV4BenchmarkWithEngine(&rx_engine);
+}
+
+pub fn runUdpTxV4BenchmarkDirect(allocator: std.mem.Allocator) !void {
+    var cfg = benchmarkConfigUdp();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+    var tx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer tx_engine.deinit();
+    try runUdpTxV4BenchmarkWithEngine(&tx_engine);
+}
+
+pub fn runUdpTxV6BenchmarkDirect(allocator: std.mem.Allocator) !void {
+    var cfg = benchmarkConfigUdp();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+    var tx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer tx_engine.deinit();
+    try runUdpTxV6BenchmarkWithEngine(&tx_engine);
+}
+
 pub fn runUdpBenchmarkForTests(allocator: std.mem.Allocator) !void {
     var cfg = benchmarkConfigUdp();
     cfg.ipv6_addr = [_]u8{0} ** 16;
@@ -240,7 +279,7 @@ pub fn runUdpBenchmarkForTests(allocator: std.mem.Allocator) !void {
     var tx_engine = try engine_mod.Engine.init(allocator, cfg);
     defer tx_engine.deinit();
     try runUdpBenchmarkWithEngine(&rx_engine, &tx_engine);
-    try runUdpV6BenchmarkWithEngine(&tx_engine);
+    try runUdpTxV6BenchmarkWithEngine(&tx_engine);
 }
 
 pub fn runUdpBenchmarkDirect(allocator: std.mem.Allocator) !void {
@@ -251,5 +290,5 @@ pub fn runUdpBenchmarkDirect(allocator: std.mem.Allocator) !void {
     var tx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     defer tx_engine.deinit();
     try runUdpBenchmarkWithEngine(&rx_engine, &tx_engine);
-    try runUdpV6BenchmarkWithEngine(&tx_engine);
+    try runUdpTxV6BenchmarkWithEngine(&tx_engine);
 }

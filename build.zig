@@ -194,6 +194,48 @@ pub fn build(b: *std.Build) void {
     const bench_udp_direct_step = b.step("bench-udp-direct", "Run UDP benchmark executable directly");
     bench_udp_direct_step.dependOn(&run_bench_udp_direct.step);
 
+    const bench_udp_rx_v4_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_udp_rx_v4.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_udp_rx_v4_exe_root.addImport("zlink", zlink_mod);
+    const bench_udp_rx_v4_exe = b.addExecutable(.{
+        .name = "benchmark_udp_rx_v4",
+        .root_module = bench_udp_rx_v4_exe_root,
+    });
+    const run_bench_udp_rx_v4_direct = b.addRunArtifact(bench_udp_rx_v4_exe);
+    const bench_udp_rx_v4_direct_step = b.step("bench-udp-rx-v4-direct", "Run UDPv4 RX benchmark executable directly");
+    bench_udp_rx_v4_direct_step.dependOn(&run_bench_udp_rx_v4_direct.step);
+
+    const bench_udp_tx_v4_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_udp_tx_v4.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_udp_tx_v4_exe_root.addImport("zlink", zlink_mod);
+    const bench_udp_tx_v4_exe = b.addExecutable(.{
+        .name = "benchmark_udp_tx_v4",
+        .root_module = bench_udp_tx_v4_exe_root,
+    });
+    const run_bench_udp_tx_v4_direct = b.addRunArtifact(bench_udp_tx_v4_exe);
+    const bench_udp_tx_v4_direct_step = b.step("bench-udp-tx-v4-direct", "Run UDPv4 TX benchmark executable directly");
+    bench_udp_tx_v4_direct_step.dependOn(&run_bench_udp_tx_v4_direct.step);
+
+    const bench_udp_tx_v6_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_udp_tx_v6.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_udp_tx_v6_exe_root.addImport("zlink", zlink_mod);
+    const bench_udp_tx_v6_exe = b.addExecutable(.{
+        .name = "benchmark_udp_tx_v6",
+        .root_module = bench_udp_tx_v6_exe_root,
+    });
+    const run_bench_udp_tx_v6_direct = b.addRunArtifact(bench_udp_tx_v6_exe);
+    const bench_udp_tx_v6_direct_step = b.step("bench-udp-tx-v6-direct", "Run UDPv6 TX benchmark executable directly");
+    bench_udp_tx_v6_direct_step.dependOn(&run_bench_udp_tx_v6_direct.step);
+
     // Warm benchmark (isolates init/deinit from measurement)
     const bench_warm_cmd = b.addSystemCommand(&[_][]const u8{
         b.graph.zig_exe,

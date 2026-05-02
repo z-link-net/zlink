@@ -43,6 +43,12 @@ pub const SessionTable = struct {
     socket_index: []SocketIndexEntry,
     pcb_index: []u32,
 
+    tcp_v6_exact: std.AutoHashMapUnmanaged(types.PcbKeyV6, u32),
+    tcp_v6_listeners: std.AutoHashMapUnmanaged(core.Port, u32),
+    tcp_v6_wildcard: std.AutoHashMapUnmanaged(core.Port, u32),
+    udp_v6_exact: std.AutoHashMapUnmanaged(types.PcbKeyV6, u32),
+    udp_v6_wildcard: std.AutoHashMapUnmanaged(core.Port, u32),
+
     sock_opts: []types.SockOpt,
 
     next_socket_id: u32 = 1,
@@ -66,6 +72,48 @@ pub const SessionTable = struct {
     pub fn totalHandleSlots(self: *const SessionTable) usize {
         return @as(usize, self.tcp_slot_count + self.udp_slot_count + 1);
     }
+
+    fn makeTcpKeyV6(proto: core.Proto, local_ip: core.Ipv6Addr, local_port: core.Port, remote_ip: core.Ipv6Addr, remote_port: core.Port) types.PcbKeyV6 {
+        return .{ .proto = proto, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+    }
+
+    fn makeUdpKeyV6(proto: core.Proto, local_ip: core.Ipv6Addr, local_port: core.Port, remote_ip: core.Ipv6Addr, remote_port: core.Port) types.PcbKeyV6 {
+        return .{ .proto = proto, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+    }
+
+    fn bindTcpV6Exact(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv6Addr, remote_ip: core.Ipv6Addr, remote_port: core.Port) core.Error!void {
+        self.tcp_v6_exact.put(self.allocator, makeTcpKeyV6(.tcp, local_ip, session.key.local_port, remote_ip, remote_port), session.slot_index - 1) catch return core.Error.NoMem;
+    }
+
+    fn bindTcpV6Listener(self: *SessionTable, session: *TcpSessionEntry) core.Error!void {
+        self.tcp_v6_listeners.put(self.allocator, session.key.local_port, session.slot_index - 1) catch return core.Error.NoMem;
+    }
+
+    fn bindTcpV6Wildcard(self: *SessionTable, session: *TcpSessionEntry) core.Error!void {
+        self.tcp_v6_wildcard.put(self.allocator, session.key.local_port, session.slot_index - 1) catch return core.Error.NoMem;
+    }
+
+    fn bindUdpV6Wildcard(self: *SessionTable, session: *UdpSessionEntry) core.Error!void {
+        self.udp_v6_wildcard.put(self.allocator, session.key.local_port, session.slot_index - self.udpSlotBase() - 1) catch return core.Error.NoMem;
+    }
+
+    fn unbindTcpV6Exact(self: *SessionTable, session: *const TcpSessionEntry) void {
+        const ctrl = self.getTcpCtrlConst(session);
+        _ = self.tcp_v6_exact.remove(makeTcpKeyV6(.tcp, [_]u8{0} ** 16, session.key.local_port, ctrl.remote_ip6, session.key.remote_port));
+    }
+
+    fn unbindTcpV6Listener(self: *SessionTable, session: *const TcpSessionEntry) void {
+        _ = self.tcp_v6_listeners.remove(session.key.local_port);
+    }
+
+    fn unbindTcpV6Wildcard(self: *SessionTable, session: *const TcpSessionEntry) void {
+        _ = self.tcp_v6_wildcard.remove(session.key.local_port);
+    }
+
+    fn unbindUdpV6Wildcard(self: *SessionTable, session: *const UdpSessionEntry) void {
+        _ = self.udp_v6_wildcard.remove(session.key.local_port);
+    }
+
 
     pub fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
         if (id == SOCKET_ID_INVALID) return;
@@ -142,6 +190,12 @@ pub const SessionTable = struct {
         self.pcb_index = allocator.alloc(u32, tcp_slots * 2) catch return core.Error.NoMem;
         @memset(self.pcb_index, INVALID_IDX);
 
+        self.tcp_v6_exact = .{};
+        self.tcp_v6_listeners = .{};
+        self.tcp_v6_wildcard = .{};
+        self.udp_v6_exact = .{};
+        self.udp_v6_wildcard = .{};
+
         self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
 
@@ -161,6 +215,11 @@ pub const SessionTable = struct {
     pub fn deinit(self: *SessionTable) void {
         self.tcp.deinit();
         self.udp.deinit();
+        self.tcp_v6_exact.deinit(self.allocator);
+        self.tcp_v6_listeners.deinit(self.allocator);
+        self.tcp_v6_wildcard.deinit(self.allocator);
+        self.udp_v6_exact.deinit(self.allocator);
+        self.udp_v6_wildcard.deinit(self.allocator);
         self.allocator.free(self.listener_buckets);
         self.allocator.free(self.pending_tcp_buckets);
         self.allocator.free(self.socket_index);
@@ -196,14 +255,11 @@ pub const SessionTable = struct {
 
     pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         if (family == .ipv6) {
-            for (self.tcp.hot) |*session| {
-                if (!session.in_use) continue;
-                if (session.addr_family != .ipv6) continue;
-                if (session.key.local_port == local_port) return session;
-            }
+            if (self.tcp_v6_wildcard.get(local_port)) |idx| return &self.tcp.hot[idx];
+            if (self.tcp_v6_listeners.get(local_port)) |idx| return &self.tcp.hot[idx];
             return null;
         }
-        const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
+        const key = types.PcbKey{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         return self.tcp.find(key, self.hash_seed);
     }
 
@@ -239,32 +295,19 @@ pub const SessionTable = struct {
     }
 
     pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
-        for (self.tcp.hot) |*session| {
-            if (!session.in_use) continue;
-            if (session.addr_family != .ipv6) continue;
-            if (session.key.local_port != local_port) continue;
-            if (session.key.remote_port != remote_port) continue;
-            if (std.mem.eql(u8, &self.getTcpCtrlConst(session).remote_ip6, &remote_ip6)) return session;
+        if (self.tcp_v6_exact.get(makeTcpKeyV6(.tcp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port))) |idx| {
+            return &self.tcp.hot[idx];
         }
         return null;
     }
 
     pub fn findTcpListenerByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*TcpSessionEntry {
-        for (self.tcp.hot) |*session| {
-            if (!session.in_use) continue;
-            if (session.addr_family != .ipv6) continue;
-            if (session.state != .listening) continue;
-            if (session.key.local_port == local_port) return session;
-        }
+        if (self.tcp_v6_listeners.get(local_port)) |idx| return &self.tcp.hot[idx];
         return null;
     }
 
     pub fn findUdpByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
-        for (self.udp.hot) |*session| {
-            if (!session.in_use) continue;
-            if (session.addr_family != .ipv6) continue;
-            if (session.key.local_port == local_port) return session;
-        }
+        if (self.udp_v6_wildcard.get(local_port)) |idx| return &self.udp.hot[idx];
         return null;
     }
 
@@ -322,8 +365,11 @@ pub const SessionTable = struct {
     pub fn createUdpHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const conn = try self.createUdpHandle(local_port);
         if (self.getByUdpConnHandle(conn)) |s| {
+            const h1 = self.udp.hashKey(s.key, self.hash_seed);
+            self.udp.unbind(s, h1);
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
+            try self.bindUdpV6Wildcard(s);
         }
         return conn;
     }
@@ -349,8 +395,11 @@ pub const SessionTable = struct {
     pub fn createTcpListenerHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ListenerHandle {
         const listener = try self.createTcpListenerHandle(local_port);
         if (self.getByListenerHandle(listener)) |s| {
+            const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+            self.tcp.unbind(s, h1);
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
+            try self.bindTcpV6Listener(s);
         }
         return listener;
     }
@@ -381,6 +430,7 @@ pub const SessionTable = struct {
         if (self.getByConnHandle(conn)) |s| {
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
+            try self.bindTcpV6Wildcard(s);
         }
         return conn;
     }
@@ -418,9 +468,12 @@ pub const SessionTable = struct {
     pub fn connectTcpHandleV6(self: *SessionTable, remote_ip: core.Ipv6Addr, remote_port: core.Port) core.Error!types.ConnHandle {
         const conn = try self.connectTcpHandle(0, remote_port);
         if (self.getByConnHandle(conn)) |s| {
+            const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+            self.tcp.unbind(s, h1);
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
             self.getTcpCtrl(s).remote_ip6 = remote_ip;
+            try self.bindTcpV6Exact(s, [_]u8{0} ** 16, remote_ip, remote_port);
         }
         return conn;
     }
@@ -483,8 +536,18 @@ pub const SessionTable = struct {
         if (slot < self.tcp.hot.len) {
             const s = &self.tcp.hot[slot];
             if (s.in_use and s.socket_id == socket_id) {
-                const h1 = self.tcp.hashKey(s.key, self.hash_seed);
-                self.tcp.unbind(s, h1);
+                if (s.addr_family == .ipv6) {
+                    if (s.state == .listening) {
+                        self.unbindTcpV6Listener(s);
+                    } else if (s.key.remote_port == 0) {
+                        self.unbindTcpV6Wildcard(s);
+                    } else {
+                        self.unbindTcpV6Exact(s);
+                    }
+                } else {
+                    const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+                    self.tcp.unbind(s, h1);
+                }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
                 self.unindexSocketId(socket_id);
                 self.tcp.free(slot);
@@ -495,8 +558,12 @@ pub const SessionTable = struct {
         if (slot < self.udp.hot.len) {
             const s = &self.udp.hot[slot];
             if (s.in_use and s.socket_id == socket_id) {
-                const h1 = self.udp.hashKey(s.key, self.hash_seed);
-                self.udp.unbind(s, h1);
+                if (s.addr_family == .ipv6) {
+                    self.unbindUdpV6Wildcard(s);
+                } else {
+                    const h1 = self.udp.hashKey(s.key, self.hash_seed);
+                    self.udp.unbind(s, h1);
+                }
                 self.unindexSocketId(socket_id);
                 self.udp.free(slot);
                 return;
@@ -505,6 +572,7 @@ pub const SessionTable = struct {
     }
 
     pub fn bindTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv4Addr, remote_ip: core.Ipv4Addr, remote_port: core.Port) void {
+        if (session.addr_family == .ipv6) return;
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
         session.key.remote_port = remote_port;
@@ -516,8 +584,18 @@ pub const SessionTable = struct {
         if (slot_idx < self.tcp.hot.len) {
             const s = &self.tcp.hot[slot_idx];
             if (s.in_use) {
-                const h1 = self.tcp.hashKey(s.key, self.hash_seed);
-                self.tcp.unbind(s, h1);
+                if (s.addr_family == .ipv6) {
+                    if (s.state == .listening) {
+                        self.unbindTcpV6Listener(s);
+                    } else if (s.key.remote_port == 0) {
+                        self.unbindTcpV6Wildcard(s);
+                    } else {
+                        self.unbindTcpV6Exact(s);
+                    }
+                } else {
+                    const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+                    self.tcp.unbind(s, h1);
+                }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);
             }
         }
@@ -528,8 +606,12 @@ pub const SessionTable = struct {
         if (slot_idx < self.udp.hot.len) {
             const s = &self.udp.hot[slot_idx];
             if (s.in_use) {
-                const h1 = self.udp.hashKey(s.key, self.hash_seed);
-                self.udp.unbind(s, h1);
+                if (s.addr_family == .ipv6) {
+                    self.unbindUdpV6Wildcard(s);
+                } else {
+                    const h1 = self.udp.hashKey(s.key, self.hash_seed);
+                    self.udp.unbind(s, h1);
+                }
                 self.unindexSocketId(s.socket_id);
             }
         }

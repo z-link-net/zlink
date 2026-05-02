@@ -985,16 +985,24 @@ pub fn handleTcpRx(
     }
 
     if (matched_conn == null and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0) {
-        if (self.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, .ipv4)) |listener_session| {
+        const listener_session = if (family == .ipv6)
+            self.sessions.findTcpListenerByLocalPort6(tcp.hdr.dst_port)
+        else
+            self.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, .ipv4);
+        if (listener_session) |listener_session_found| {
             if (verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {
                 if (session_api.countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) {
                     self.stats.dropped_frames += 1;
                     return;
-                } else if (self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port)) |conn| {
+                } else if ((if (family == .ipv6) self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port) else self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port))) |conn| {
                     if (self.sessions.getByConnHandle(conn)) |session| {
                         session.tcp_state = .established;
                         session.last_rx_ns = self.last_now_ns;
-                        session.key.remote_ip = src_ip;
+                        if (family == .ipv4) {
+                            session.key.remote_ip = src_ip;
+                        } else if (src_ip6) |v6| {
+                            self.sessions.getTcpCtrl(session).remote_ip6 = v6;
+                        }
                         session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
                         self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
@@ -1004,7 +1012,6 @@ pub fn handleTcpRx(
                             self.sessions.getTcpCtrl(session).wscale_ok = true;
                         }
                         self.cc.init(self.cc.ctx);
-                        // SYN-cookie 路径：连接建立后立即初始化 fast path mask 和构建 ACK 模板
                         updateFastPathMask(session, self.sessions.getTcpCtrl(session));
                         buildAckTemplate(self, session, l3_proto);
                     }
@@ -1012,7 +1019,7 @@ pub fn handleTcpRx(
                     try session_api.pushEvent(self, .{
                         .typ = .connected,
                         .conn = conn,
-                        .listener = listener_session.listenerHandle(),
+                        .listener = listener_session_found.listenerHandle(),
                         .l3_proto = l3_proto,
                         .l4_proto = .tcp,
                         .readable_bytes = 0,

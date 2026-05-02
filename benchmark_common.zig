@@ -116,7 +116,41 @@ fn runTcpTxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     const frame_bytes: u64 = payload.len + 14 + 20 + 20;
     const gbps = (@as(f64, @floatFromInt(iterations * frame_bytes)) * 8.0) /
         (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
-    std.debug.print("TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)\n", .{ mpps, gbps, payload.len, frame_bytes });
+    const stats = engine.getStats();
+    std.debug.print("TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [cache hit={d} miss={d}]\n", .{ mpps, gbps, payload.len, frame_bytes, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses });
+}
+
+fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
+    const iterations = 200_000;
+    const batch_size = 64;
+    const batch_iterations = iterations / batch_size;
+
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const fake_mac = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    const handle = try engine.connect6(remote_ip6, 80);
+    const session = engine.sessions.getByConnHandle(handle).?;
+    session.tcp_state = .established;
+    const tcp_ctrl = engine.sessions.getTcpCtrl(session);
+    tcp_ctrl.snd_wnd = 1 << 30;
+    tcp_ctrl.rcv_wnd = 65535;
+    tcp_ctrl.dst_mac = fake_mac;
+
+    drainTx(engine);
+    drainEvents(engine);
+
+    const payload = "benchmark";
+    const start = getTimeNs();
+    for (0..batch_iterations) |_| {
+        for (0..batch_size) |_| {
+            _ = try engine.send(handle, payload);
+        }
+        _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+        drainTx(engine);
+        drainEvents(engine);
+    }
+    const elapsed_ns = getTimeNs() - start;
+    const mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps\n", .{mpps});
 }
 
 fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_mod.Engine) !void {
@@ -158,7 +192,27 @@ fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_m
         drainEvents(tx_engine);
     }
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
-    std.debug.print("UDP TX [Batch=64]: {d:2.2} Mpps\n", .{tx_mpps});
+    const stats = tx_engine.getStats();
+    std.debug.print("UDP TX [Batch=64]: {d:2.2} Mpps  [cache hit={d} miss={d}]\n", .{ tx_mpps, stats.udp_flow_cache_hits, stats.udp_flow_cache_misses });
+}
+
+fn runUdpV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
+    const iterations = 200_000;
+    const batch_size = 64;
+    const batch_iterations = iterations / batch_size;
+    const handle = try tx_engine.openUdp6(12345);
+    const dst_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const payload = "benchmark";
+    const tx_start = getTimeNs();
+    for (0..batch_iterations) |_| {
+        for (0..batch_size) |_| {
+            _ = tx_engine.sendTo6(handle, dst_ip6, 12345, payload) catch {};
+        }
+        drainTx(tx_engine);
+        drainEvents(tx_engine);
+    }
+    const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
+    std.debug.print("UDPv6 TX [Batch=64]: {d:2.2} Mpps\n", .{tx_mpps});
 }
 
 pub fn runTcpTxBenchmarkForTests(allocator: std.mem.Allocator) !void {
@@ -166,29 +220,36 @@ pub fn runTcpTxBenchmarkForTests(allocator: std.mem.Allocator) !void {
     var engine = try engine_mod.Engine.init(allocator, cfg);
     defer engine.deinit();
     try runTcpTxBenchmarkWithEngine(&engine);
+    try runTcpV6TxBenchmarkWithEngine(&engine);
 }
 
 pub fn runTcpTxBenchmarkDirect(allocator: std.mem.Allocator) !void {
-    const cfg = benchmarkConfigTcp();
+    var cfg = benchmarkConfigTcp();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
     var engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     defer engine.deinit();
     try runTcpTxBenchmarkWithEngine(&engine);
+    try runTcpV6TxBenchmarkWithEngine(&engine);
 }
 
 pub fn runUdpBenchmarkForTests(allocator: std.mem.Allocator) !void {
-    const cfg = benchmarkConfigUdp();
+    var cfg = benchmarkConfigUdp();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
     var rx_engine = try engine_mod.Engine.init(allocator, cfg);
     defer rx_engine.deinit();
     var tx_engine = try engine_mod.Engine.init(allocator, cfg);
     defer tx_engine.deinit();
     try runUdpBenchmarkWithEngine(&rx_engine, &tx_engine);
+    try runUdpV6BenchmarkWithEngine(&tx_engine);
 }
 
 pub fn runUdpBenchmarkDirect(allocator: std.mem.Allocator) !void {
-    const cfg = benchmarkConfigUdp();
+    var cfg = benchmarkConfigUdp();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
     var rx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     defer rx_engine.deinit();
     var tx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     defer tx_engine.deinit();
     try runUdpBenchmarkWithEngine(&rx_engine, &tx_engine);
+    try runUdpV6BenchmarkWithEngine(&tx_engine);
 }

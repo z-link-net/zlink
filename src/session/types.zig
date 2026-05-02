@@ -72,20 +72,34 @@ pub const AddressFamily = enum(u8) {
     ipv6,
 };
 
-/// 会话键结构
-/// Session key structure for lookup
-pub const PcbKey = struct {
-    /// 协议类型
+/// IPv4 会话键
+/// IPv4 session key
+pub const PcbKeyV4 = struct {
     proto: core.Proto,
-    /// 地址族
-    family: AddressFamily = .ipv4,
-    /// 本地IP地址
     local_ip: core.Ipv4Addr,
-    /// 本地端口
     local_port: core.Port,
-    /// 远程IP地址
     remote_ip: core.Ipv4Addr,
-    /// 远程端口
+    remote_port: core.Port,
+};
+
+/// IPv6 会话键
+/// IPv6 session key
+pub const PcbKeyV6 = struct {
+    proto: core.Proto,
+    local_ip: core.Ipv6Addr,
+    local_port: core.Port,
+    remote_ip: core.Ipv6Addr,
+    remote_port: core.Port,
+};
+
+/// 会话键兼容结构
+/// Transitional session key structure for existing tables
+pub const PcbKey = struct {
+    proto: core.Proto,
+    family: AddressFamily = .ipv4,
+    local_ip: core.Ipv4Addr,
+    local_port: core.Port,
+    remote_ip: core.Ipv4Addr,
     remote_port: core.Port,
 };
 

@@ -168,10 +168,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         .payload_len = 0,
                         .l3_proto = l3_proto,
                         .l4_proto = l4_proto,
-                        .src_port = session.key.local_port,
-                        .dst_port = session.key.remote_port,
-                        .dst_ip = session.key.remote_ip,
-                        .dst_ip6 = null,
+                        .src_port = sessionLocalPort(session),
+                        .dst_port = sessionRemotePort(session),
+                        .dst_ip = sessionRemoteIpv4(session),
+                        .dst_ip6 = sessionRemoteIpv6(self, session),
                         .tcp_flags = tcp_mod.TCP_FLAG_ACK,
                     }, session.connHandle());
                     _ = self.timer.schedule(now_ns + helpers.persistIntervalNs(self.cfg), .{ .tcp_persist = pcb_id }) catch {};
@@ -201,8 +201,8 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                             probe_buf.data_off = helpers.packetHeadroom(self.cfg);
 
                             try tcp_mod.write(probe_buf, .{
-                                .src_port = session.key.local_port,
-                                .dst_port = session.key.remote_port,
+                                .src_port = sessionLocalPort(session),
+                                .dst_port = sessionRemotePort(session),
                                 .seq_num = self.sessions.getTcpCtrl(session).snd_una -% 1,
                                 .ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
                                 .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
@@ -211,7 +211,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 .urgent_ptr = 0,
                             });
                             if (l3_proto == .ipv4) {
-                                try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(session.key.local_ip, session.key.remote_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
+                                try ipv4_mod.write(probe_buf, ipv4_mod.buildHeader(sessionLocalIpv4(session), sessionRemoteIpv4OrZero(session), @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE));
                                 try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4);
                             } else {
                                 const src_ip6 = self.cfg.ipv6_addr orelse [_]u8{0} ** 16;
@@ -324,10 +324,10 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         .payload_len = payload_len,
         .l3_proto = l3_proto,
         .l4_proto = l4_proto,
-        .src_port = session.key.local_port,
-        .dst_port = session.key.remote_port,
-        .dst_ip = session.key.remote_ip,
-        .dst_ip6 = if (session.addr_family == .ipv6) self.sessions.getTcpCtrl(session).remote_ip6 else null,
+        .src_port = sessionLocalPort(session),
+        .dst_port = sessionRemotePort(session),
+        .dst_ip = sessionRemoteIpv4(session),
+        .dst_ip6 = sessionRemoteIpv6(self, session),
         .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
         .tcp_seq_num = self.sessions.getTcpCtrl(session).snd_nxt,
         .tcp_ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
@@ -449,10 +449,10 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .payload_len = payload_len,
             .l3_proto = l3_proto,
             .l4_proto = .tcp,
-            .src_port = session.key.local_port,
-            .dst_port = session.key.remote_port,
-            .dst_ip = session.key.remote_ip,
-            .dst_ip6 = null,
+            .src_port = sessionLocalPort(session),
+            .dst_port = sessionRemotePort(session),
+            .dst_ip = sessionRemoteIpv4(session),
+            .dst_ip6 = sessionRemoteIpv6(self, session),
             .tcp_flags = tcp_mod.TCP_FLAG_ACK,
             .tcp_seq_num = tcp_ctrl.snd_nxt,
             .tcp_ack_num = tcp_ctrl.rcv_nxt,
@@ -483,10 +483,10 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .payload_len = payload_len,
             .l3_proto = l3_proto,
             .l4_proto = l4_proto,
-            .src_port = session.key.local_port,
-            .dst_port = session.key.remote_port,
-            .dst_ip = session.key.remote_ip,
-            .dst_ip6 = null,
+            .src_port = sessionLocalPort(session),
+            .dst_port = sessionRemotePort(session),
+            .dst_ip = sessionRemoteIpv4(session),
+            .dst_ip6 = udpSessionRemoteIpv6(self, session),
         }, conn, data[0..payload_len]);
         try pushEvent(self, .{
             .typ = .send_ready,
@@ -541,7 +541,7 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
         .payload_len = payload_len,
         .l3_proto = l3_proto,
         .l4_proto = .udp,
-        .src_port = session.key.local_port,
+        .src_port = sessionLocalPort(session),
         .dst_port = dst_port,
         .dst_ip = dst_ip,
         .dst_ip6 = null,
@@ -787,14 +787,14 @@ pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: types.SockOpt) types.Err
 pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
     if (self.sessions.getByConnHandle(conn)) |session| {
         return types.SockAddr{
-            .ip = session.key.local_ip,
-            .port = session.key.local_port,
+            .ip = sessionLocalIpv4(session),
+            .port = sessionLocalPort(session),
         };
     }
     if (self.sessions.getByUdpConnHandle(conn)) |session| {
         return types.SockAddr{
-            .ip = session.key.local_ip,
-            .port = session.key.local_port,
+            .ip = sessionLocalIpv4(session),
+            .port = sessionLocalPort(session),
         };
     }
     return types.Error.NotFound;
@@ -803,14 +803,14 @@ pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
 pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
     if (self.sessions.getByConnHandle(conn)) |session| {
         return types.SockAddr{
-            .ip = session.key.remote_ip,
-            .port = session.key.remote_port,
+            .ip = sessionRemoteIpv4OrZero(session),
+            .port = sessionRemotePort(session),
         };
     }
     if (self.sessions.getByUdpConnHandle(conn)) |session| {
         return types.SockAddr{
-            .ip = session.key.remote_ip,
-            .port = session.key.remote_port,
+            .ip = sessionRemoteIpv4OrZero(session),
+            .port = sessionRemotePort(session),
         };
     }
     return types.Error.NotFound;
@@ -841,6 +841,34 @@ pub fn sessionL4Proto(session: anytype) EventL4Proto {
         .udp => .udp,
         else => unreachable,
     };
+}
+
+fn sessionLocalPort(session: anytype) types.Port {
+    return session.key.local_port;
+}
+
+fn sessionRemotePort(session: anytype) types.Port {
+    return session.key.remote_port;
+}
+
+fn sessionRemoteIpv4(session: anytype) ?types.Ipv4Addr {
+    return if (session.addr_family == .ipv4) session.key.remote_ip else null;
+}
+
+fn sessionRemoteIpv6(self: anytype, session: anytype) ?types.Ipv6Addr {
+    return if (session.addr_family == .ipv6) self.sessions.getTcpCtrl(session).remote_ip6 else null;
+}
+
+fn udpSessionRemoteIpv6(self: anytype, session: anytype) ?types.Ipv6Addr {
+    return if (session.addr_family == .ipv6) self.sessions.getUdpCtrl(session).remote_ip6 else null;
+}
+
+fn sessionLocalIpv4(session: anytype) types.Ipv4Addr {
+    return session.key.local_ip;
+}
+
+fn sessionRemoteIpv4OrZero(session: anytype) types.Ipv4Addr {
+    return sessionRemoteIpv4(session) orelse 0;
 }
 
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {

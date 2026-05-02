@@ -150,6 +150,20 @@ pub fn build(b: *std.Build) void {
     const bench_tcp_step = b.step("bench-tcp", "Run TCP throughput benchmark (ReleaseFast)");
     bench_tcp_step.dependOn(&bench_tcp_cmd.step);
 
+    const bench_tcp_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_tcp.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_tcp_exe_root.addImport("zlink", zlink_mod);
+    const bench_tcp_exe = b.addExecutable(.{
+        .name = "benchmark_tcp",
+        .root_module = bench_tcp_exe_root,
+    });
+    const run_bench_tcp_direct = b.addRunArtifact(bench_tcp_exe);
+    const bench_tcp_direct_step = b.step("bench-tcp-direct", "Run TCP benchmark executable directly");
+    bench_tcp_direct_step.dependOn(&run_bench_tcp_direct.step);
+
     // UDP benchmark
     const bench_udp_cmd = b.addSystemCommand(&[_][]const u8{
         b.graph.zig_exe,
@@ -165,6 +179,20 @@ pub fn build(b: *std.Build) void {
     bench_udp_cmd.setCwd(b.path("."));
     const bench_udp_step = b.step("bench-udp", "Run UDP throughput benchmark (ReleaseFast)");
     bench_udp_step.dependOn(&bench_udp_cmd.step);
+
+    const bench_udp_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_udp.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_udp_exe_root.addImport("zlink", zlink_mod);
+    const bench_udp_exe = b.addExecutable(.{
+        .name = "benchmark_udp",
+        .root_module = bench_udp_exe_root,
+    });
+    const run_bench_udp_direct = b.addRunArtifact(bench_udp_exe);
+    const bench_udp_direct_step = b.step("bench-udp-direct", "Run UDP benchmark executable directly");
+    bench_udp_direct_step.dependOn(&run_bench_udp_direct.step);
 
     // Warm benchmark (isolates init/deinit from measurement)
     const bench_warm_cmd = b.addSystemCommand(&[_][]const u8{

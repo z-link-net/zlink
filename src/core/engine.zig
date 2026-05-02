@@ -100,10 +100,6 @@ pub const PerfProbe = struct {
     last_conn_handle: ConnHandle = ConnHandle.invalid(),
 };
 
-const TCP_RX_FLOW_CACHE_SIZE = 16384;
-const UDP_RX_FLOW_CACHE_SIZE = 4096;
-const FLOW_CACHE_CONN_MAP_SIZE = session_table_mod.MAX_SESSIONS * 2 + 2;
-
 const TcpRxFlowCacheEntry = struct {
     src_ip: u32 = 0,
     dst_ip: u32 = 0,
@@ -121,23 +117,47 @@ const UdpRxFlowCacheEntry = struct {
 };
 
 const TcpRxFlowCache = struct {
-    entries: [TCP_RX_FLOW_CACHE_SIZE]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** TCP_RX_FLOW_CACHE_SIZE,
-    conn_to_index: [FLOW_CACHE_CONN_MAP_SIZE]usize = [_]usize{TCP_RX_FLOW_CACHE_SIZE} ** FLOW_CACHE_CONN_MAP_SIZE,
+    allocator: std.mem.Allocator,
+    entries: []TcpRxFlowCacheEntry,
+    conn_to_index: []usize,
+    invalid_index: usize,
+
+    pub fn init(allocator: std.mem.Allocator, entry_count: usize, handle_slots: usize) !TcpRxFlowCache {
+        const actual_entry_count = if (entry_count == 0) 1 else entry_count;
+        const entries = allocator.alloc(TcpRxFlowCacheEntry, actual_entry_count) catch return types.Error.NoMem;
+        errdefer allocator.free(entries);
+        @memset(entries, .{});
+        const conn_to_index = allocator.alloc(usize, handle_slots) catch return types.Error.NoMem;
+        errdefer allocator.free(conn_to_index);
+        @memset(conn_to_index, actual_entry_count);
+        return .{
+            .allocator = allocator,
+            .entries = entries,
+            .conn_to_index = conn_to_index,
+            .invalid_index = actual_entry_count,
+        };
+    }
+
+    pub fn deinit(self: *TcpRxFlowCache) void {
+        self.allocator.free(self.entries);
+        self.allocator.free(self.conn_to_index);
+    }
 
     /// 计算流哈希（内联优化）
     /// Calculate flow hash (inline optimization)
-    inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) usize {
+    inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, entries_len: usize) usize {
         var h: usize = @as(usize, src_ip) *% 2654435761;
         h ^= @as(usize, dst_ip) *% 2246822519;
         h ^= @as(usize, src_port) *% 3266489917;
         h ^= @as(usize, dst_port) *% 668265263;
-        return h % TCP_RX_FLOW_CACHE_SIZE;
+        return h % entries_len;
     }
 
     /// 查找流缓存条目
     /// Lookup flow cache entry
     pub fn lookup(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) ?ConnHandle {
-        const idx = flowHash(src_ip, dst_ip, src_port, dst_port);
+        if (self.entries.len == 0) return null;
+        const idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.entries.len);
         const entry = &self.entries[idx];
         if (entry.src_ip == src_ip and entry.dst_ip == dst_ip and entry.src_port == src_port and entry.dst_port == dst_port) {
             return entry.conn;
@@ -146,12 +166,13 @@ const TcpRxFlowCache = struct {
     }
 
     pub fn insert(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, conn: ConnHandle) void {
-        const idx = flowHash(src_ip, dst_ip, src_port, dst_port);
+        if (self.entries.len == 0) return;
+        const idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.entries.len);
         // 清除旧的反向映射（如果存在）
         if (self.entries[idx].conn.slot != ConnHandle.invalid().slot) {
             const old_slot = self.entries[idx].conn.slot;
             if (old_slot < self.conn_to_index.len) {
-                self.conn_to_index[old_slot] = TCP_RX_FLOW_CACHE_SIZE;
+                self.conn_to_index[old_slot] = self.invalid_index;
             }
         }
         self.entries[idx] = .{
@@ -170,29 +191,54 @@ const TcpRxFlowCache = struct {
     /// 使指定连接的缓存条目失效（O(1) 时间复杂度）
     /// Invalidate cache entries for a given connection in O(1) time
     pub fn invalidate(self: *TcpRxFlowCache, conn: ConnHandle) void {
+        if (self.entries.len == 0) return;
         if (conn.slot >= self.conn_to_index.len) return;
         const idx = self.conn_to_index[conn.slot];
-        if (idx < TCP_RX_FLOW_CACHE_SIZE and self.entries[idx].conn.slot == conn.slot) {
+        if (idx < self.invalid_index and self.entries[idx].conn.slot == conn.slot) {
             self.entries[idx] = .{};
-            self.conn_to_index[conn.slot] = TCP_RX_FLOW_CACHE_SIZE;
+            self.conn_to_index[conn.slot] = self.invalid_index;
         }
     }
 };
 
 const UdpRxFlowCache = struct {
-    entries: [UDP_RX_FLOW_CACHE_SIZE]UdpRxFlowCacheEntry = [_]UdpRxFlowCacheEntry{.{}} ** UDP_RX_FLOW_CACHE_SIZE,
-    conn_to_index: [FLOW_CACHE_CONN_MAP_SIZE]usize = [_]usize{UDP_RX_FLOW_CACHE_SIZE} ** FLOW_CACHE_CONN_MAP_SIZE,
+    allocator: std.mem.Allocator,
+    entries: []UdpRxFlowCacheEntry,
+    conn_to_index: []usize,
+    invalid_index: usize,
 
-    inline fn flowHash(dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) usize {
+    pub fn init(allocator: std.mem.Allocator, entry_count: usize, handle_slots: usize) !UdpRxFlowCache {
+        const actual_entry_count = if (entry_count == 0) 1 else entry_count;
+        const entries = allocator.alloc(UdpRxFlowCacheEntry, actual_entry_count) catch return types.Error.NoMem;
+        errdefer allocator.free(entries);
+        @memset(entries, .{});
+        const conn_to_index = allocator.alloc(usize, handle_slots) catch return types.Error.NoMem;
+        errdefer allocator.free(conn_to_index);
+        @memset(conn_to_index, actual_entry_count);
+        return .{
+            .allocator = allocator,
+            .entries = entries,
+            .conn_to_index = conn_to_index,
+            .invalid_index = actual_entry_count,
+        };
+    }
+
+    pub fn deinit(self: *UdpRxFlowCache) void {
+        self.allocator.free(self.entries);
+        self.allocator.free(self.conn_to_index);
+    }
+
+    inline fn flowHash(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) usize {
         var h: usize = @as(usize, dst_ip) *% 2654435761;
         h ^= @as(usize, dst_port) *% 2246822519;
         h ^= @as(usize, src_ip) *% 3266489917;
         h ^= @as(usize, src_port) *% 668265263;
-        return h % UDP_RX_FLOW_CACHE_SIZE;
+        return h % self.entries.len;
     }
 
     pub fn lookup(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) ?ConnHandle {
-        const idx = flowHash(dst_ip, dst_port, src_ip, src_port);
+        if (self.entries.len == 0) return null;
+        const idx = self.flowHash(dst_ip, dst_port, src_ip, src_port);
         const entry = &self.entries[idx];
         if (entry.dst_ip == dst_ip and entry.dst_port == dst_port and entry.src_ip == src_ip and entry.src_port == src_port) {
             return entry.conn;
@@ -201,11 +247,12 @@ const UdpRxFlowCache = struct {
     }
 
     pub fn insert(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, conn: ConnHandle) void {
-        const idx = flowHash(dst_ip, dst_port, src_ip, src_port);
+        if (self.entries.len == 0) return;
+        const idx = self.flowHash(dst_ip, dst_port, src_ip, src_port);
         if (self.entries[idx].conn.slot != ConnHandle.invalid().slot) {
             const old_slot = self.entries[idx].conn.slot;
             if (old_slot < self.conn_to_index.len) {
-                self.conn_to_index[old_slot] = UDP_RX_FLOW_CACHE_SIZE;
+                self.conn_to_index[old_slot] = self.invalid_index;
             }
         }
         self.entries[idx] = .{
@@ -221,11 +268,12 @@ const UdpRxFlowCache = struct {
     }
 
     pub fn invalidate(self: *UdpRxFlowCache, conn: ConnHandle) void {
+        if (self.entries.len == 0) return;
         if (conn.slot >= self.conn_to_index.len) return;
         const idx = self.conn_to_index[conn.slot];
-        if (idx < UDP_RX_FLOW_CACHE_SIZE and self.entries[idx].conn.slot == conn.slot) {
+        if (idx < self.invalid_index and self.entries[idx].conn.slot == conn.slot) {
             self.entries[idx] = .{};
-            self.conn_to_index[conn.slot] = UDP_RX_FLOW_CACHE_SIZE;
+            self.conn_to_index[conn.slot] = self.invalid_index;
         }
     }
 };
@@ -245,7 +293,6 @@ pub const PacketView = struct {
     data: []const u8,
 };
 
-const MAX_PENDING_EVENTS = 32768;
 const RECV_READY_EVENT_IDX_INVALID = std.math.maxInt(u32);
 const SEND_READY_EVENT_IDX_INVALID = std.math.maxInt(u32);
 /// 协议核心引擎
@@ -269,10 +316,10 @@ pub const Engine = struct {
     partial_rx: []PartialRxState,
     stats: Stats = .{},
     perf_probe: PerfProbe = .{},
-    tcp_rx_flow_cache: TcpRxFlowCache = .{},
-    udp_rx_flow_cache: UdpRxFlowCache = .{},
+    tcp_rx_flow_cache: TcpRxFlowCache,
+    udp_rx_flow_cache: UdpRxFlowCache,
     reassembly: ipv4_reassembly.ReassemblyBuffer,
-    pending_events: [MAX_PENDING_EVENTS]Event = undefined,
+    pending_events: [helpers.MAX_PENDING_EVENTS]Event = undefined,
     pending_event_head: usize = 0,
     pending_event_count: usize = 0,
     recv_ready_event_idx: []u32,
@@ -294,7 +341,7 @@ pub const Engine = struct {
     inline fn prefaultSlice(bytes: []u8) void {
         var i: usize = 0;
         while (i < bytes.len) : (i += 4096) {
-            bytes[i] = bytes[i]; // 读+写触发 page fault
+            bytes[i] = 0; // 仅写入，避免读取未初始化内存
         }
     }
 
@@ -302,14 +349,29 @@ pub const Engine = struct {
     /// Initialize protocol engine
     pub fn init(allocator: std.mem.Allocator, cfg: Config) types.Error!Engine {
         if (!builtin.is_test) @compileError("Engine.init requires CongestionControl and Platform injection in non-test builds. Use initWithFull().");
-        return initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+        var engine: Engine = undefined;
+        try initWithFullInto(&engine, allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+        return engine;
     }
 
     pub fn initWithCc(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl) types.Error!Engine {
-        return initWithFull(allocator, cfg, cc, traits_mod.defaultPlatform());
+        var engine: Engine = undefined;
+        try initWithFullInto(&engine, allocator, cfg, cc, traits_mod.defaultPlatform());
+        return engine;
+    }
+
+    pub fn initInto(out: *Engine, allocator: std.mem.Allocator, cfg: Config) types.Error!void {
+        if (!builtin.is_test) @compileError("Engine.initInto requires CongestionControl and Platform injection in non-test builds. Use initWithFullInto().");
+        try initWithFullInto(out, allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     }
 
     pub fn initWithFull(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!Engine {
+        var engine: Engine = undefined;
+        try initWithFullInto(&engine, allocator, cfg, cc, platform);
+        return engine;
+    }
+
+    pub fn initWithFullInto(out: *Engine, allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!void {
         try config_mod.validate(&cfg);
         var sessions = try session_table_mod.SessionTable.initWithPlatform(allocator, cfg, platform);
         errdefer sessions.deinit();
@@ -318,7 +380,7 @@ pub const Engine = struct {
         var timer = try Timer.initWithCapacity(allocator, cfg.tables.timer_capacity);
         errdefer timer.deinit();
 
-        const handle_slots = @as(usize, @intCast(session_table_mod.MAX_SESSIONS)) * 2;
+        const handle_slots = sessions.totalHandleSlots();
 
         const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_rx_queues);
@@ -345,6 +407,11 @@ pub const Engine = struct {
         errdefer allocator.free(send_ready_event_idx);
         @memset(send_ready_event_idx, SEND_READY_EVENT_IDX_INVALID);
 
+        var tcp_rx_flow_cache = try TcpRxFlowCache.init(allocator, if (cfg.tables.enable_rx_flow_cache) cfg.tables.max_tcp_conn else 0, handle_slots);
+        errdefer tcp_rx_flow_cache.deinit();
+        var udp_rx_flow_cache = try UdpRxFlowCache.init(allocator, if (cfg.tables.enable_rx_flow_cache) cfg.tables.max_udp_sessions else 0, handle_slots);
+        errdefer udp_rx_flow_cache.deinit();
+
         // 预触所有大型分配的内存页，将 page fault 从热路径移到初始化阶段
         prefaultSlice(std.mem.sliceAsBytes(rx_rings));
         prefaultSlice(std.mem.sliceAsBytes(partial_rx));
@@ -355,7 +422,7 @@ pub const Engine = struct {
         var tx_ring = try spsc_ring_mod.SpscRing.initWithOpt(allocator, ringCapacity(cfg), !cfg.single_threaded);
         errdefer tx_ring.deinit(allocator);
 
-        var pool = try pool_mod.Pool.initWithConfig(allocator, 0, cfg.memory.packet_headroom);
+        var pool = try pool_mod.Pool.initWithConfig(allocator, 0, cfg.memory);
         errdefer pool.deinit();
 
         var routes = route_mod.RouteTable.init(allocator) catch return types.Error.NoMem;
@@ -369,38 +436,38 @@ pub const Engine = struct {
             platform.random(platform.ctx, &syn_cookie_key);
         }
 
-        return Engine{
-            .allocator = allocator,
-            .cfg = cfg,
-            .platform = platform,
-            .sessions = sessions,
-            .routes = routes,
-            .arp_cache = arp_cache,
-            .timer = timer,
-            .cc = cc,
-            .conn_rx_queues = conn_rx_queues,
-            .rx_rings = rx_rings,
-            .rx_ring_storage = rx_ring_storage,
-            .partial_rx = partial_rx,
-            .stats = .{},
-            .perf_probe = .{},
-            .tcp_rx_flow_cache = .{},
-            .udp_rx_flow_cache = .{},
-            .pending_events = undefined,
-            .pending_event_head = 0,
-            .pending_event_count = 0,
-            .recv_ready_event_idx = recv_ready_event_idx,
-            .send_ready_event_idx = send_ready_event_idx,
-            .pending_tx = null,
-            .pending_tx_data = undefined,
-            .tx_ring = tx_ring,
-            .tx_buf_cache_count = 0,
-            .pool = pool,
-            .deadline = null,
-            .last_now_ns = 0,
-            .syn_cookie_key = syn_cookie_key,
-            .reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator),
-        };
+        out.allocator = allocator;
+        out.cfg = cfg;
+        out.platform = platform;
+        out.sessions = sessions;
+        out.routes = routes;
+        out.arp_cache = arp_cache;
+        out.timer = timer;
+        out.cc = cc;
+        out.conn_rx_queues = conn_rx_queues;
+        out.rx_rings = rx_rings;
+        out.partial_rx = partial_rx;
+        out.stats = .{};
+        out.perf_probe = .{};
+        out.tcp_rx_flow_cache = tcp_rx_flow_cache;
+        out.udp_rx_flow_cache = udp_rx_flow_cache;
+        out.reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator);
+        out.pending_events = undefined;
+        out.pending_event_head = 0;
+        out.pending_event_count = 0;
+        out.recv_ready_event_idx = recv_ready_event_idx;
+        out.send_ready_event_idx = send_ready_event_idx;
+        out.pending_tx = null;
+        out.pending_tx_data = undefined;
+        out.tx_ring = tx_ring;
+        out.tx_buf_cache = undefined;
+        out.tx_buf_cache_count = 0;
+        out.pool = pool;
+        out.deadline = null;
+        out.last_now_ns = 0;
+        out.syn_cookie_key = syn_cookie_key;
+        out.gc_udp_index = 0;
+        out.rx_ring_storage = rx_ring_storage;
     }
 
     /// 释放协议引擎资源
@@ -408,13 +475,13 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.reassembly.deinit(&self.pool);
         session_api.deinitEngine(self);
+        self.tcp_rx_flow_cache.deinit();
+        self.udp_rx_flow_cache.deinit();
         if (self.tx_buf_cache_count > 0) {
             self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
             self.tx_buf_cache_count = 0;
         }
         self.pool.deinit();
-        self.allocator.free(self.recv_ready_event_idx);
-        self.allocator.free(self.send_ready_event_idx);
     }
 
     pub fn resetPerfProbe(self: *Engine) void {
@@ -1171,15 +1238,15 @@ pub const Engine = struct {
         // UDP Session GC (Incremental scan)
         const udp_idle_timeout = self.cfg.tables.udp_idle_timeout_ns;
         var gc_count: usize = 0;
-        const max_sessions = session_table_mod.MAX_SESSIONS;
+        const max_sessions = self.sessions.udp.hot.len;
         while (gc_count < 64) : (gc_count += 1) {
             const idx = self.gc_udp_index;
-            self.gc_udp_index = (self.gc_udp_index + 1) % max_sessions;
+            self.gc_udp_index = @intCast((@as(usize, self.gc_udp_index) + 1) % max_sessions);
 
             const session = &self.sessions.udp.hot[idx];
             if (session.in_use) {
                 if (now_ns > session.last_rx_ns + udp_idle_timeout) {
-                    const conn = ConnHandle{ .slot = @intCast(idx + session_table_mod.MAX_SESSIONS + 1), .generation = session.conn_generation };
+                    const conn = ConnHandle{ .slot = @intCast(idx + self.sessions.udpSlotBase() + 1), .generation = session.conn_generation };
                     self.udp_rx_flow_cache.invalidate(conn);
                     self.sessions.closeUdp(idx);
                 }
@@ -1576,13 +1643,13 @@ pub const Engine = struct {
     /// 轮询一个事件
     /// Poll one event
     pub fn pollEvent(self: *Engine) ?Event {
-        return event_api.pollEvent(self, MAX_PENDING_EVENTS);
+        return event_api.pollEvent(self, helpers.MAX_PENDING_EVENTS);
     }
 
     /// 批量轮询事件
     /// Poll multiple events
     pub fn pollEvents(self: *Engine, out: []Event) usize {
-        return event_api.pollEvents(self, MAX_PENDING_EVENTS, out);
+        return event_api.pollEvents(self, helpers.MAX_PENDING_EVENTS, out);
     }
 
     pub fn scheduleCustomDeadline(self: *Engine, deadline_ns: u64, value: u64) types.Error!void {
@@ -1608,4 +1675,8 @@ fn ringCapacity(cfg: Config) u32 {
 
 fn packetHeadroom(cfg: Config) u16 {
     return helpers.packetHeadroom(cfg);
+}
+
+test {
+    _ = @import("engine_test.zig");
 }

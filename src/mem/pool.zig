@@ -26,6 +26,86 @@ pub const BUFFER_SIZE_256 = 256;
 
 pub const BUFFER_ALIGN = 64;
 
+const DynamicBufferSlot2048 = struct {
+    meta: buffer.Buffer,
+    data: [BUFFER_SIZE_2048]u8 align(BUFFER_ALIGN),
+    next_free: ?u32,
+    _padding: [computeDynamicPadding(BUFFER_SIZE_2048)]u8 = undefined,
+};
+
+const DynamicBufferSlot512 = struct {
+    meta: buffer.Buffer,
+    data: [BUFFER_SIZE_512]u8 align(BUFFER_ALIGN),
+    next_free: ?u32,
+    _padding: [computeDynamicPadding(BUFFER_SIZE_512)]u8 = undefined,
+};
+
+const DynamicBufferSlot256 = struct {
+    meta: buffer.Buffer,
+    data: [BUFFER_SIZE_256]u8 align(BUFFER_ALIGN),
+    next_free: ?u32,
+    _padding: [computeDynamicPadding(BUFFER_SIZE_256)]u8 = undefined,
+};
+
+fn computeDynamicPadding(comptime s: u16) usize {
+    const total = @sizeOf(buffer.Buffer) + s + 4;
+    const aligned = ((total + BUFFER_ALIGN - 1) / BUFFER_ALIGN) * BUFFER_ALIGN;
+    return aligned - total;
+}
+
+fn slotTypeForSize(comptime size: u16) type {
+    return switch (size) {
+        BUFFER_SIZE_2048 => DynamicBufferSlot2048,
+        BUFFER_SIZE_512 => DynamicBufferSlot512,
+        BUFFER_SIZE_256 => DynamicBufferSlot256,
+        else => @compileError("unsupported slab size"),
+    };
+}
+
+fn dynamicInitSlab(comptime size: u16, allocator: std.mem.Allocator, owner: core.CoreId, count: u32) core.Error!SlabAllocator(size, 1) {
+    var slab = SlabAllocator(size, 1).initEmpty(allocator, owner);
+    if (count == 0) {
+        slab.buffers = &.{};
+        slab.initialized = true;
+        slab.free_head = null;
+        slab.allocated_count = 0;
+        slab.mmap_size = 0;
+        return slab;
+    }
+
+    const Slot = slotTypeForSize(size);
+    const byte_count = @as(usize, count) * @sizeOf(Slot);
+    const aligned_count = (byte_count + 4095) & ~@as(usize, 4095);
+    const ptr = linux.mmap(
+        null,
+        aligned_count,
+        linux.PROT{ .READ = true, .WRITE = true },
+        linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (ptr == std.math.maxInt(usize)) return core.Error.NoMem;
+
+    const raw_slots: []Slot = @as([*]Slot, @ptrFromInt(ptr))[0..count];
+    const slots: []SlabAllocator(size, 1).BufferSlot = @ptrCast(raw_slots);
+
+    for (slots, 0..) |*slot, i| {
+        slot.meta = buffer.Buffer.init(@ptrCast(&slot.data));
+        slot.meta.data_off = size;
+        slot.meta.buf_len = size;
+        slot.meta.owner_core = owner;
+        slot.meta.refcnt = 0;
+        slot.next_free = if (i + 1 < count) @as(u32, @intCast(i + 1)) else null;
+    }
+
+    slab.buffers = slots;
+    slab.free_head = 0;
+    slab.allocated_count = 0;
+    slab.initialized = true;
+    slab.mmap_size = aligned_count;
+    return slab;
+}
+
 /// Slab 分配器类，复用同一种管理逻辑但具有不同大小
 fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
     return struct {
@@ -204,8 +284,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         }
 
         pub fn available(self: *const Self) u32 {
-            if (!self.initialized) return pool_size;
-            return pool_size - self.allocated_count;
+            if (!self.initialized) return @intCast(self.buffers.len);
+            return @as(u32, @intCast(self.buffers.len)) - self.allocated_count;
         }
 
         pub fn contains(self: *const Self, buf: *const buffer.Buffer) bool {
@@ -221,30 +301,48 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
 /// 分级内存池结构
 /// Multi-slab memory pool structure
 pub const Pool = struct {
-    slab_2048: SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048),
-    slab_512: SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512),
-    slab_256: SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256),
+    slab_2048: SlabAllocator(BUFFER_SIZE_2048, 1),
+    slab_512: SlabAllocator(BUFFER_SIZE_512, 1),
+    slab_256: SlabAllocator(BUFFER_SIZE_256, 1),
     owner_core: core.CoreId,
     packet_headroom: u16,
 
     /// 初始化内存池
     pub fn init(allocator: std.mem.Allocator, owner: core.CoreId) core.Error!Pool {
-        return initWithConfig(allocator, owner, 128);
+        return initWithConfig(allocator, owner, .{
+            .pool_size_2048 = POOL_SIZE_2048,
+            .pool_size_512 = POOL_SIZE_512,
+            .pool_size_256 = POOL_SIZE_256,
+            .packet_headroom = 128,
+        });
     }
 
-    pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, packet_headroom: u16) core.Error!Pool {
-        const slab_2048 = try SlabAllocator(BUFFER_SIZE_2048, POOL_SIZE_2048).init(allocator, owner);
-        errdefer _ = linux.munmap(@ptrCast(slab_2048.buffers.ptr), slab_2048.mmap_size);
-        const slab_512 = try SlabAllocator(BUFFER_SIZE_512, POOL_SIZE_512).init(allocator, owner);
-        errdefer _ = linux.munmap(@ptrCast(slab_512.buffers.ptr), slab_512.mmap_size);
-        const slab_256 = try SlabAllocator(BUFFER_SIZE_256, POOL_SIZE_256).init(allocator, owner);
+    pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, memory_cfg: anytype) core.Error!Pool {
+        const slab_2048 = try dynamicInitSlab(BUFFER_SIZE_2048, allocator, owner, memory_cfg.pool_size_2048);
+        errdefer {
+            if (slab_2048.mmap_size > 0) {
+                _ = linux.munmap(@ptrCast(slab_2048.buffers.ptr), slab_2048.mmap_size);
+            }
+        }
+        const slab_512 = try dynamicInitSlab(BUFFER_SIZE_512, allocator, owner, memory_cfg.pool_size_512);
+        errdefer {
+            if (slab_512.mmap_size > 0) {
+                _ = linux.munmap(@ptrCast(slab_512.buffers.ptr), slab_512.mmap_size);
+            }
+        }
+        const slab_256 = try dynamicInitSlab(BUFFER_SIZE_256, allocator, owner, memory_cfg.pool_size_256);
+        errdefer {
+            if (slab_256.mmap_size > 0) {
+                _ = linux.munmap(@ptrCast(slab_256.buffers.ptr), slab_256.mmap_size);
+            }
+        }
 
         return Pool{
             .slab_2048 = slab_2048,
             .slab_512 = slab_512,
             .slab_256 = slab_256,
             .owner_core = owner,
-            .packet_headroom = packet_headroom,
+            .packet_headroom = memory_cfg.packet_headroom,
         };
     }
 

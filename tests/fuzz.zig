@@ -5,14 +5,13 @@ var engine_instance: ?*zlink.Engine = null;
 var fuzzer_allocator = std.heap.page_allocator;
 var tick_counter: u64 = 0;
 
-fn initFuzzEngine(allocator: std.mem.Allocator) !zlink.Engine {
+fn initFuzzEngine(allocator: std.mem.Allocator, engine: *zlink.Engine) !void {
     var cfg = zlink.defaultConfig();
     cfg.debug_mode = false;
-    var engine = try zlink.Engine.init(allocator, cfg);
+    try zlink.Engine.initInto(engine, allocator, cfg);
     _ = engine.listen(80) catch {};
     _ = engine.connect(0xC0A80102, 443) catch {};
     _ = engine.openUdp(53) catch {};
-    return engine;
 }
 
 fn ingestOne(engine: *zlink.Engine, bytes: []const u8, now_ns: u64) void {
@@ -97,7 +96,7 @@ export fn LLVMFuzzerInitialize(argc: *c_int, argv: ***u8) c_int {
     _ = argv;
 
     engine_instance = fuzzer_allocator.create(zlink.Engine) catch return -1;
-    engine_instance.?.* = initFuzzEngine(fuzzer_allocator) catch return -1;
+    initFuzzEngine(fuzzer_allocator, engine_instance.?) catch return -1;
     return 0;
 }
 
@@ -111,8 +110,8 @@ export fn LLVMFuzzerTestOneInput(data: [*]const u8, size: usize) c_int {
 }
 
 test "fuzz smoke: multi-packet and api sequence" {
-    const testing = std.testing;
-    var engine = try initFuzzEngine(testing.allocator);
+    var engine: zlink.Engine = undefined;
+    try initFuzzEngine(std.heap.page_allocator, &engine);
     defer engine.deinit();
 
     const corpus = [_][]const u8{
@@ -125,5 +124,5 @@ test "fuzz smoke: multi-packet and api sequence" {
         fuzzOneSequence(&engine, sample);
     }
 
-    try testing.expect(engine.getStats().rx_frames >= 0);
+    try std.testing.expect(engine.getStats().rx_frames >= 0);
 }

@@ -96,6 +96,7 @@ pub fn deinitEngine(self: anytype) void {
     self.allocator.free(self.rx_ring_storage);
     self.allocator.free(self.partial_rx);
     self.allocator.free(self.recv_ready_event_idx);
+    self.allocator.free(self.send_ready_event_idx);
     deliver_mod.clearAllQueues(&self.pool, self.conn_rx_queues);
     self.allocator.free(self.conn_rx_queues);
     self.timer.deinit();
@@ -239,10 +240,26 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
-    return switch (session.addr_family) {
+    const conn = switch (session.addr_family) {
         .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port),
         .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port),
     };
+
+    const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    if (session.addr_family == .ipv4) {
+        const listener_ctrl = self.sessions.getTcpCtrl(session);
+        if (listener_ctrl.pending_valid) {
+            accepted.last_rx_ns = self.last_now_ns;
+            accepted.key.remote_ip = listener_ctrl.pending_remote_ip;
+            accepted.key.remote_port = listener_ctrl.pending_remote_port;
+            self.sessions.getTcpCtrl(accepted).rcv_nxt = listener_ctrl.pending_rcv_nxt +% 1;
+            self.sessions.getTcpCtrl(accepted).dst_mac = listener_ctrl.pending_peer_mac;
+            self.sessions.bindTcpConnTuple(accepted, listener_ctrl.pending_local_ip, listener_ctrl.pending_remote_ip, listener_ctrl.pending_remote_port);
+            listener_ctrl.pending_valid = false;
+        }
+    }
+
+    return conn;
 }
 
 pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle {
@@ -639,7 +656,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
         );
 
-        const close_timeout_ns = @as(u64, self.cfg.timers.tcp_time_wait_ms) * 1_000_000;
+        const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
         _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
 
         clearPartialRxSlot(self, conn.slot);
@@ -835,16 +852,6 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
                     }
                     self.recv_ready_event_idx[conn.slot] = invalid_idx;
                 }
-            } else if (ev.typ == .send_ready) {
-                const cached_idx = self.send_ready_event_idx[conn.slot];
-                if (cached_idx != invalid_idx) {
-                    const pending = &self.pending_events[cached_idx];
-                    if (pending.typ == .send_ready and pending.conn != null and pending.conn.?.slot == conn.slot and pending.conn.?.generation == conn.generation) {
-                        pending.writable_bytes +|= ev.writable_bytes;
-                        return;
-                    }
-                    self.send_ready_event_idx[conn.slot] = invalid_idx;
-                }
             }
         }
     }
@@ -860,13 +867,11 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
         return;
     };
 
-    const tail = (self.pending_event_head + self.pending_event_count -% 1) & event_q.EVENT_QUEUE_MASK;
+    const tail = (self.pending_event_head + self.pending_event_count -% 1) & (helpers.MAX_PENDING_EVENTS - 1);
     if (ev.conn) |conn| {
         if (conn.slot < self.recv_ready_event_idx.len) {
             if (ev.typ == .recv_ready) {
                 self.recv_ready_event_idx[conn.slot] = @intCast(tail);
-            } else if (ev.typ == .send_ready) {
-                self.send_ready_event_idx[conn.slot] = @intCast(tail);
             }
         }
     }

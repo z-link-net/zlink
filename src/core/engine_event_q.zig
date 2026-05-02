@@ -17,26 +17,14 @@ const std = @import("std");
 const types = @import("types.zig");
 const event_mod = @import("event.zig");
 const config_mod = @import("config.zig");
+const engine_helpers = @import("engine_helpers.zig");
 
 pub const Event = event_mod.Event;
 pub const Config = config_mod.Config;
 
-/// 事件队列最大容量（必须是 2 的幂次）
-/// 8192 = 2^13，支持位运算优化
-pub const MAX_PENDING_EVENTS: usize = 32768;
-comptime {
-    // 编译时验证是 2 的幂次
-    std.debug.assert(MAX_PENDING_EVENTS > 0);
-    std.debug.assert((MAX_PENDING_EVENTS & (MAX_PENDING_EVENTS - 1)) == 0);
-}
-
-/// 快速掩码：用于替代模运算
-/// 8192 - 1 = 0x1FFF，任何数 & MASK 等价于 % 8192
-pub const EVENT_QUEUE_MASK: usize = MAX_PENDING_EVENTS - 1;
-
 /// 事件队列上下文（用于操作队列）
 pub const EventQueueCtx = struct {
-    events: *[MAX_PENDING_EVENTS]Event,
+    events: []Event,
     head: *usize,
     count: *usize,
     max_capacity: usize,
@@ -58,7 +46,7 @@ pub fn count(ctx: *const EventQueueCtx) usize {
 /// Push an event to the queue (bitwise optimized)
 pub fn push(ctx: *EventQueueCtx, ev: Event) types.Error!void {
     if (ctx.count.* >= ctx.max_capacity) return types.Error.NoMem;
-    const tail = (ctx.head.* + ctx.count.*) & EVENT_QUEUE_MASK;
+    const tail = (ctx.head.* + ctx.count.*) & (ctx.events.len - 1);
     ctx.events[tail] = ev;
     ctx.count.* += 1;
 }
@@ -68,7 +56,7 @@ pub fn push(ctx: *EventQueueCtx, ev: Event) types.Error!void {
 pub fn pop(ctx: *EventQueueCtx) ?Event {
     if (ctx.count.* == 0) return null;
     const ev = ctx.events[ctx.head.*];
-    ctx.head.* = (ctx.head.* + 1) & EVENT_QUEUE_MASK;
+    ctx.head.* = (ctx.head.* + 1) & (ctx.events.len - 1);
     ctx.count.* -= 1;
     return ev;
 }
@@ -81,7 +69,7 @@ pub fn popBatch(ctx: *EventQueueCtx, out: []Event) usize {
     var i: usize = 0;
     while (i < to_pop) : (i += 1) {
         out[i] = ctx.events[ctx.head.*];
-        ctx.head.* = (ctx.head.* + 1) & EVENT_QUEUE_MASK;
+        ctx.head.* = (ctx.head.* + 1) & (ctx.events.len - 1);
     }
     ctx.count.* -= to_pop;
     return to_pop;
@@ -98,5 +86,5 @@ pub fn clear(ctx: *EventQueueCtx) void {
 /// Calculate event queue capacity from config
 pub fn capacityFromConfig(cfg: Config) usize {
     const configured: usize = @intCast(cfg.tables.max_events);
-    return if (configured < MAX_PENDING_EVENTS) configured else MAX_PENDING_EVENTS;
+    return configured;
 }

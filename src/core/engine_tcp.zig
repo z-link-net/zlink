@@ -274,7 +274,7 @@ pub fn buildTcpControlPacket(
         .src_port = src_port,
         .dst_port = dst_port,
         .seq_num = seq_num,
-        .ack_num = ack_num + 1,
+        .ack_num = ack_num,
         .data_offset_flags = tcp_mod.buildOffsetFlags(5, flags),
         .window = cfg.tcp.default_ctrl_window,
         .checksum = 0,
@@ -328,7 +328,7 @@ pub fn buildAckTemplate(
         session.key.remote_ip,
         tcp_ctrl.dst_mac,
         tcp_ctrl.snd_nxt,
-        tcp_ctrl.rcv_nxt -% 1, // buildTcpControlPacket 内会 +1，所以这里 -1 抵消
+        tcp_ctrl.rcv_nxt,
         tcp_mod.TCP_FLAG_ACK,
         headroom,
     ) orelse return;
@@ -680,6 +680,9 @@ fn processMatchedSession(
     if (session.tcp_state == .syn_sent) {
         if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and has_ack) {
             session.tcp_state = .established;
+            self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num +% 1;
+            self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
+            self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
             enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
             outcome.event_type = .connected;
             // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
@@ -795,21 +798,23 @@ pub fn handleTcpRx(
     var tcp: tcp_mod.TcpView = undefined;
     var fast_session: ?*session_table_mod.Session = provided_session;
 
-    if (meta) |m| {
-        // Fast path candidate from Engine
-        if (fast_session == null) {
-            if (m.flow_hash == self.perf_probe.last_flow_hash) {
-                fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
-            } else if (family == .ipv4) {
-                if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
-                    if (s.tcp_state == .established) {
+        if (meta) |m| {
+            // Fast path candidate from Engine
+            if (fast_session == null) {
+                if (m.flow_hash == self.perf_probe.last_flow_hash) {
+                    fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
+                } else if (family == .ipv4) {
+                    if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
+                        if (s.tcp_state == .established) {
+                            fast_session = s;
+                            self.perf_probe.last_flow_hash = m.flow_hash;
+                            self.perf_probe.last_conn_handle = s.connHandle();
+                        }
+                    } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(m.dst_port, family)) |s| {
                         fast_session = s;
-                        self.perf_probe.last_flow_hash = m.flow_hash;
-                        self.perf_probe.last_conn_handle = s.connHandle();
                     }
                 }
             }
-        }
 
         // Engine fast-parser provides TCP offsets/fields on top of an L2 frame.
         // Materialize a TcpView from metadata and keep buf anchored at TCP header,
@@ -846,13 +851,19 @@ pub fn handleTcpRx(
 
     if (rx_fastpath_enabled and !has_control_flags) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
-        const matched_fast = if (fast_session) |s| s else blk: {
-            const flow_hash = if (meta) |m| m.flow_hash else null;
-            break :blk if (family == .ipv4)
-                self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)
-            else
-                self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
-        };
+            const matched_fast = if (fast_session) |s| s else blk: {
+                const flow_hash = if (meta) |m| m.flow_hash else null;
+                if (family == .ipv4) {
+                    if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |s| {
+                        break :blk s;
+                    }
+                    if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |s| {
+                        break :blk s;
+                    }
+                    break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+                }
+                break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+            };
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
 
         if (matched_fast) |session| {
@@ -886,6 +897,8 @@ pub fn handleTcpRx(
         const flow_hash = if (meta) |m| m.flow_hash else null;
         if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
             matched_conn = session.connHandle();
+        } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+            matched_conn = session.connHandle();
         } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
             matched_conn = session.connHandle();
         }
@@ -893,6 +906,18 @@ pub fn handleTcpRx(
     }
 
     if (result.event_type == .accept_ready) {
+        if (result.matched_listener) |listener| {
+            if (self.sessions.getByListenerHandle(listener)) |listener_session| {
+                const listener_ctrl = self.sessions.getTcpCtrl(listener_session);
+                listener_ctrl.pending_local_ip = dst_ip;
+                listener_ctrl.pending_remote_ip = src_ip;
+                listener_ctrl.pending_remote_port = tcp.hdr.src_port;
+                listener_ctrl.pending_rcv_nxt = tcp.seq_num;
+                listener_ctrl.pending_peer_mac = peer_mac;
+                listener_ctrl.pending_valid = true;
+            }
+        }
+
         const tcp_ctx = TcpCtx{
             .allocator = self.allocator,
             .pool = &self.pool,

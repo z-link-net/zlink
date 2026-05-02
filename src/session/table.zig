@@ -31,6 +31,8 @@ pub const SessionTable = struct {
     allocator: std.mem.Allocator,
     platform: traits.Platform,
     hash_seed: [16]u8,
+    tcp_slot_count: u32,
+    udp_slot_count: u32,
 
     tcp: ProtocolTable(.tcp, TcpSessionEntry, TcpSession),
     udp: ProtocolTable(.udp, UdpSessionEntry, UdpSession),
@@ -48,6 +50,22 @@ pub const SessionTable = struct {
     next_conn_generation: u32 = 1,
     next_listener_generation: u32 = 1,
     next_ephemeral_port: u16 = 49152,
+
+    fn nextPow2AtLeast(value: u32, min_value: u32) u32 {
+        const result = @max(value, min_value);
+        if ((result & (result - 1)) == 0) return result;
+        var p: u32 = 1;
+        while (p < result) : (p <<= 1) {}
+        return p;
+    }
+
+    pub fn udpSlotBase(self: *const SessionTable) u32 {
+        return self.tcp_slot_count;
+    }
+
+    pub fn totalHandleSlots(self: *const SessionTable) usize {
+        return @as(usize, self.tcp_slot_count + self.udp_slot_count + 1);
+    }
 
     pub fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
         if (id == SOCKET_ID_INVALID) return;
@@ -99,31 +117,37 @@ pub const SessionTable = struct {
         self.platform = platform;
         self.hash_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x09, 0x87, 0x65, 0x43, 0x21 };
 
-        self.tcp = ProtocolTable(.tcp, TcpSessionEntry, TcpSession).init(allocator, TABLE_SIZE, MAX_SESSIONS) catch return core.Error.NoMem;
-        self.udp = ProtocolTable(.udp, UdpSessionEntry, UdpSession).init(allocator, TABLE_SIZE, MAX_SESSIONS) catch return core.Error.NoMem;
+        const tcp_slots = nextPow2AtLeast(cfg.tables.max_tcp_conn, 1);
+        const udp_slots = nextPow2AtLeast(cfg.tables.max_udp_sessions, 1);
+        const listener_slots = nextPow2AtLeast(cfg.tables.max_listeners, 1);
+        const table_size = nextPow2AtLeast((tcp_slots + udp_slots + listener_slots) * 2, 8);
+        self.tcp_slot_count = tcp_slots;
+        self.udp_slot_count = udp_slots;
 
-        self.listener_buckets = allocator.alloc(u32, TABLE_SIZE) catch return core.Error.NoMem;
+        self.tcp = ProtocolTable(.tcp, TcpSessionEntry, TcpSession).init(allocator, table_size, tcp_slots) catch return core.Error.NoMem;
+        self.udp = ProtocolTable(.udp, UdpSessionEntry, UdpSession).init(allocator, table_size, udp_slots) catch return core.Error.NoMem;
+
+        self.listener_buckets = allocator.alloc(u32, table_size) catch return core.Error.NoMem;
         @memset(self.listener_buckets, INVALID_IDX);
 
-        self.pending_tcp_buckets = allocator.alloc(u32, TABLE_SIZE) catch return core.Error.NoMem;
+        self.pending_tcp_buckets = allocator.alloc(u32, table_size) catch return core.Error.NoMem;
         @memset(self.pending_tcp_buckets, INVALID_IDX);
 
-        self.socket_index = allocator.alloc(SocketIndexEntry, TABLE_SIZE * 2) catch return core.Error.NoMem;
+        self.socket_index = allocator.alloc(SocketIndexEntry, table_size * 2) catch return core.Error.NoMem;
         @memset(self.socket_index, .{ .id = SOCKET_ID_INVALID, .slot = INVALID_IDX });
 
-        self.pcb_index = allocator.alloc(u32, MAX_SESSIONS * 2) catch return core.Error.NoMem;
+        self.pcb_index = allocator.alloc(u32, tcp_slots * 2) catch return core.Error.NoMem;
         @memset(self.pcb_index, INVALID_IDX);
 
-        self.sock_opts = allocator.alloc(types.SockOpt, MAX_SESSIONS * 2) catch return core.Error.NoMem;
+        self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
 
-        self.listener_groups = allocator.alloc(SessionGroup, TABLE_SIZE / 16) catch return core.Error.NoMem;
+        self.listener_groups = allocator.alloc(SessionGroup, table_size / 16) catch return core.Error.NoMem;
         for (self.listener_groups) |*g| {
             @memset(&g.control, 0x80);
             @memset(&g.slots, 0);
         }
 
-        _ = cfg;
         return self;
     }
 
@@ -151,7 +175,7 @@ pub const SessionTable = struct {
     }
 
     pub fn getUdpCtrl(self: *SessionTable, session: *UdpSessionEntry) *UdpSession {
-        const idx = session.slot_index - MAX_SESSIONS - 1;
+        const idx = session.slot_index - self.udpSlotBase() - 1;
         return &self.udp.cold[idx];
     }
 
@@ -172,6 +196,17 @@ pub const SessionTable = struct {
         _ = family;
         const key = types.PcbKey{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         return self.tcp.find(key, self.hash_seed);
+    }
+
+    pub fn findTcpWildcardConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+        _ = family;
+        for (self.tcp.hot) |*session| {
+            if (!session.in_use) continue;
+            if (session.state == .listening) continue;
+            if (session.key.local_port != local_port) continue;
+            if (session.key.remote_port == 0) return session;
+        }
+        return null;
     }
 
     pub fn findTcpListenerByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
@@ -196,22 +231,23 @@ pub const SessionTable = struct {
     }
 
     pub fn getByConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*TcpSessionEntry {
-        if (conn.slot == 0 or conn.slot > MAX_SESSIONS) return null;
+        if (conn.slot == 0 or conn.slot > self.tcp_slot_count) return null;
         const s = &self.tcp.hot[conn.slot - 1];
         if (s.in_use and s.conn_generation == conn.generation) return s;
         return null;
     }
 
     pub fn getByUdpConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*UdpSessionEntry {
-        if (conn.slot <= MAX_SESSIONS or conn.slot > MAX_SESSIONS * 2) return null;
-        const idx = conn.slot - MAX_SESSIONS - 1;
+        const udp_base = self.udpSlotBase();
+        if (conn.slot <= udp_base or conn.slot > udp_base + self.udp_slot_count) return null;
+        const idx = conn.slot - udp_base - 1;
         const s = &self.udp.hot[idx];
         if (s.in_use and s.conn_generation == conn.generation) return s;
         return null;
     }
 
     pub fn getByListenerHandle(self: *SessionTable, listener: types.ListenerHandle) ?*TcpSessionEntry {
-        if (listener.slot == 0 or listener.slot > MAX_SESSIONS) return null;
+        if (listener.slot == 0 or listener.slot > self.tcp_slot_count) return null;
         const s = &self.tcp.hot[listener.slot - 1];
         if (s.in_use and s.listener_generation == listener.generation) return s;
         return null;
@@ -231,7 +267,7 @@ pub const SessionTable = struct {
     pub fn createUdpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const idx = try self.udp.alloc();
         const s = &self.udp.hot[idx];
-        s.slot_index = @as(u32, @intCast(idx + 1 + MAX_SESSIONS));
+        s.slot_index = @as(u32, @intCast(idx + 1 + self.udpSlotBase()));
         s.key = .{ .proto = .udp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
         s.socket_id = self.next_socket_id;
@@ -276,8 +312,8 @@ pub const SessionTable = struct {
         const s = &self.tcp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1));
         s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        s.state = .established;
-        s.tcp_state = .established;
+        s.state = .syn_received;
+        s.tcp_state = .syn_received;
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
         s.socket_id = self.next_socket_id;
         s.pcb_id = self.next_pcb_id;
@@ -454,15 +490,15 @@ pub const SessionTable = struct {
     }
 
     pub fn getSockOptUdp(self: *const SessionTable, session: *const UdpSessionEntry) types.SockOpt {
-        if (session.slot_index <= MAX_SESSIONS) return std.mem.zeroes(types.SockOpt);
-        const idx = session.slot_index - MAX_SESSIONS - 1;
+        if (session.slot_index <= self.udpSlotBase()) return std.mem.zeroes(types.SockOpt);
+        const idx = self.tcp_slot_count + (session.slot_index - self.udpSlotBase() - 1);
         if (idx >= self.sock_opts.len) return std.mem.zeroes(types.SockOpt);
         return self.sock_opts[idx];
     }
 
     pub fn setSockOptUdp(self: *SessionTable, session: *const UdpSessionEntry, opt: types.SockOpt) void {
-        if (session.slot_index <= MAX_SESSIONS) return;
-        const idx = session.slot_index - MAX_SESSIONS - 1;
+        if (session.slot_index <= self.udpSlotBase()) return;
+        const idx = self.tcp_slot_count + (session.slot_index - self.udpSlotBase() - 1);
         if (idx >= self.sock_opts.len) return;
         self.sock_opts[idx] = opt;
     }

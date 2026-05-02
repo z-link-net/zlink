@@ -57,6 +57,13 @@ fn drainTxForTest(engine: *Engine) void {
     }
 }
 
+fn enqueueOwnedPacketForTest(engine: *Engine, conn: ConnHandle, payload: []const u8) types.Error!void {
+    const pkt = try engine.pool.alloc(0, @intCast(payload.len));
+    errdefer engine.pool.free(pkt);
+    try buffer_mod.copyFrom(pkt, payload);
+    try deliver_mod.enqueuePacketToConn(engine.conn_rx_queues, conn, pkt);
+}
+
 test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
     const testing = std.testing;
 
@@ -979,7 +986,7 @@ test "engine recvPacket reads from connection delivery queue" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "hello");
+    try enqueueOwnedPacketForTest(&engine, conn, "hello");
 
     const pkt = try engine.recvPacket(conn);
     defer engine.releaseRxPacket(pkt);
@@ -996,7 +1003,7 @@ test "engine close clears connection delivery queue and emits event" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    try deliver_mod.enqueueToConn(testing.allocator, engine.conn_rx_queues, conn, "bye");
+    try enqueueOwnedPacketForTest(&engine, conn, "bye");
     try testing.expect(deliver_mod.queueLenConn(engine.conn_rx_queues, conn) > 0);
 
     try engine.close(conn);

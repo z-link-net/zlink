@@ -53,7 +53,9 @@ pub const TableConfig = struct {
     /// 最大 IPv6 邻居缓存条目数
     max_ndp_entries: u32 = 1024,
     /// 最大事件队列长度
-    max_events: u32 = engine_helpers.MAX_PENDING_EVENTS,
+    max_events: u32 = 8192,
+    /// 启用 RX flow cache
+    enable_rx_flow_cache: bool = true,
     /// UDP 会话空闲超时（纳秒），默认 30s
     udp_idle_timeout_ns: u64 = 30 * 1000 * 1000 * 1000,
     /// 定时器容量（必须是 2 的幂次，默认 4096 减少冷启动页故障）
@@ -196,6 +198,7 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.tables.max_listeners > 65536) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
     if (cfg.tables.max_events > 1048576) return types.Error.Invalid;
+    if ((cfg.tables.max_events & (cfg.tables.max_events - 1)) != 0) return types.Error.Invalid;
     if (cfg.tables.max_pending_tx == 0) return types.Error.Invalid;
     if ((cfg.tables.max_pending_tx & (cfg.tables.max_pending_tx - 1)) != 0) return types.Error.Invalid; // 必须为 2 的幂
     if (cfg.tables.max_ooo_bytes == 0) return types.Error.Invalid;

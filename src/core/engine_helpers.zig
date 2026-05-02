@@ -14,7 +14,6 @@ const config_mod = @import("config.zig");
 
 pub const Config = config_mod.Config;
 pub const MAX_PENDING_EVENTS: usize = 8192;
-
 /// 计算事件队列容量
 /// Calculate event queue capacity
 pub fn eventCapacity(cfg: Config) usize {

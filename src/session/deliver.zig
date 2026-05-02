@@ -190,3 +190,118 @@ test "rx queue operations" {
     try testing.expectEqualStrings("hello", popped.?.pkt.head());
     try testing.expect(queue.isEmpty());
 }
+
+test "rx queue rejects push when full" {
+    const testing = std.testing;
+
+    var queue = RxQueue.init();
+    const packets: [RxQueue.RX_QUEUE_SIZE]*buffer_mod.PacketBuf = undefined;
+    defer {
+        for (packets) |pkt| testing.allocator.destroy(pkt);
+    }
+
+    for (packets, 0..) |*pkt_slot, i| {
+        const pkt = try testing.allocator.create(buffer_mod.PacketBuf);
+        pkt.* = .{
+            .buf_addr = @constCast("x".ptr),
+            .buf_len = 1,
+            .data_off = 0,
+            .data_len = 1,
+            .owner_core = 0,
+            .refcnt = 1,
+            .ol_flags = 0,
+            .next = null,
+            .l2_len = 0,
+            .l3_len = 0,
+            .l4_len = 0,
+            .seq = @intCast(i),
+            .tx_time_ns = 0,
+        };
+        pkt_slot.* = pkt;
+        try queue.pushOwned(.{
+            .pkt = pkt,
+            .src_ip = 0,
+            .src_port = 0,
+        });
+    }
+
+    try testing.expectEqual(RxQueue.RX_QUEUE_SIZE, queue.len());
+
+    const extra_pkt = try testing.allocator.create(buffer_mod.PacketBuf);
+    defer testing.allocator.destroy(extra_pkt);
+    extra_pkt.* = .{
+        .buf_addr = @constCast("y".ptr),
+        .buf_len = 1,
+        .data_off = 0,
+        .data_len = 1,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+        .tx_time_ns = 0,
+    };
+
+    try testing.expectError(core.Error.NoMem, queue.pushOwned(.{
+        .pkt = extra_pkt,
+        .src_ip = 0,
+        .src_port = 0,
+    }));
+    try testing.expectEqual(RxQueue.RX_QUEUE_SIZE, queue.len());
+}
+
+test "rx queue clear frees entries and resets state" {
+    const testing = std.testing;
+
+    const FakePool = struct {
+        freed: usize = 0,
+
+        fn free(self: *@This(), pkt: *buffer_mod.PacketBuf) void {
+            _ = pkt;
+            self.freed += 1;
+        }
+    };
+
+    var queue = RxQueue.init();
+    const packets: [3]*buffer_mod.PacketBuf = undefined;
+    defer {
+        for (packets) |pkt| testing.allocator.destroy(pkt);
+    }
+
+    for (packets, 0..) |*pkt_slot, i| {
+        const pkt = try testing.allocator.create(buffer_mod.PacketBuf);
+        pkt.* = .{
+            .buf_addr = @constCast("abc".ptr),
+            .buf_len = 3,
+            .data_off = 0,
+            .data_len = 3,
+            .owner_core = 0,
+            .refcnt = 1,
+            .ol_flags = 0,
+            .next = null,
+            .l2_len = 0,
+            .l3_len = 0,
+            .l4_len = 0,
+            .seq = @intCast(i),
+            .tx_time_ns = 0,
+        };
+        pkt_slot.* = pkt;
+        try queue.pushOwned(.{
+            .pkt = pkt,
+            .src_ip = @intCast(i),
+            .src_port = @intCast(i),
+        });
+    }
+
+    var pool = FakePool{};
+    queue.clear(&pool);
+
+    try testing.expectEqual(@as(usize, 3), pool.freed);
+    try testing.expect(queue.isEmpty());
+    try testing.expectEqual(@as(u16, 0), queue.len());
+    try testing.expectEqual(@as(u16, 0), queue.head);
+    try testing.expectEqual(@as(u16, 0), queue.tail);
+}

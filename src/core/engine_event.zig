@@ -1,18 +1,18 @@
 const std = @import("std");
 
-pub fn pollEvent(engine: anytype, comptime max_pending_events: usize) ?@TypeOf(engine.pending_events[0]) {
-    if (engine.pending_event_count == 0) return null;
-    const idx = engine.pending_event_head;
-    const ev = engine.pending_events[engine.pending_event_head];
-    engine.pending_event_head = (engine.pending_event_head + 1) % max_pending_events;
-    engine.pending_event_count -= 1;
+pub fn pollEvent(engine: anytype, comptime max_pending_events: usize) ?@TypeOf(engine.events.pending_events[0]) {
+    if (engine.events.pending_event_count == 0) return null;
+    const idx = engine.events.pending_event_head;
+    const ev = engine.events.pending_events[engine.events.pending_event_head];
+    engine.events.pending_event_head = (engine.events.pending_event_head + 1) % max_pending_events;
+    engine.events.pending_event_count -= 1;
 
     if (ev.typ == .recv_ready and ev.conn != null) {
         const conn = ev.conn.?;
-        if (conn.slot < engine.recv_ready_event_idx.len) {
+        if (conn.slot < engine.events.recv_ready_event_idx.len) {
             const invalid_idx = std.math.maxInt(u32);
-            if (engine.recv_ready_event_idx[conn.slot] == idx) {
-                engine.recv_ready_event_idx[conn.slot] = invalid_idx;
+            if (engine.events.recv_ready_event_idx[conn.slot] == idx) {
+                engine.events.recv_ready_event_idx[conn.slot] = invalid_idx;
             }
         }
     }
@@ -27,19 +27,19 @@ pub fn pollEvents(engine: anytype, comptime max_pending_events: usize, out: anyt
     return count;
 }
 
-pub fn pollEventDynamic(engine: anytype) ?@TypeOf(engine.pending_events[0]) {
-    if (engine.pending_event_count == 0) return null;
-    const idx = engine.pending_event_head;
-    const ev = engine.pending_events[engine.pending_event_head];
-    engine.pending_event_head = (engine.pending_event_head + 1) & (engine.pending_events.len - 1);
-    engine.pending_event_count -= 1;
+pub fn pollEventDynamic(engine: anytype) ?@TypeOf(engine.events.pending_events[0]) {
+    if (engine.events.pending_event_count == 0) return null;
+    const idx = engine.events.pending_event_head;
+    const ev = engine.events.pending_events[engine.events.pending_event_head];
+    engine.events.pending_event_head = (engine.events.pending_event_head + 1) & (engine.events.pending_events.len - 1);
+    engine.events.pending_event_count -= 1;
 
     if (ev.typ == .recv_ready and ev.conn != null) {
         const conn = ev.conn.?;
-        if (conn.slot < engine.recv_ready_event_idx.len) {
+        if (conn.slot < engine.events.recv_ready_event_idx.len) {
             const invalid_idx = std.math.maxInt(u32);
-            if (engine.recv_ready_event_idx[conn.slot] == idx) {
-                engine.recv_ready_event_idx[conn.slot] = invalid_idx;
+            if (engine.events.recv_ready_event_idx[conn.slot] == idx) {
+                engine.events.recv_ready_event_idx[conn.slot] = invalid_idx;
             }
         }
     }

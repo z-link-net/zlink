@@ -153,6 +153,108 @@ fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps\n", .{mpps});
 }
 
+fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
+    const iterations = 100_000;
+    const batch_size = 64;
+    const prebuilt_count = 4096;
+    const payload_len = 1400;
+    const payload = [_]u8{'X'} ** payload_len;
+
+    std.debug.print("\n--- ZLink TCP RX Stress Test ({d} iterations) ---\n", .{iterations});
+
+    _ = try engine.listen(8080);
+    const conn = try engine.createAcceptedTcp(8080);
+    try engine.setTcpRecvNext(conn, 1000);
+    drainTx(engine);
+    drainEvents(engine);
+    engine.resetPerfProbe();
+
+    const prebuilt_pkts = try engine.allocator.alloc(*buffer_mod.PacketBuf, prebuilt_count);
+    defer engine.allocator.free(prebuilt_pkts);
+    defer for (prebuilt_pkts) |pkt| engine.pool.free(pkt);
+
+    for (prebuilt_pkts, 0..) |*pkt_ptr, idx| {
+        const pkt = try engine.pool.alloc(0, 1500);
+        pkt.data_off = pkt.buf_len;
+        pkt.data_len = 0;
+
+        var buf = buffer_mod.Buffer.init(pkt.buf_addr);
+        buf.data_off = pkt.buf_len;
+        buf.data_len = 0;
+        buf.buf_len = pkt.buf_len;
+        buf.refcnt = 1;
+
+        try buffer_mod.copyFrom(&buf, &payload);
+        try zlink.tcp.write(&buf, .{
+            .src_port = 12345,
+            .dst_port = 8080,
+            .seq_num = 1000 + @as(u32, @intCast(idx)) * payload_len,
+            .ack_num = 1,
+            .data_offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK),
+            .window = 65535,
+            .checksum = 0,
+            .urgent_ptr = 0,
+        });
+        try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(
+            0xC0A80101,
+            0xC0A80102,
+            @intFromEnum(zlink.Proto.tcp),
+            zlink.tcp.TCP_HDR_MIN_SIZE + payload_len,
+        ));
+        try zlink.ethernet.buildFrame(&buf, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, zlink.ethernet.ETHER_TYPE_IPV4);
+        pkt.data_off = buf.data_off;
+        pkt.data_len = buf.data_len;
+        pkt_ptr.* = pkt;
+    }
+
+    const out_buf: [2048]u8 = undefined;
+    const start_ns = getTimeNs();
+    const loop_count = iterations / prebuilt_count;
+
+    for (0..loop_count) |_| {
+        try engine.setTcpRecvNext(conn, 1000);
+
+        var i: usize = 0;
+        while (i < prebuilt_count) {
+            const current_batch = @min(batch_size, prebuilt_count - i);
+            for (prebuilt_pkts[i .. i + current_batch]) |pkt| {
+                engine.pool.ref(pkt);
+            }
+            engine.ingestBatch(prebuilt_pkts[i .. i + current_batch], 0);
+            _ = engine.pollEvent();
+
+            while (true) {
+                const pkt = engine.recvPacket(conn) catch |err| {
+                    if (err == error.WouldBlock) break;
+                    return err;
+                };
+                _ = out_buf;
+                engine.releaseRxPacket(pkt);
+            }
+
+            i += current_batch;
+        }
+    }
+
+    const elapsed_ns = getTimeNs() - start_ns;
+    const mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    const total_bytes = iterations * payload_len;
+    const mbps = (@as(f64, @floatFromInt(total_bytes)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / (1024.0 * 1024.0);
+    const probe = engine.getPerfProbe();
+    const probe_packets = if (probe.packets == 0) 1 else probe.packets;
+
+    std.debug.print(
+        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns]\n",
+        .{
+            mpps,
+            mbps,
+            probe.session_lookup_ns / probe_packets,
+            probe.tcp_parse_ns / probe_packets,
+            probe.ring_ops_ns / probe_packets,
+        },
+    );
+}
+
 fn runUdpRxV4BenchmarkWithEngine(rx_engine: *engine_mod.Engine) !void {
     const iterations = 500_000;
     const batch_size = 64;
@@ -245,6 +347,7 @@ pub fn runTcpTxBenchmarkDirect(allocator: std.mem.Allocator) !void {
     defer engine.deinit();
     try runTcpTxBenchmarkWithEngine(&engine);
     try runTcpV6TxBenchmarkWithEngine(&engine);
+    try runTcpRxBenchmarkWithEngine(&engine);
 }
 
 pub fn runUdpRxV4BenchmarkDirect(allocator: std.mem.Allocator) !void {

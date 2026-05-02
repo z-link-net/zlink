@@ -1085,6 +1085,68 @@ test "engine pollEvents drains queued events" {
     try testing.expect(engine.pollEvent() == null);
 }
 
+test "engine pollEvents drains at most output buffer length" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    try engine.pushEvent(.{ .typ = .connected });
+    try engine.pushEvent(.{ .typ = .recv_ready, .readable_bytes = 16 });
+    try engine.pushEvent(.{ .typ = .closed });
+
+    var out: [2]Event = undefined;
+    const n = engine.pollEvents(out[0..]);
+
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(EventType.connected, out[0].typ);
+    try testing.expectEqual(EventType.recv_ready, out[1].typ);
+
+    const tail = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.closed, tail.typ);
+    try testing.expect(engine.pollEvent() == null);
+}
+
+test "engine pollEvents returns zero for empty queue" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var out: [2]Event = undefined;
+    const n = engine.pollEvents(out[0..]);
+
+    try testing.expectEqual(@as(usize, 0), n);
+    try testing.expect(engine.pollEvent() == null);
+}
+
+test "engine flushTx returns zero when queue is empty" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var out: [4]*buffer_mod.PacketBuf = undefined;
+    const n = engine.flushTx(out[0..]);
+
+    try testing.expectEqual(@as(usize, 0), n);
+}
+
+test "engine init and deinit can repeat without observable state leak" {
+    const testing = std.testing;
+
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+        defer engine.deinit();
+
+        try testing.expect(engine.pollEvent() == null);
+        try testing.expect(engine.peekTx() == null);
+        try testing.expectEqual(@as(u64, 0), engine.getStats().rx_frames);
+        try testing.expectEqual(@as(u64, 0), engine.getStats().tx_frames);
+    }
+}
+
 test "engine peekTx and writeNextTx use caller buffer" {
     const testing = std.testing;
 

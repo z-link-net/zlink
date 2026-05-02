@@ -303,6 +303,22 @@ pub const Engine = struct {
         offset: u16 = 0,
     };
 
+    const EventRuntime = struct {
+        pending_events: [helpers.MAX_PENDING_EVENTS]Event = undefined,
+        pending_event_head: usize = 0,
+        pending_event_count: usize = 0,
+        recv_ready_event_idx: []u32,
+        send_ready_event_idx: []u32,
+    };
+
+    const TxRuntime = struct {
+        pending_tx: ?TxFrameMeta = null,
+        pending_tx_data: [1500]u8 = undefined,
+        tx_ring: spsc_ring_mod.SpscRing,
+        tx_buf_cache: [128]*buffer_mod.PacketBuf = undefined,
+        tx_buf_cache_count: u32 = 0,
+    };
+
     allocator: std.mem.Allocator,
     cfg: Config,
     platform: traits_mod.Platform,
@@ -319,16 +335,8 @@ pub const Engine = struct {
     tcp_rx_flow_cache: TcpRxFlowCache,
     udp_rx_flow_cache: UdpRxFlowCache,
     reassembly: ipv4_reassembly.ReassemblyBuffer,
-    pending_events: [helpers.MAX_PENDING_EVENTS]Event = undefined,
-    pending_event_head: usize = 0,
-    pending_event_count: usize = 0,
-    recv_ready_event_idx: []u32,
-    send_ready_event_idx: []u32,
-    pending_tx: ?TxFrameMeta = null,
-    pending_tx_data: [1500]u8 = undefined,
-    tx_ring: spsc_ring_mod.SpscRing,
-    tx_buf_cache: [128]*buffer_mod.PacketBuf = undefined,
-    tx_buf_cache_count: u32 = 0,
+    events: EventRuntime,
+    tx: TxRuntime,
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
@@ -464,16 +472,20 @@ pub const Engine = struct {
         out.tcp_rx_flow_cache = runtime_state.tcp_rx_flow_cache;
         out.udp_rx_flow_cache = runtime_state.udp_rx_flow_cache;
         out.reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator);
-        out.pending_events = undefined;
-        out.pending_event_head = 0;
-        out.pending_event_count = 0;
-        out.recv_ready_event_idx = runtime_state.recv_ready_event_idx;
-        out.send_ready_event_idx = runtime_state.send_ready_event_idx;
-        out.pending_tx = null;
-        out.pending_tx_data = undefined;
-        out.tx_ring = tx_ring;
-        out.tx_buf_cache = undefined;
-        out.tx_buf_cache_count = 0;
+        out.events = .{
+            .pending_events = undefined,
+            .pending_event_head = 0,
+            .pending_event_count = 0,
+            .recv_ready_event_idx = runtime_state.recv_ready_event_idx,
+            .send_ready_event_idx = runtime_state.send_ready_event_idx,
+        };
+        out.tx = .{
+            .pending_tx = null,
+            .pending_tx_data = undefined,
+            .tx_ring = tx_ring,
+            .tx_buf_cache = undefined,
+            .tx_buf_cache_count = 0,
+        };
         out.pool = pool;
         out.deadline = null;
         out.last_now_ns = 0;
@@ -485,9 +497,9 @@ pub const Engine = struct {
     fn deinitCachesAndPool(self: *Engine) void {
         self.tcp_rx_flow_cache.deinit();
         self.udp_rx_flow_cache.deinit();
-        if (self.tx_buf_cache_count > 0) {
-            self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
-            self.tx_buf_cache_count = 0;
+        if (self.tx.tx_buf_cache_count > 0) {
+            self.pool.freeBatch(self.tx.tx_buf_cache[0..self.tx.tx_buf_cache_count]);
+            self.tx.tx_buf_cache_count = 0;
         }
         self.pool.deinit();
     }
@@ -1162,7 +1174,7 @@ pub const Engine = struct {
                             self.pool.free(l2_buf);
                             return;
                         };
-                        _ = self.tx_ring.push(reply);
+                        _ = self.tx.tx_ring.push(reply);
                     }
                 } else if (arp_hdr.oper == arp_mod.ARP_OP_REPLY) {
                     // 更新 ARP 缓存
@@ -1384,11 +1396,11 @@ pub const Engine = struct {
     /// - 后续实现应在调用期间 copy-in 到 Engine 内部发送结构
     pub fn allocPacket(self: *Engine, size: u16) types.Error!*buffer_mod.PacketBuf {
         const needed = size + self.pool.packet_headroom;
-        if (self.tx_buf_cache_count > 0) {
-            const buf = self.tx_buf_cache[self.tx_buf_cache_count - 1];
+        if (self.tx.tx_buf_cache_count > 0) {
+            const buf = self.tx.tx_buf_cache[self.tx.tx_buf_cache_count - 1];
             // 简单校验大小规格是否匹配 (目前 cache 主要服务于同规格的小包)
             if (buf.buf_len >= needed) {
-                self.tx_buf_cache_count -= 1;
+                self.tx.tx_buf_cache_count -= 1;
                 buf.refcnt = 1;
                 buf.ol_flags = 0;
                 buf.free_cb = null;
@@ -1396,8 +1408,8 @@ pub const Engine = struct {
                 return buf;
             } else {
                 // 如果规格不匹配，清空当前 cache 并释放（避免碎片）
-                self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
-                self.tx_buf_cache_count = 0;
+                self.pool.freeBatch(self.tx.tx_buf_cache[0..self.tx.tx_buf_cache_count]);
+                self.tx.tx_buf_cache_count = 0;
             }
         }
 
@@ -1407,11 +1419,11 @@ pub const Engine = struct {
 
         const last = refill[n - 1];
         if (n > 1) {
-            const to_copy = @min(n - 1, self.tx_buf_cache.len);
+            const to_copy = @min(n - 1, self.tx.tx_buf_cache.len);
             for (refill[0..to_copy], 0..) |b, i| {
-                self.tx_buf_cache[i] = b;
+                self.tx.tx_buf_cache[i] = b;
             }
-            self.tx_buf_cache_count = @intCast(to_copy);
+            self.tx.tx_buf_cache_count = @intCast(to_copy);
             if (n - 1 > to_copy) {
                 self.pool.freeBatch(refill[to_copy .. n - 1]);
             }
@@ -1505,7 +1517,7 @@ pub const Engine = struct {
                 continue;
             };
 
-            if (!self.tx_ring.push(pkt)) {
+            if (!self.tx.tx_ring.push(pkt)) {
                 self.pool.free(pkt);
             }
             curr = next;
@@ -1541,7 +1553,7 @@ pub const Engine = struct {
     pub fn flushTx(self: *Engine, out_array: []*buffer_mod.PacketBuf) usize {
         var count: usize = 0;
         while (count < out_array.len) : (count += 1) {
-            if (self.tx_ring.pop()) |pkt| {
+            if (self.tx.tx_ring.pop()) |pkt| {
                 out_array[count] = pkt;
             } else {
                 break;
@@ -1572,7 +1584,7 @@ pub const Engine = struct {
     // ═══════════════════════════════════════════════════════════════════════════
 
     fn handleUdpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.PacketBuf) types.Error!void {
-        const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
+        const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
         const result = try rx_impl.handleUdp(rx_ctx, l3_proto, buf);
         var free_buf = true;
         errdefer if (free_buf) self.pool.free(buf);
@@ -1619,14 +1631,14 @@ pub const Engine = struct {
 
             const ctx = icmp_impl.IcmpCtx{
                 .pool = &self.pool,
-                .tx_ring = &self.tx_ring,
+                .tx_ring = &self.tx.tx_ring,
                 .cfg = self.cfg,
                 .stats = &self.stats,
                 .packet_headroom = packetHeadroom(self.cfg),
             };
 
             if (icmp_impl.handleIcmpv4Echo(ctx, buf, src_ip, dst_ip, peer_mac)) |reply| {
-                if (!self.tx_ring.push(reply)) {
+                if (!self.tx.tx_ring.push(reply)) {
                     self.pool.free(reply);
                 }
             }
@@ -1654,14 +1666,14 @@ pub const Engine = struct {
 
             const ctx = icmp_impl.IcmpCtx{
                 .pool = &self.pool,
-                .tx_ring = &self.tx_ring,
+                .tx_ring = &self.tx.tx_ring,
                 .cfg = self.cfg,
                 .stats = &self.stats,
                 .packet_headroom = packetHeadroom(self.cfg),
             };
 
             if (icmp_impl.handleIcmpv6Echo(ctx, buf, src_ip, dst_ip, peer_mac)) |reply| {
-                if (!self.tx_ring.push(reply)) {
+                if (!self.tx.tx_ring.push(reply)) {
                     self.pool.free(reply);
                 }
             }

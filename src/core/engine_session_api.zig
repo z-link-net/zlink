@@ -81,11 +81,11 @@ pub fn deinitEngine(self: anytype) void {
     for (self.sessions.tcp.hot) |*session| {
         if (session.in_use) releaseSessionTcpBuffers(self, session);
     }
-    drainRing(self, &self.tx_ring);
+    drainRing(self, &self.tx.tx_ring);
     for (self.rx_rings) |ring_opt| {
         if (ring_opt) |ring| drainRing(self, ring);
     }
-    self.tx_ring.deinit(self.allocator);
+    self.tx.tx_ring.deinit(self.allocator);
     for (self.rx_rings) |ring_opt| {
         if (ring_opt) |ring| {
             ring.deinit(self.allocator);
@@ -95,8 +95,8 @@ pub fn deinitEngine(self: anytype) void {
     self.allocator.free(self.rx_rings);
     self.allocator.free(self.rx_ring_storage);
     self.allocator.free(self.partial_rx);
-    self.allocator.free(self.recv_ready_event_idx);
-    self.allocator.free(self.send_ready_event_idx);
+    self.allocator.free(self.events.recv_ready_event_idx);
+    self.allocator.free(self.events.send_ready_event_idx);
     deliver_mod.clearAllQueues(&self.pool, self.conn_rx_queues);
     self.allocator.free(self.conn_rx_queues);
     self.timer.deinit();
@@ -133,7 +133,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                     if (tcp_rtx.handleRtoTimeout(tcp_ctrl, &self.pool)) |rtx_pkt| {
                         // 发生超时丢包，通知拥塞控制
                         notifyLoss(self.cc, .timeout);
-                        if (!self.tx_ring.push(rtx_pkt)) {
+                        if (!self.tx.tx_ring.push(rtx_pkt)) {
                             self.pool.free(rtx_pkt);
                             self.stats.tx_dropped_queue_full += 1;
                         } else {
@@ -218,7 +218,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 try ipv6_mod.write(probe_buf, ipv6_mod.buildHeader(src_ip6, self.sessions.getTcpCtrl(session).remote_ip6, ipv6_mod.IPV6_NEXT_TCP, tcp_mod.TCP_HDR_MIN_SIZE));
                                 try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6);
                             }
-                            if (!self.tx_ring.push(probe_buf)) {
+                            if (!self.tx.tx_ring.push(probe_buf)) {
                                 self.pool.free(probe_buf);
                             }
 
@@ -398,7 +398,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     hdr_buf.next = null;
 
-    if (!self.tx_ring.push(hdr_buf)) {
+    if (!self.tx.tx_ring.push(hdr_buf)) {
         self.stats.tx_dropped_queue_full += 1;
         self.pool.free(hdr_buf);
         return types.Error.NoMem;
@@ -873,26 +873,26 @@ fn sessionRemoteIpv4OrZero(session: anytype) types.Ipv4Addr {
 
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     if (ev.conn) |conn| {
-        if (conn.slot < self.recv_ready_event_idx.len) {
+        if (conn.slot < self.events.recv_ready_event_idx.len) {
             const invalid_idx = std.math.maxInt(u32);
             if (ev.typ == .recv_ready) {
-                const cached_idx = self.recv_ready_event_idx[conn.slot];
+                const cached_idx = self.events.recv_ready_event_idx[conn.slot];
                 if (cached_idx != invalid_idx) {
-                    const pending = &self.pending_events[cached_idx];
+                    const pending = &self.events.pending_events[cached_idx];
                     if (pending.typ == .recv_ready and pending.conn != null and pending.conn.?.slot == conn.slot and pending.conn.?.generation == conn.generation) {
                         pending.readable_bytes +|= ev.readable_bytes;
                         return;
                     }
-                    self.recv_ready_event_idx[conn.slot] = invalid_idx;
+                    self.events.recv_ready_event_idx[conn.slot] = invalid_idx;
                 }
             }
         }
     }
 
     var ctx = event_q.EventQueueCtx{
-        .events = &self.pending_events,
-        .head = &self.pending_event_head,
-        .count = &self.pending_event_count,
+        .events = &self.events.pending_events,
+        .head = &self.events.pending_event_head,
+        .count = &self.events.pending_event_count,
         .max_capacity = event_q.capacityFromConfig(self.cfg),
     };
     event_q.push(&ctx, ev) catch {
@@ -900,11 +900,11 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
         return;
     };
 
-    const tail = (self.pending_event_head + self.pending_event_count -% 1) & (helpers.MAX_PENDING_EVENTS - 1);
+    const tail = (self.events.pending_event_head + self.events.pending_event_count -% 1) & (helpers.MAX_PENDING_EVENTS - 1);
     if (ev.conn) |conn| {
-        if (conn.slot < self.recv_ready_event_idx.len) {
+        if (conn.slot < self.events.recv_ready_event_idx.len) {
             if (ev.typ == .recv_ready) {
-                self.recv_ready_event_idx[conn.slot] = @intCast(tail);
+                self.events.recv_ready_event_idx[conn.slot] = @intCast(tail);
             }
         }
     }
@@ -959,7 +959,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
                 buf.data_len = meta.frame_len;
                 buf.next = null;
 
-                if (!self.tx_ring.push(buf)) {
+                if (!self.tx.tx_ring.push(buf)) {
                     self.stats.tx_dropped_queue_full += 1;
                     self.pool.free(buf);
                     return types.Error.NoMem;
@@ -1014,7 +1014,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
                 buf.data_len = meta.frame_len;
                 buf.next = null;
 
-                if (!self.tx_ring.push(buf)) {
+                if (!self.tx.tx_ring.push(buf)) {
                     self.stats.tx_dropped_queue_full += 1;
                     self.pool.free(buf);
                     return types.Error.NoMem;
@@ -1029,7 +1029,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     buf.data_off = 0;
     buf.data_len = @intCast(frame_len);
 
-    if (!self.tx_ring.push(buf)) {
+    if (!self.tx.tx_ring.push(buf)) {
         self.pool.free(buf);
         self.stats.tx_dropped_queue_full += 1;
         return types.Error.NoMem;
@@ -1053,7 +1053,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
         }
     }
 
-    self.pending_tx = meta;
+    self.tx.pending_tx = meta;
 }
 
 fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port: u16, dst_mac: [6]u8, cfg: anytype) void {
@@ -1089,7 +1089,7 @@ fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port
 }
 
 pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
-    queueTxFrame(self, meta, conn, self.pending_tx_data[0..meta.payload_len]) catch {};
+    queueTxFrame(self, meta, conn, self.tx.pending_tx_data[0..meta.payload_len]) catch {};
 }
 
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {

@@ -383,7 +383,7 @@ pub fn enqueueTemplatedAck(
                 std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
             }
 
-            if (!self.tx_ring.push(pkt)) {
+            if (!self.tx.tx_ring.push(pkt)) {
                 self.pool.free(pkt);
                 self.stats.tx_dropped_queue_full += 1;
             } else {
@@ -492,7 +492,7 @@ pub fn enqueueTcpControlPacket(
         flags,
         helpers.packetHeadroom(self.cfg),
     )) |ctrl| {
-        if (!self.tx_ring.push(ctrl)) {
+        if (!self.tx.tx_ring.push(ctrl)) {
             self.pool.free(ctrl);
             self.stats.tx_dropped_queue_full += 1;
         } else {
@@ -735,7 +735,7 @@ fn processMatchedSession(
             &self.pool,
             &self.timer,
             self.cc,
-            &self.tx_ring,
+            &self.tx.tx_ring,
             &self.stats,
             self.last_now_ns,
             persist_interval_ns,
@@ -896,7 +896,7 @@ pub fn handleTcpRx(
         }
     }
 
-    const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.pending_tx };
+    const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
     const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
 
     var matched_conn = result.matched_conn;
@@ -943,7 +943,7 @@ pub fn handleTcpRx(
         const tcp_ctx = TcpCtx{
             .allocator = self.allocator,
             .pool = &self.pool,
-            .tx_ring = &self.tx_ring,
+            .tx_ring = &self.tx.tx_ring,
             .timer = &self.timer,
             .sessions = &self.sessions,
             .cfg = self.cfg,
@@ -952,7 +952,7 @@ pub fn handleTcpRx(
             .platform = self.platform,
             .syn_cookie_key = self.syn_cookie_key,
             .last_now_ns = self.last_now_ns,
-            .pending_tx = &self.pending_tx,
+            .pending_tx = &self.tx.pending_tx,
         };
 
         if (generateSynAck(
@@ -965,7 +965,7 @@ pub fn handleTcpRx(
             tcp.seq_num + 1,
             packet_headroom,
         )) |syn_ack| {
-            if (!self.tx_ring.push(syn_ack)) {
+            if (!self.tx.tx_ring.push(syn_ack)) {
                 self.pool.free(syn_ack);
             } else {
                 self.stats.tx_frames += 1;

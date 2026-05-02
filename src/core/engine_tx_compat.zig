@@ -2,8 +2,8 @@ const std = @import("std");
 const types = @import("types.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 
-pub fn peekTx(engine: anytype) @TypeOf(engine.pending_tx) {
-    return engine.pending_tx;
+pub fn peekTx(engine: anytype) @TypeOf(engine.tx.pending_tx) {
+    return engine.tx.pending_tx;
 }
 
 fn packetChainLen(pkt: *const buffer_mod.PacketBuf) usize {
@@ -42,11 +42,11 @@ fn releasePacketChain(engine: anytype, pkt: *buffer_mod.PacketBuf) void {
 }
 
 pub fn writeNextTx(engine: anytype, out: []u8) types.Error!usize {
-    const pkt = engine.tx_ring.pop() orelse return types.Error.NotFound;
+    const pkt = engine.tx.tx_ring.pop() orelse return types.Error.NotFound;
     defer releasePacketChain(engine, pkt);
 
     const written = try copyPacketChain(out, pkt);
-    engine.pending_tx = null;
+    engine.tx.pending_tx = null;
     return written;
 }
 
@@ -60,8 +60,8 @@ pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
     stats.max_listener_collision_chain = engine.sessions.getMaxCollisionChainLength(true);
     stats.avg_exact_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(false);
     stats.avg_listener_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(true);
-    stats.tx_ring_depth = engine.tx_ring.depth();
-    stats.event_queue_depth = @intCast(engine.pending_event_count);
+    stats.tx_ring_depth = engine.tx.tx_ring.depth();
+    stats.event_queue_depth = @intCast(engine.events.pending_event_count);
     stats.pool_available_2048 = engine.pool.available2048();
     stats.pool_available_512 = engine.pool.available512();
     stats.pool_available_256 = engine.pool.available256();

@@ -44,9 +44,11 @@ pub const TableConfig = struct {
     max_pending_tx: u32 = 4096,
     /// 单连接最大乱序缓冲字节数
     max_ooo_bytes: u32 = 1 * 1024 * 1024,
-    /// 单连接最大 RX 队列缓冲帧数（逻辑上限，用于上层容量规划）
+    /// 单连接最大 RX 队列缓冲帧数（真实驱动 deliver queue 容量，必须为 2 的幂）
+    /// 该值控制 `session/deliver.zig` 中每连接软件 RX queue 的容量上限。
     max_rx_frames_per_conn: u32 = 1024,
-    /// 连接 RX Ring 默认容量（当前真实驱动 RX ring 分配，必须为 2 的幂）
+    /// 连接 RX Ring 默认容量（真实驱动 SpscRing 分配，必须为 2 的幂）
+    /// 该值只控制高性能 RX ring 容量，不代表 deliver queue 容量。
     default_ring_capacity: u32 = 1024,
     /// 最大 ARP 缓存条目数
     max_arp_entries: u32 = 1024,

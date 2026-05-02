@@ -47,6 +47,10 @@ fn ingestOneForTest(engine: *Engine, frame: []const u8) types.Error!void {
     engine.ingestBatch(frames[0..], engine.last_now_ns);
 }
 
+fn queueLenForTest(engine: *Engine, conn: ConnHandle) u16 {
+    return deliver_mod.queueLenConn(engine.rx.conn_rx_queues, conn);
+}
+
 fn drainTxForTest(engine: *Engine) void {
     var out: [64]*buffer_mod.PacketBuf = undefined;
     while (true) {
@@ -61,7 +65,7 @@ fn enqueueOwnedPacketForTest(engine: *Engine, conn: ConnHandle, payload: []const
     const pkt = try engine.pool.alloc(0, @intCast(payload.len));
     errdefer engine.pool.free(pkt);
     try buffer_mod.copyFrom(pkt, payload);
-    try deliver_mod.enqueuePacketToConn(engine.conn_rx_queues, conn, pkt);
+    try deliver_mod.enqueuePacketToConn(engine.rx.conn_rx_queues, conn, pkt);
 }
 
 test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
@@ -1004,10 +1008,10 @@ test "engine close clears connection delivery queue and emits event" {
     _ = engine.pollEvent();
 
     try enqueueOwnedPacketForTest(&engine, conn, "bye");
-    try testing.expect(deliver_mod.queueLenConn(engine.conn_rx_queues, conn) > 0);
+    try testing.expect(queueLenForTest(&engine, conn) > 0);
 
     try engine.close(conn);
-    try testing.expectEqual(@as(u16, 0), deliver_mod.queueLenConn(engine.conn_rx_queues, conn));
+    try testing.expectEqual(@as(u16, 0), queueLenForTest(&engine, conn));
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.closed, ev.typ);
@@ -1422,6 +1426,22 @@ test "engine ensureRxRing uses configured default ring capacity" {
 
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
+
+    const ring = try engine.ensureRxRing(1);
+    try testing.expectEqual(@as(u32, 32), ring.capacity);
+}
+
+test "engine rx queue capacity follows max_rx_frames_per_conn independently from ring capacity" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.default_ring_capacity = 32;
+    cfg.tables.max_rx_frames_per_conn = 64;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    try testing.expectEqual(@as(u16, 64), engine.rx.conn_rx_queues[1].capacity);
 
     const ring = try engine.ensureRxRing(1);
     try testing.expectEqual(@as(u32, 32), ring.capacity);

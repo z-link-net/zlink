@@ -75,30 +75,31 @@ pub fn countActiveNonListenerSessions(self: anytype) u32 {
 }
 
 pub fn deinitEngine(self: anytype) void {
-    for (self.partial_rx, 0..) |_, slot| {
+    for (self.rx.partial_rx, 0..) |_, slot| {
         clearPartialRxSlot(self, slot);
     }
     for (self.sessions.tcp.hot) |*session| {
         if (session.in_use) releaseSessionTcpBuffers(self, session);
     }
     drainRing(self, &self.tx.tx_ring);
-    for (self.rx_rings) |ring_opt| {
+    for (self.rx.rx_rings) |ring_opt| {
         if (ring_opt) |ring| drainRing(self, ring);
     }
     self.tx.tx_ring.deinit(self.allocator);
-    for (self.rx_rings) |ring_opt| {
+    for (self.rx.rx_rings) |ring_opt| {
         if (ring_opt) |ring| {
             ring.deinit(self.allocator);
             // No longer destroy(ring) as it's part of rx_ring_storage
         }
     }
-    self.allocator.free(self.rx_rings);
-    self.allocator.free(self.rx_ring_storage);
-    self.allocator.free(self.partial_rx);
+    self.allocator.free(self.rx.rx_rings);
+    self.allocator.free(self.rx.rx_ring_storage);
+    self.allocator.free(self.rx.partial_rx);
     self.allocator.free(self.events.recv_ready_event_idx);
     self.allocator.free(self.events.send_ready_event_idx);
-    deliver_mod.clearAllQueues(&self.pool, self.conn_rx_queues);
-    self.allocator.free(self.conn_rx_queues);
+    deliver_mod.clearAllQueues(&self.pool, self.rx.conn_rx_queues);
+    deliver_mod.deinitAllQueues(self.rx.conn_rx_queues);
+    self.allocator.free(self.rx.conn_rx_queues);
     self.timer.deinit();
     self.sessions.deinit();
     self.routes.deinit();
@@ -594,15 +595,15 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
     const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
     if (!is_valid) return types.Error.NotFound;
 
-    if (conn.slot < self.rx_rings.len) {
-        if (self.rx_rings[conn.slot]) |ring| {
+    if (conn.slot < self.rx.rx_rings.len) {
+        if (self.rx.rx_rings[conn.slot]) |ring| {
             if (ring.pop()) |pkt| {
                 return pkt;
             }
         }
     }
 
-    const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
+    const entry = deliver_mod.recvFromConn(self.rx.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
     return entry.pkt;
 }
 
@@ -612,8 +613,8 @@ pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf)
     var count: usize = 0;
 
     // 优先从高性能环拉取
-    if (conn.slot < self.rx_rings.len) {
-        if (self.rx_rings[conn.slot]) |ring| {
+    if (conn.slot < self.rx.rx_rings.len) {
+        if (self.rx.rx_rings[conn.slot]) |ring| {
             while (count < out.len) {
                 if (ring.pop()) |pkt| {
                     out[count] = pkt;
@@ -625,7 +626,7 @@ pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf)
 
     // 其次从标准分发队列补充
     while (count < out.len) {
-        const entry = deliver_mod.recvFromConn(self.conn_rx_queues, conn) orelse break;
+        const entry = deliver_mod.recvFromConn(self.rx.conn_rx_queues, conn) orelse break;
         out[count] = entry.pkt;
         count += 1;
     }
@@ -1093,10 +1094,10 @@ pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
 }
 
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
-    if (slot >= self.partial_rx.len) return;
-    if (self.partial_rx[slot].pkt) |pkt| {
+    if (slot >= self.rx.partial_rx.len) return;
+    if (self.rx.partial_rx[slot].pkt) |pkt| {
         self.pool.free(pkt);
-        self.partial_rx[slot] = .{};
+        self.rx.partial_rx[slot] = .{};
     }
 }
 
@@ -1127,11 +1128,11 @@ fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     const conn = session.connHandle();
     releaseSessionTcpBuffers(self, session);
     clearPartialRxSlot(self, conn.slot);
-    self.tcp_rx_flow_cache.invalidate(conn);
-    if (conn.slot < self.rx_rings.len) {
-        if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+    self.rx.tcp_rx_flow_cache.invalidate(conn);
+    if (conn.slot < self.rx.rx_rings.len) {
+        if (self.rx.rx_rings[conn.slot]) |ring| drainRing(self, ring);
     }
-    deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
+    deliver_mod.clearConnQueue(&self.pool, self.rx.conn_rx_queues, conn);
     self.sessions.close(session.socket_id);
 }
 

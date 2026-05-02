@@ -319,6 +319,16 @@ pub const Engine = struct {
         tx_buf_cache_count: u32 = 0,
     };
 
+    const RxRuntime = struct {
+        conn_rx_queues: []deliver_mod.ConnRxQueue,
+        rx_rings: []?*spsc_ring_mod.SpscRing,
+        partial_rx: []PartialRxState,
+        tcp_rx_flow_cache: TcpRxFlowCache,
+        udp_rx_flow_cache: UdpRxFlowCache,
+        reassembly: ipv4_reassembly.ReassemblyBuffer,
+        rx_ring_storage: []spsc_ring_mod.SpscRing,
+    };
+
     allocator: std.mem.Allocator,
     cfg: Config,
     platform: traits_mod.Platform,
@@ -327,14 +337,9 @@ pub const Engine = struct {
     arp_cache: arp_mod.ArpCache,
     timer: Timer,
     cc: traits_mod.CongestionControl,
-    conn_rx_queues: []deliver_mod.ConnRxQueue,
-    rx_rings: []?*spsc_ring_mod.SpscRing,
-    partial_rx: []PartialRxState,
+    rx: RxRuntime,
     stats: Stats = .{},
     perf_probe: PerfProbe = .{},
-    tcp_rx_flow_cache: TcpRxFlowCache,
-    udp_rx_flow_cache: UdpRxFlowCache,
-    reassembly: ipv4_reassembly.ReassemblyBuffer,
     events: EventRuntime,
     tx: TxRuntime,
     pool: pool_mod.Pool,
@@ -342,7 +347,6 @@ pub const Engine = struct {
     last_now_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
     gc_udp_index: u32 = 0,
-    rx_ring_storage: []spsc_ring_mod.SpscRing,
 
     /// 预触内存页：强制内核在初始化时分配物理页，消除热路径中的 page fault
     /// 每 4096 字节（一页）读写一次，触发 page fault 提前发生
@@ -395,7 +399,10 @@ pub const Engine = struct {
 
         const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_rx_queues);
-        for (conn_rx_queues) |*queue| queue.* = deliver_mod.ConnRxQueue.init();
+        for (conn_rx_queues) |*queue| queue.* = try deliver_mod.ConnRxQueue.initWithAllocator(allocator, @intCast(cfg.tables.max_rx_frames_per_conn));
+        errdefer {
+            deliver_mod.deinitAllQueues(conn_rx_queues);
+        }
 
         const rx_rings = allocator.alloc(?*spsc_ring_mod.SpscRing, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(rx_rings);
@@ -464,14 +471,17 @@ pub const Engine = struct {
         out.arp_cache = arp_cache;
         out.timer = timer;
         out.cc = cc;
-        out.conn_rx_queues = runtime_state.conn_rx_queues;
-        out.rx_rings = runtime_state.rx_rings;
-        out.partial_rx = runtime_state.partial_rx;
+        out.rx = .{
+            .conn_rx_queues = runtime_state.conn_rx_queues,
+            .rx_rings = runtime_state.rx_rings,
+            .partial_rx = runtime_state.partial_rx,
+            .tcp_rx_flow_cache = runtime_state.tcp_rx_flow_cache,
+            .udp_rx_flow_cache = runtime_state.udp_rx_flow_cache,
+            .reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator),
+            .rx_ring_storage = runtime_state.rx_ring_storage,
+        };
         out.stats = .{};
         out.perf_probe = .{};
-        out.tcp_rx_flow_cache = runtime_state.tcp_rx_flow_cache;
-        out.udp_rx_flow_cache = runtime_state.udp_rx_flow_cache;
-        out.reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator);
         out.events = .{
             .pending_events = undefined,
             .pending_event_head = 0,
@@ -491,12 +501,11 @@ pub const Engine = struct {
         out.last_now_ns = 0;
         out.syn_cookie_key = syn_cookie_key;
         out.gc_udp_index = 0;
-        out.rx_ring_storage = runtime_state.rx_ring_storage;
     }
 
     fn deinitCachesAndPool(self: *Engine) void {
-        self.tcp_rx_flow_cache.deinit();
-        self.udp_rx_flow_cache.deinit();
+        self.rx.tcp_rx_flow_cache.deinit();
+        self.rx.udp_rx_flow_cache.deinit();
         if (self.tx.tx_buf_cache_count > 0) {
             self.pool.freeBatch(self.tx.tx_buf_cache[0..self.tx.tx_buf_cache_count]);
             self.tx.tx_buf_cache_count = 0;
@@ -539,7 +548,7 @@ pub const Engine = struct {
     /// 释放协议引擎资源
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
-        self.reassembly.deinit(&self.pool);
+        self.rx.reassembly.deinit(&self.pool);
         session_api.deinitEngine(self);
         deinitCachesAndPool(self);
     }
@@ -690,7 +699,7 @@ pub const Engine = struct {
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
-                            if (self.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
+                            if (self.rx.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
                                 self.stats.tcp_flow_cache_hits += 1;
                                 tcp_ptrs[i] = self.sessions.getByConnHandle(cached_conn);
                             } else {
@@ -722,7 +731,7 @@ pub const Engine = struct {
                             },
                             .peer_mac = [_]u8{0} ** 6,
                         };
-                        udp_ptrs[i] = if (self.udp_rx_flow_cache.lookup(dst_ip, dst_port, src_ip, src_port)) |cached_conn| blk: {
+                        udp_ptrs[i] = if (self.rx.udp_rx_flow_cache.lookup(dst_ip, dst_port, src_ip, src_port)) |cached_conn| blk: {
                             self.stats.udp_flow_cache_hits += 1;
                             break :blk self.sessions.getByUdpConnHandle(cached_conn);
                         } else blk: {
@@ -767,8 +776,8 @@ pub const Engine = struct {
 
                     if (udp_ptrs[j]) |s| {
                         s.last_rx_ns = self.last_now_ns;
-                        if (self.udp_rx_flow_cache.lookup(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port) == null) {
-                            self.udp_rx_flow_cache.insert(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port, s.connHandle());
+                        if (self.rx.udp_rx_flow_cache.lookup(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port) == null) {
+                            self.rx.udp_rx_flow_cache.insert(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port, s.connHandle());
                         }
                         pkt.data_off += l3_offs[j] + 8;
                         pkt.data_len = udp_payload_len;
@@ -1049,7 +1058,7 @@ pub const Engine = struct {
 
                 // 分片包处理
                 if (ipv4_mod.isFragmented(&ip4.hdr)) {
-                    if (self.reassembly.addFragment(l2_buf, self.last_now_ns, &self.pool)) |reassembled| {
+                    if (self.rx.reassembly.addFragment(l2_buf, self.last_now_ns, &self.pool)) |reassembled| {
                         if (reassembled) |full_pkt| {
                             // 重组成功，addFragment 已接管并释放分片，直接处理完整包
                             return self.processFrame(full_pkt);
@@ -1297,7 +1306,7 @@ pub const Engine = struct {
         }
 
         self.deadline = result.new_deadline;
-        self.reassembly.gc(now_ns, &self.pool);
+        self.rx.reassembly.gc(now_ns, &self.pool);
         self.arp_cache.gc(now_ns);
 
         // UDP Session GC (Incremental scan)
@@ -1312,7 +1321,7 @@ pub const Engine = struct {
             if (session.in_use) {
                 if (now_ns > session.last_rx_ns + udp_idle_timeout) {
                     const conn = ConnHandle{ .slot = @intCast(idx + self.sessions.udpSlotBase() + 1), .generation = session.conn_generation };
-                    self.udp_rx_flow_cache.invalidate(conn);
+                    self.rx.udp_rx_flow_cache.invalidate(conn);
                     self.sessions.closeUdp(idx);
                 }
             }
@@ -1694,14 +1703,14 @@ pub const Engine = struct {
     }
 
     pub fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
-        if (slot >= self.rx_rings.len) return types.Error.NotFound;
-        if (self.rx_rings[slot]) |ring| return ring;
-        const ring_ptr = &self.rx_ring_storage[slot];
+        if (slot >= self.rx.rx_rings.len) return types.Error.NotFound;
+        if (self.rx.rx_rings[slot]) |ring| return ring;
+        const ring_ptr = &self.rx.rx_ring_storage[slot];
         ring_ptr.* = spsc_ring_mod.SpscRing.initWithOpt(self.allocator, self.cfg.tables.default_ring_capacity, !self.cfg.single_threaded) catch |err| {
             self.stats.rx_ring_alloc_failures += 1;
             return err;
         };
-        self.rx_rings[slot] = ring_ptr;
+        self.rx.rx_rings[slot] = ring_ptr;
         return ring_ptr;
     }
 

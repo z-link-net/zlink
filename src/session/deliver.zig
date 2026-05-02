@@ -18,33 +18,59 @@ pub const RxEntry = struct {
 };
 
 pub const RxQueue = struct {
-    entries: [RX_QUEUE_SIZE]RxEntry,
+    allocator: ?std.mem.Allocator,
+    entries: []RxEntry,
+    capacity: u16,
     head: u16,
     tail: u16,
     count: u16,
 
-    pub const RX_QUEUE_SIZE: u16 = 256;
+    pub const DEFAULT_RX_QUEUE_SIZE: u16 = 256;
 
     pub fn init() RxQueue {
+        return initWithCapacity(null, DEFAULT_RX_QUEUE_SIZE, null);
+    }
+
+    pub fn initWithAllocator(allocator: std.mem.Allocator, capacity: u16) core.Error!RxQueue {
+        if (capacity == 0) return core.Error.Invalid;
+        const entries = allocator.alloc(RxEntry, capacity) catch return core.Error.NoMem;
+        return initWithCapacity(allocator, capacity, entries);
+    }
+
+    fn initWithCapacity(allocator: ?std.mem.Allocator, capacity: u16, entries: ?[]RxEntry) RxQueue {
         return RxQueue{
-            .entries = undefined,
+            .allocator = allocator,
+            .entries = entries orelse &[_]RxEntry{},
+            .capacity = capacity,
             .head = 0,
             .tail = 0,
             .count = 0,
         };
     }
 
+    pub fn deinit(self: *RxQueue) void {
+        if (self.allocator) |allocator| {
+            allocator.free(self.entries);
+        }
+        self.allocator = null;
+        self.entries = &[_]RxEntry{};
+        self.capacity = 0;
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+
     pub fn pushOwned(self: *RxQueue, entry: RxEntry) core.Error!void {
-        if (self.count >= RX_QUEUE_SIZE) return core.Error.NoMem;
+        if (self.count >= self.capacity) return core.Error.NoMem;
         self.entries[self.tail] = entry;
-        self.tail = (self.tail + 1) % RX_QUEUE_SIZE;
+        self.tail = (self.tail + 1) % self.capacity;
         self.count += 1;
     }
 
     pub fn pop(self: *RxQueue) ?RxEntry {
         if (self.count == 0) return null;
         const entry = self.entries[self.head];
-        self.head = (self.head + 1) % RX_QUEUE_SIZE;
+        self.head = (self.head + 1) % self.capacity;
         self.count -= 1;
         return entry;
     }
@@ -150,10 +176,17 @@ pub fn clearAllQueues(pool: anytype, queues: []ConnRxQueue) void {
     }
 }
 
+pub fn deinitAllQueues(queues: []ConnRxQueue) void {
+    for (queues) |*queue| {
+        queue.deinit();
+    }
+}
+
 test "rx queue operations" {
     const testing = std.testing;
 
-    var queue = RxQueue.init();
+    var queue = try RxQueue.initWithAllocator(testing.allocator, 8);
+    defer queue.deinit();
     try testing.expect(queue.isEmpty());
     try testing.expectEqual(@as(u16, 0), queue.len());
 
@@ -193,9 +226,12 @@ test "rx queue operations" {
 
 test "rx queue rejects push when full" {
     const testing = std.testing;
+    const capacity: u16 = 8;
 
-    var queue = RxQueue.init();
-    const packets: [RxQueue.RX_QUEUE_SIZE]*buffer_mod.PacketBuf = undefined;
+    var queue = try RxQueue.initWithAllocator(testing.allocator, capacity);
+    defer queue.deinit();
+    const packets = try testing.allocator.alloc(*buffer_mod.PacketBuf, capacity);
+    defer testing.allocator.free(packets);
     defer {
         for (packets) |pkt| testing.allocator.destroy(pkt);
     }
@@ -225,7 +261,7 @@ test "rx queue rejects push when full" {
         });
     }
 
-    try testing.expectEqual(RxQueue.RX_QUEUE_SIZE, queue.len());
+    try testing.expectEqual(capacity, queue.len());
 
     const extra_pkt = try testing.allocator.create(buffer_mod.PacketBuf);
     defer testing.allocator.destroy(extra_pkt);
@@ -250,7 +286,16 @@ test "rx queue rejects push when full" {
         .src_ip = 0,
         .src_port = 0,
     }));
-    try testing.expectEqual(RxQueue.RX_QUEUE_SIZE, queue.len());
+    try testing.expectEqual(capacity, queue.len());
+}
+
+test "rx queue uses configured capacity" {
+    const testing = std.testing;
+
+    var queue = try RxQueue.initWithAllocator(testing.allocator, 4);
+    defer queue.deinit();
+
+    try testing.expectEqual(@as(u16, 4), queue.capacity);
 }
 
 test "rx queue clear frees entries and resets state" {
@@ -265,8 +310,10 @@ test "rx queue clear frees entries and resets state" {
         }
     };
 
-    var queue = RxQueue.init();
-    const packets: [3]*buffer_mod.PacketBuf = undefined;
+    var queue = try RxQueue.initWithAllocator(testing.allocator, 8);
+    defer queue.deinit();
+    const packets = try testing.allocator.alloc(*buffer_mod.PacketBuf, 3);
+    defer testing.allocator.free(packets);
     defer {
         for (packets) |pkt| testing.allocator.destroy(pkt);
     }

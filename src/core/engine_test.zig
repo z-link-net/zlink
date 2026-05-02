@@ -1124,6 +1124,40 @@ test "engine pollEvents returns zero for empty queue" {
     try testing.expect(engine.pollEvent() == null);
 }
 
+test "engine event queue honors configured max_events" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_events = 2;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    try engine.pushEvent(.{ .typ = .connected });
+    try engine.pushEvent(.{ .typ = .recv_ready, .readable_bytes = 1 });
+    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .closed }));
+
+    var out: [4]Event = undefined;
+    const n = engine.pollEvents(out[0..]);
+    try testing.expectEqual(@as(usize, 2), n);
+}
+
+test "engine event queue capacity is clamped by internal max pending events" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_events = 16384;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    var i: usize = 0;
+    while (i < 8192) : (i += 1) {
+        try engine.pushEvent(.{ .typ = .connected });
+    }
+    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .closed }));
+}
+
 test "engine flushTx returns zero when queue is empty" {
     const testing = std.testing;
 
@@ -1445,6 +1479,18 @@ test "engine rx queue capacity follows max_rx_frames_per_conn independently from
 
     const ring = try engine.ensureRxRing(1);
     try testing.expectEqual(@as(u32, 32), ring.capacity);
+}
+
+test "engine tx ring capacity follows max_pending_tx" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_pending_tx = 32;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    try testing.expectEqual(@as(u32, 32), engine.tx.tx_ring.capacity);
 }
 
 test "engine tx ring applies backpressure when configured depth is full" {

@@ -25,13 +25,13 @@
   - `max_tcp_conn`
   - `max_udp_sessions`
   - `max_listeners`
-  - `max_pending_tx`
+  - `max_pending_tx`（真实驱动 TX ring 容量与发送背压上限）
   - `max_ooo_bytes`
-  - `max_rx_frames_per_conn`
-  - `default_ring_capacity`
+  - `max_rx_frames_per_conn`（真实驱动每连接 software RX queue 容量）
+  - `default_ring_capacity`（真实驱动每连接 RX ring 容量；必须为 2 的幂且不能超过 `max_rx_frames_per_conn`）
   - `max_arp_entries`
   - `max_ndp_entries`
-  - `max_events`
+  - `max_events`（真实驱动事件队列上限，但当前实际容量受 `MAX_PENDING_EVENTS=8192` 钳制）
 - `TimerConfig.*`
   - `tcp_msl_ms`
   - `tcp_tw_reuse`

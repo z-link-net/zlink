@@ -85,6 +85,5 @@ pub fn clear(ctx: *EventQueueCtx) void {
 /// 计算事件队列容量
 /// Calculate event queue capacity from config
 pub fn capacityFromConfig(cfg: Config) usize {
-    const configured: usize = @intCast(cfg.tables.max_events);
-    return configured;
+    return engine_helpers.eventCapacity(cfg);
 }

@@ -31,8 +31,15 @@
   - `tables.max_listeners`
 - 队列上限
   - `tables.max_pending_tx`
+    - 真实驱动 TX ring 容量与发送路径背压上限
   - `tables.max_events`
+    - 真实驱动事件队列可入队上限
+    - 当前实际容量 = `min(max_events, MAX_PENDING_EVENTS)`
   - `tables.max_rx_frames_per_conn`
+    - 真实驱动每连接 software RX queue 容量
+  - `tables.default_ring_capacity`
+    - 真实驱动每连接 RX ring 容量
+    - 必须为 2 的幂，且不能超过 `max_rx_frames_per_conn`
 - 缓冲上限
   - `tables.max_ooo_bytes`（单连接乱序缓存）
 
@@ -113,9 +120,13 @@
 - `tables.max_tcp_conn`
   - 取 `ActiveConn` 上浮 20%~50%
 - `tables.max_pending_tx`
-  - 取 `Pps * 0.01 ~ Pps * 0.05`（按可接受排队时延调节）
+  - 取不小于发送路径峰值排队深度的 2 的幂，例如 `1024 / 2048 / 4096 / 8192`
 - `tables.max_events`
-  - 取 `ActiveConn * 2 ~ 4`
+  - 取满足业务事件峰值的 2 的幂，且当前实现上限受 `MAX_PENDING_EVENTS = 8192` 钳制
+- `tables.max_rx_frames_per_conn`
+  - 取不小于每连接接收突发的 2 的幂，例如 `64 / 128 / 256 / 512 / 1024`
+- `tables.default_ring_capacity`
+  - 取不大于 `max_rx_frames_per_conn` 的 2 的幂，用于控制高性能 RX ring 深度
 - `memory.max_buffers`
   - 至少满足 `max_tcp_conn + max_udp_sessions + max_pending_tx + 安全冗余`
 
@@ -132,10 +143,11 @@
   - `Pps = 1,200,000`
   - `Bps = 1,080,000,000` bytes/s（约 8.64 Gbps）
 - 建议配置起点
-  - `tables.max_tcp_conn = 30,000`
-  - `tables.max_events = 80,000`
-  - `tables.max_pending_tx = 20,000`
+  - `tables.max_tcp_conn = 32768`
+  - `tables.max_events = 8192`（当前实现硬上限）
+  - `tables.max_pending_tx = 16384`
   - `tables.max_rx_frames_per_conn = 128`
+  - `tables.default_ring_capacity = 128`
 
 ## 按目标带宽反推参数
 
@@ -169,13 +181,13 @@
   - `Pps ≈ 1.39e6`
   - `QPS ≈ 115,740`
   - `ActiveConn ≈ 46,296`
-  - 建议起点：`max_tcp_conn >= 56,000`, `max_events >= 92,000`
+  - 建议起点：`max_tcp_conn >= 65536`, `max_events = 8192`（当前实现硬上限）
 - 目标 25 Gbps（同上参数）
   - `Bps ≈ 3.125e9`
   - `Pps ≈ 3.47e6`
   - `QPS ≈ 289,351`
   - `ActiveConn ≈ 115,740`
-  - 建议起点：`max_tcp_conn >= 140,000`, `max_events >= 232,000`
+  - 建议起点：单实例 `Engine` 已不足，应优先按多实例/多核分片扩展；若仍单实例评估，`max_events` 仍受 8192 上限约束
 
 ## 上线前压测清单（SOP）
 

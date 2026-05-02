@@ -140,6 +140,22 @@ src/
 - IPv6 会话查找当前仍以本地端口回退路径为主，双栈索引语义尚未完全收敛。
 - 性能基线应优先使用 direct benchmark（`bench-tcp-direct` / `bench-udp-direct`）；`zig test` benchmark 更适合作为兼容回归参考。
 
+## 容量语义说明
+
+当前 `Config.tables` 中与容量最相关的几项，语义如下：
+
+- `max_rx_frames_per_conn`
+  - 真实驱动每连接 software RX queue 容量。
+- `default_ring_capacity`
+  - 真实驱动每连接 RX ring 容量。
+  - 与 `max_rx_frames_per_conn` 是两个独立概念，不应混用。
+- `max_pending_tx`
+  - 真实驱动 TX ring 容量，并决定发送路径背压上限。
+- `max_events`
+  - 真实驱动事件队列可入队上限，但当前实际容量为 `min(max_events, MAX_PENDING_EVENTS)`。
+
+`calculateMemorySize()` 现已按上述语义估算 RX queue / RX ring / TX ring / event queue 的内存开销；调整这些配置项时，应同步重新评估内存预算。
+
 ## API 稳定性
 
 | 分类 | 说明 |

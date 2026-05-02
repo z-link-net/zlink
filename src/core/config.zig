@@ -9,7 +9,10 @@ const types = @import("types.zig");
 const iface = @import("../l3/iface.zig");
 const session_table_mod = @import("../session/table.zig");
 const engine_helpers = @import("engine_helpers.zig");
+const event_mod = @import("event.zig");
+const deliver_mod = @import("../session/deliver.zig");
 const pool_mod = @import("../mem/pool.zig");
+const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 
 const ACTUAL_POOL_MAX_BUFFERS: u32 = pool_mod.POOL_SIZE_2048 + pool_mod.POOL_SIZE_512 + pool_mod.POOL_SIZE_256;
 const ACTUAL_POOL_MAX_BUFFER_SIZE: u16 = pool_mod.BUFFER_SIZE_2048;
@@ -40,7 +43,8 @@ pub const TableConfig = struct {
     max_udp_sessions: u32 = session_table_mod.MAX_SESSIONS,
     /// 最大监听器数量
     max_listeners: u32 = 1024,
-    /// 最大挂起发送项数量
+    /// 最大挂起发送项数量（真实驱动 TX ring 容量与发送路径背压上限，必须为 2 的幂）
+    /// 当前 `engine_helpers.ringCapacity()` 直接返回该值。
     max_pending_tx: u32 = 4096,
     /// 单连接最大乱序缓冲字节数
     max_ooo_bytes: u32 = 1 * 1024 * 1024,
@@ -54,7 +58,8 @@ pub const TableConfig = struct {
     max_arp_entries: u32 = 1024,
     /// 最大 IPv6 邻居缓存条目数
     max_ndp_entries: u32 = 1024,
-    /// 最大事件队列长度
+    /// 最大事件队列长度（真实驱动运行时可入队事件上限，必须为 2 的幂）
+    /// 当前实际容量 = min(max_events, engine_helpers.MAX_PENDING_EVENTS)。
     max_events: u32 = 8192,
     /// 启用 RX flow cache
     enable_rx_flow_cache: bool = true,
@@ -243,11 +248,18 @@ pub fn calculateMemorySize(cfg: *const Config) u64 {
     const listener_mem = @as(u64, cfg.tables.max_listeners) * 128;
     const arp_mem = @as(u64, cfg.tables.max_arp_entries) * 64;
     const ndp_mem = @as(u64, cfg.tables.max_ndp_entries) * 96;
-    const event_mem = @as(u64, cfg.tables.max_events) * 64;
+
+    const event_capacity = @as(u64, @intCast(@min(cfg.tables.max_events, engine_helpers.MAX_PENDING_EVENTS)));
+    const event_mem = event_capacity * @sizeOf(event_mod.Event);
+
+    const handle_slots = @as(u64, cfg.tables.max_tcp_conn) + @as(u64, cfg.tables.max_udp_sessions) + @as(u64, cfg.tables.max_listeners) + 1;
+    const rx_queue_mem = handle_slots * @as(u64, cfg.tables.max_rx_frames_per_conn) * @sizeOf(deliver_mod.RxEntry);
+    const rx_ring_ptr_mem = handle_slots * @sizeOf(?*u8);
+    const rx_ring_storage_mem = handle_slots * @sizeOf(spsc_ring_mod.SpscRing);
     const rx_ring_mem = @as(u64, cfg.tables.max_tcp_conn) * @as(u64, cfg.tables.default_ring_capacity) * @sizeOf(?*u8);
     const tx_ring_mem = @as(u64, cfg.tables.max_pending_tx) * @sizeOf(?*u8);
 
-    return buffer_mem + session_mem + listener_mem + arp_mem + ndp_mem + event_mem + rx_ring_mem + tx_ring_mem + 1048576;
+    return buffer_mem + session_mem + listener_mem + arp_mem + ndp_mem + event_mem + rx_queue_mem + rx_ring_ptr_mem + rx_ring_storage_mem + rx_ring_mem + tx_ring_mem + 1048576;
 }
 
 test "config validation" {
@@ -335,8 +347,20 @@ test "config validation flexible ranges" {
 test "memory calculation" {
     const testing = @import("std").testing;
 
-    const cfg = defaultConfig();
+    var cfg = defaultConfig();
     const mem_size = calculateMemorySize(&cfg);
 
     try testing.expect(mem_size > 0);
+
+    var cfg_more_rx_queue = cfg;
+    cfg_more_rx_queue.tables.max_rx_frames_per_conn *= 2;
+    try testing.expect(calculateMemorySize(&cfg_more_rx_queue) > mem_size);
+
+    var cfg_more_events = cfg;
+    cfg_more_events.tables.max_events = 16384;
+    try testing.expectEqual(calculateMemorySize(&cfg), calculateMemorySize(&cfg_more_events));
+
+    var cfg_more_tx = cfg;
+    cfg_more_tx.tables.max_pending_tx *= 2;
+    try testing.expect(calculateMemorySize(&cfg_more_tx) > mem_size);
 }

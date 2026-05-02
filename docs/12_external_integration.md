@@ -224,11 +224,11 @@ cfg.tcp.tx_inline_payload_cap = 1400; // <= 1500
 | `tables` | `max_tcp_conn` | `MAX_SESSIONS` | `>0` 且 `<= MAX_SESSIONS` |
 | `tables` | `max_udp_sessions` | `MAX_SESSIONS` | `>0` 且 `<= MAX_SESSIONS` |
 | `tables` | `max_listeners` | `1024` | `>0` 且 `<= MAX_SESSIONS` |
-| `tables` | `max_pending_tx` | `4096` | 必须是 2 的幂 |
+| `tables` | `max_pending_tx` | `4096` | 必须是 2 的幂；真实驱动 TX ring 容量与发送背压上限 |
 | `tables` | `max_ooo_bytes` | `1048576` | `>0` |
-| `tables` | `max_rx_frames_per_conn` | `1024` | 建议与业务峰值匹配 |
-| `tables` | `default_ring_capacity` | `1024` | 必须是 2 的幂 |
-| `tables` | `max_events` | `MAX_PENDING_EVENTS` | `>0` 且 `<= MAX_PENDING_EVENTS` |
+| `tables` | `max_rx_frames_per_conn` | `1024` | 必须是 2 的幂；真实驱动每连接 software RX queue 容量 |
+| `tables` | `default_ring_capacity` | `1024` | 必须是 2 的幂；真实驱动 RX ring 容量，且不能超过 `max_rx_frames_per_conn` |
+| `tables` | `max_events` | `8192` | 必须是 2 的幂；真实运行时容量 = `min(max_events, MAX_PENDING_EVENTS)` |
 | `timers` | `tcp_msl_ms` | `30000` | 影响 TIME_WAIT 长度 |
 | `timers` | `tcp_tw_reuse` | `true` | TIME_WAIT 复用开关 |
 | `timers` | `tcp_init_rto_ms` | `200` | 建连初始重传超时 |
@@ -348,7 +348,9 @@ cfg.debug_mode = true;
 
 ### 9.5 上线前检查清单
 
-- `max_pending_tx`、`default_ring_capacity` 必须是 2 的幂
+- `max_pending_tx`、`default_ring_capacity`、`max_rx_frames_per_conn`、`max_events` 必须是 2 的幂
+- `default_ring_capacity` 不能超过 `max_rx_frames_per_conn`
+- `max_events` 当前实际运行时容量受 `MAX_PENDING_EVENTS = 8192` 钳制
 - `tx_inline_payload_cap` 必须 `<= 1500`
 - `icmp_rate_budget_frames` 必须 `<= icmp_rate_window_frames`
 - 压测时至少记录 `p50/p99 延迟 + 丢包率 + CPU`，再决定最终 profile

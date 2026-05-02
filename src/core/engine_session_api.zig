@@ -246,17 +246,22 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     };
 
     const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-    if (session.addr_family == .ipv4) {
-        const listener_ctrl = self.sessions.getTcpCtrl(session);
-        if (listener_ctrl.pending_valid) {
-            accepted.last_rx_ns = self.last_now_ns;
-            accepted.key.remote_ip = listener_ctrl.pending_remote_ip;
-            accepted.key.remote_port = listener_ctrl.pending_remote_port;
-            self.sessions.getTcpCtrl(accepted).rcv_nxt = listener_ctrl.pending_rcv_nxt +% 1;
-            self.sessions.getTcpCtrl(accepted).dst_mac = listener_ctrl.pending_peer_mac;
-            self.sessions.bindTcpConnTuple(accepted, listener_ctrl.pending_local_ip, listener_ctrl.pending_remote_ip, listener_ctrl.pending_remote_port);
-            listener_ctrl.pending_valid = false;
+    const listener_ctrl = self.sessions.getTcpCtrl(session);
+    if (listener_ctrl.pending_valid) {
+        accepted.last_rx_ns = self.last_now_ns;
+        accepted.key.remote_port = listener_ctrl.pending_remote_port;
+        self.sessions.getTcpCtrl(accepted).rcv_nxt = listener_ctrl.pending_rcv_nxt +% 1;
+        self.sessions.getTcpCtrl(accepted).dst_mac = listener_ctrl.pending_peer_mac;
+        switch (session.addr_family) {
+            .ipv4 => {
+                accepted.key.remote_ip = listener_ctrl.pending_remote_ip;
+                self.sessions.bindTcpConnTuple(accepted, listener_ctrl.pending_local_ip, listener_ctrl.pending_remote_ip, listener_ctrl.pending_remote_port);
+            },
+            .ipv6 => {
+                self.sessions.getTcpCtrl(accepted).remote_ip6 = listener_ctrl.pending_remote_ip6;
+            },
         }
+        listener_ctrl.pending_valid = false;
     }
 
     return conn;

@@ -120,7 +120,10 @@ pub const SessionTable = struct {
         const tcp_slots = nextPow2AtLeast(cfg.tables.max_tcp_conn, 1);
         const udp_slots = nextPow2AtLeast(cfg.tables.max_udp_sessions, 1);
         const listener_slots = nextPow2AtLeast(cfg.tables.max_listeners, 1);
-        const table_size = nextPow2AtLeast((tcp_slots + udp_slots + listener_slots) * 2, 8);
+        const exact_entries = tcp_slots + udp_slots;
+        const exact_table_size = nextPow2AtLeast(exact_entries * 4, 64);
+        const listener_table_size = nextPow2AtLeast(listener_slots * 4, 64);
+        const table_size = @max(exact_table_size, listener_table_size);
         self.tcp_slot_count = tcp_slots;
         self.udp_slot_count = udp_slots;
 
@@ -180,8 +183,7 @@ pub const SessionTable = struct {
     }
 
     pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
-        _ = family;
-        const key = types.PcbKey{ .proto = .tcp, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (opt_hash) |h| {
             if (self.tcp.findByHash(key, h & self.tcp.mask)) |s| return s;
         }
@@ -193,16 +195,23 @@ pub const SessionTable = struct {
     }
 
     pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
-        _ = family;
-        const key = types.PcbKey{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
+        if (family == .ipv6) {
+            for (self.tcp.hot) |*session| {
+                if (!session.in_use) continue;
+                if (session.addr_family != .ipv6) continue;
+                if (session.key.local_port == local_port) return session;
+            }
+            return null;
+        }
+        const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         return self.tcp.find(key, self.hash_seed);
     }
 
     pub fn findTcpWildcardConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
-        _ = family;
         for (self.tcp.hot) |*session| {
             if (!session.in_use) continue;
             if (session.state == .listening) continue;
+            if (session.addr_family != family) continue;
             if (session.key.local_port != local_port) continue;
             if (session.key.remote_port == 0) return session;
         }
@@ -214,8 +223,8 @@ pub const SessionTable = struct {
     }
 
     pub fn findUdpByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
-        _ = family;
-        const key = types.PcbKey{ .proto = .udp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
+        if (family == .ipv6) return self.findUdpByLocalPort6(local_port);
+        const key = types.PcbKey{ .proto = .udp, .family = family, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         return self.udp.find(key, self.hash_seed);
     }
 
@@ -224,10 +233,39 @@ pub const SessionTable = struct {
     }
 
     pub fn findUdpByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
-        _ = family;
-        const key = types.PcbKey{ .proto = .udp, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        const key = types.PcbKey{ .proto = .udp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (self.udp.find(key, self.hash_seed)) |s| return s;
-        return self.findUdpByLocalPortFamily(local_port, .ipv4);
+        return self.findUdpByLocalPortFamily(local_port, family);
+    }
+
+    pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
+        for (self.tcp.hot) |*session| {
+            if (!session.in_use) continue;
+            if (session.addr_family != .ipv6) continue;
+            if (session.key.local_port != local_port) continue;
+            if (session.key.remote_port != remote_port) continue;
+            if (std.mem.eql(u8, &self.getTcpCtrlConst(session).remote_ip6, &remote_ip6)) return session;
+        }
+        return null;
+    }
+
+    pub fn findTcpListenerByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*TcpSessionEntry {
+        for (self.tcp.hot) |*session| {
+            if (!session.in_use) continue;
+            if (session.addr_family != .ipv6) continue;
+            if (session.state != .listening) continue;
+            if (session.key.local_port == local_port) return session;
+        }
+        return null;
+    }
+
+    pub fn findUdpByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
+        for (self.udp.hot) |*session| {
+            if (!session.in_use) continue;
+            if (session.addr_family != .ipv6) continue;
+            if (session.key.local_port == local_port) return session;
+        }
+        return null;
     }
 
     pub fn getByConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*TcpSessionEntry {
@@ -268,7 +306,7 @@ pub const SessionTable = struct {
         const idx = try self.udp.alloc();
         const s = &self.udp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1 + self.udpSlotBase()));
-        s.key = .{ .proto = .udp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
+        s.key = .{ .proto = .udp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
@@ -282,13 +320,18 @@ pub const SessionTable = struct {
     }
 
     pub fn createUdpHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
-        return self.createUdpHandle(local_port);
+        const conn = try self.createUdpHandle(local_port);
+        if (self.getByUdpConnHandle(conn)) |s| {
+            s.addr_family = .ipv6;
+            s.key.family = .ipv6;
+        }
+        return conn;
     }
 
     pub fn createTcpListenerHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ListenerHandle {
         const idx = try self.tcp.alloc();
         const s = &self.tcp.hot[idx];
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
+        s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.state = .listening;
         s.tcp_state = .listen;
         s.listener_generation = @as(u16, @intCast(self.next_listener_generation & 0xFFFF));
@@ -304,14 +347,19 @@ pub const SessionTable = struct {
     }
 
     pub fn createTcpListenerHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ListenerHandle {
-        return self.createTcpListenerHandle(local_port);
+        const listener = try self.createTcpListenerHandle(local_port);
+        if (self.getByListenerHandle(listener)) |s| {
+            s.addr_family = .ipv6;
+            s.key.family = .ipv6;
+        }
+        return listener;
     }
 
     pub fn createAcceptedTcpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const idx = try self.tcp.alloc();
         const s = &self.tcp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1));
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
+        s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.state = .syn_received;
         s.tcp_state = .syn_received;
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
@@ -330,7 +378,10 @@ pub const SessionTable = struct {
 
     pub fn createAcceptedTcpHandleV6(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const conn = try self.createAcceptedTcpHandle(local_port);
-        if (self.getByConnHandle(conn)) |s| s.addr_family = .ipv6;
+        if (self.getByConnHandle(conn)) |s| {
+            s.addr_family = .ipv6;
+            s.key.family = .ipv6;
+        }
         return conn;
     }
 
@@ -342,7 +393,7 @@ pub const SessionTable = struct {
         const idx = try self.tcp.alloc();
         const s = &self.tcp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1));
-        s.key = .{ .proto = .tcp, .local_ip = 0, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         s.addr_family = .ipv4;
         s.state = .syn_sent;
         s.tcp_state = .syn_sent;
@@ -362,6 +413,16 @@ pub const SessionTable = struct {
         tcp_ctrl.rcv_wnd = 65535;
 
         return s.connHandle();
+    }
+
+    pub fn connectTcpHandleV6(self: *SessionTable, remote_ip: core.Ipv6Addr, remote_port: core.Port) core.Error!types.ConnHandle {
+        const conn = try self.connectTcpHandle(0, remote_port);
+        if (self.getByConnHandle(conn)) |s| {
+            s.addr_family = .ipv6;
+            s.key.family = .ipv6;
+            self.getTcpCtrl(s).remote_ip6 = remote_ip;
+        }
+        return conn;
     }
 
     pub fn setLookupStatsEnabled(self: *SessionTable, enabled: bool) void {

@@ -83,7 +83,10 @@ pub fn handleUdp(
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
     };
-    const matched = ctx.sessions.findUdpByLocalPortFamily(udp.hdr.dst_port, family);
+    const matched = if (family == .ipv6)
+        ctx.sessions.findUdpByLocalPort6(udp.hdr.dst_port)
+    else
+        ctx.sessions.findUdpByLocalPortFamily(udp.hdr.dst_port, family);
     return UdpMatchResult{
         .matched_conn = if (matched) |session| session.connHandle() else null,
         .payload_len = udp.payload_len,
@@ -135,7 +138,11 @@ pub fn handleTcpParsed(
     }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
-        if (ctx.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, family)) |listener_session| {
+        const listener_session = if (family == .ipv6)
+            ctx.sessions.findTcpListenerByLocalPort6(tcp.hdr.dst_port)
+        else
+            ctx.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, family);
+        if (listener_session) |listener| {
             ctx.tx_meta.* = .{
                 .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
                 .payload_len = 0,
@@ -148,7 +155,7 @@ pub fn handleTcpParsed(
             return TcpMatchResult{
                 .event_type = .accept_ready,
                 .matched_conn = null,
-                .matched_listener = listener_session.listenerHandle(),
+                .matched_listener = listener.listenerHandle(),
                 .payload_len = tcp.payload_len,
             };
         }

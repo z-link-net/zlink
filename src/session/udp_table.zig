@@ -13,7 +13,7 @@ pub const UdpSessionEntry = struct {
     next_pending: u32 = common.INVALID_IDX,
     next: u32 = common.INVALID_IDX,
     next_listener: u32 = common.INVALID_IDX,
-    key: types.PcbKey = .{ .proto = .udp, .local_ip = 0, .local_port = 0, .remote_ip = 0, .remote_port = 0 },
+    key: types.PcbKey = .{ .proto = .udp, .family = .ipv4, .local_ip = 0, .local_port = 0, .remote_ip = 0, .remote_port = 0 },
     addr_family: types.AddressFamily = .ipv4,
     state: common.SessionState = .closed,
     flags: u8 = 0,
@@ -27,6 +27,7 @@ pub const UdpSessionEntry = struct {
 pub const UdpSession = struct {
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     remote_ip: u32 = 0,
+    remote_ip6: [16]u8 = [_]u8{0} ** 16,
     remote_port: u16 = 0,
     tx_template: [42]u8 = [_]u8{0} ** 42,
     tx_template_valid: bool = false,

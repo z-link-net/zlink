@@ -77,6 +77,8 @@ pub const AddressFamily = enum(u8) {
 pub const PcbKey = struct {
     /// 协议类型
     proto: core.Proto,
+    /// 地址族
+    family: AddressFamily = .ipv4,
     /// 本地IP地址
     local_ip: core.Ipv4Addr,
     /// 本地端口
@@ -221,6 +223,10 @@ pub const Stats = struct {
     pool_available_2048: u32 = 0,
     pool_available_512: u32 = 0,
     pool_available_256: u32 = 0,
+    tcp_flow_cache_hits: u64 = 0,
+    tcp_flow_cache_misses: u64 = 0,
+    udp_flow_cache_hits: u64 = 0,
+    udp_flow_cache_misses: u64 = 0,
 };
 
 /// TCP连接状态
@@ -346,6 +352,7 @@ pub fn hashKey(key: PcbKey) u32 {
 /// Compare two session keys for equality
 pub fn keyEqual(a: PcbKey, b: PcbKey) bool {
     return a.proto == b.proto and
+        a.family == b.family and
         a.local_ip == b.local_ip and
         a.local_port == b.local_port and
         a.remote_ip == b.remote_ip and
@@ -357,6 +364,7 @@ test "session key hash" {
 
     const key1 = PcbKey{
         .proto = .tcp,
+        .family = .ipv4,
         .local_ip = 0xC0A80101,
         .local_port = 80,
         .remote_ip = 0xC0A80102,
@@ -365,6 +373,7 @@ test "session key hash" {
 
     const key2 = PcbKey{
         .proto = .tcp,
+        .family = .ipv4,
         .local_ip = 0xC0A80101,
         .local_port = 80,
         .remote_ip = 0xC0A80102,
@@ -373,6 +382,16 @@ test "session key hash" {
 
     const key3 = PcbKey{
         .proto = .udp,
+        .family = .ipv4,
+        .local_ip = 0xC0A80101,
+        .local_port = 80,
+        .remote_ip = 0xC0A80102,
+        .remote_port = 12345,
+    };
+
+    const key4 = PcbKey{
+        .proto = .tcp,
+        .family = .ipv6,
         .local_ip = 0xC0A80101,
         .local_port = 80,
         .remote_ip = 0xC0A80102,
@@ -381,5 +400,6 @@ test "session key hash" {
 
     try testing.expect(keyEqual(key1, key2));
     try testing.expect(!keyEqual(key1, key3));
+    try testing.expect(!keyEqual(key1, key4));
     try testing.expectEqual(hashKey(key1), hashKey(key2));
 }

@@ -784,6 +784,8 @@ pub fn handleTcpRx(
     buf: *buffer_mod.PacketBuf,
     meta: ?TcpParsedMeta,
     provided_session: ?*session_table_mod.Session,
+    src_ip6: ?types.Ipv6Addr,
+    dst_ip6: ?types.Ipv6Addr,
 ) types.Error!void {
     const debug_mode = self.cfg.debug_mode;
     const packet_headroom = helpers.packetHeadroom(self.cfg);
@@ -794,6 +796,7 @@ pub fn handleTcpRx(
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
     };
+    _ = dst_ip6;
 
     var tcp: tcp_mod.TcpView = undefined;
     var fast_session: ?*session_table_mod.Session = provided_session;
@@ -862,6 +865,11 @@ pub fn handleTcpRx(
                     }
                     break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
                 }
+                if (src_ip6) |v6| {
+                    if (self.sessions.findTcpConnByTuple6(tcp.hdr.dst_port, v6, tcp.hdr.src_port)) |s| {
+                        break :blk s;
+                    }
+                }
                 break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
             };
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
@@ -892,15 +900,28 @@ pub fn handleTcpRx(
     const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
 
     var matched_conn = result.matched_conn;
-    if (matched_conn == null and family == .ipv4) {
+    if (matched_conn == null) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
         const flow_hash = if (meta) |m| m.flow_hash else null;
-        if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
-            matched_conn = session.connHandle();
-        } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
-            matched_conn = session.connHandle();
-        } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
-            matched_conn = session.connHandle();
+        if (family == .ipv4) {
+            if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
+                matched_conn = session.connHandle();
+            } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                matched_conn = session.connHandle();
+            } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                matched_conn = session.connHandle();
+            }
+        } else {
+            if (src_ip6) |v6| {
+                if (self.sessions.findTcpConnByTuple6(tcp.hdr.dst_port, v6, tcp.hdr.src_port)) |session| {
+                    matched_conn = session.connHandle();
+                }
+            }
+            if (matched_conn == null) {
+                if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                    matched_conn = session.connHandle();
+                }
+            }
         }
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
     }
@@ -911,6 +932,7 @@ pub fn handleTcpRx(
                 const listener_ctrl = self.sessions.getTcpCtrl(listener_session);
                 listener_ctrl.pending_local_ip = dst_ip;
                 listener_ctrl.pending_remote_ip = src_ip;
+                if (src_ip6) |v6| listener_ctrl.pending_remote_ip6 = v6;
                 listener_ctrl.pending_remote_port = tcp.hdr.src_port;
                 listener_ctrl.pending_rcv_nxt = tcp.seq_num;
                 listener_ctrl.pending_peer_mac = peer_mac;

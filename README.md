@@ -138,6 +138,7 @@ src/
 - `writeNextTx()` 是兼容性序列化接口，适合测试和简单集成；复杂发送路径应优先直接消费引擎待发送缓冲。
 - TCP ACK 发送策略仍在持续收敛，Delayed ACK 与拥塞控制联动尚未完全定型。
 - IPv6 会话查找当前仍以本地端口回退路径为主，双栈索引语义尚未完全收敛。
+- 性能基线应优先使用 direct benchmark（`bench-tcp-direct` / `bench-udp-direct`）；`zig test` benchmark 更适合作为兼容回归参考。
 
 ## API 稳定性
 

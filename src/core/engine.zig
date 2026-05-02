@@ -371,22 +371,23 @@ pub const Engine = struct {
         return engine;
     }
 
-    pub fn initWithFullInto(out: *Engine, allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!void {
-        try config_mod.validate(&cfg);
-        var sessions = try session_table_mod.SessionTable.initWithPlatform(allocator, cfg, platform);
-        errdefer sessions.deinit();
-        sessions.setLookupStatsEnabled(cfg.debug_mode);
+    const InitRuntimeState = struct {
+        conn_rx_queues: []deliver_mod.ConnRxQueue,
+        rx_rings: []?*spsc_ring_mod.SpscRing,
+        rx_ring_storage: []spsc_ring_mod.SpscRing,
+        partial_rx: []PartialRxState,
+        recv_ready_event_idx: []u32,
+        send_ready_event_idx: []u32,
+        tcp_rx_flow_cache: TcpRxFlowCache,
+        udp_rx_flow_cache: UdpRxFlowCache,
+    };
 
-        var timer = try Timer.initWithCapacity(allocator, cfg.tables.timer_capacity);
-        errdefer timer.deinit();
-
+    fn allocRuntimeState(allocator: std.mem.Allocator, cfg: Config, sessions: *session_table_mod.SessionTable) types.Error!InitRuntimeState {
         const handle_slots = sessions.totalHandleSlots();
 
         const conn_rx_queues = allocator.alloc(deliver_mod.ConnRxQueue, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_rx_queues);
-        for (conn_rx_queues) |*queue| {
-            queue.* = deliver_mod.ConnRxQueue.init();
-        }
+        for (conn_rx_queues) |*queue| queue.* = deliver_mod.ConnRxQueue.init();
 
         const rx_rings = allocator.alloc(?*spsc_ring_mod.SpscRing, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(rx_rings);
@@ -412,12 +413,96 @@ pub const Engine = struct {
         var udp_rx_flow_cache = try UdpRxFlowCache.init(allocator, if (cfg.tables.enable_rx_flow_cache) cfg.tables.max_udp_sessions else 0, handle_slots);
         errdefer udp_rx_flow_cache.deinit();
 
-        // 预触所有大型分配的内存页，将 page fault 从热路径移到初始化阶段
-        prefaultSlice(std.mem.sliceAsBytes(rx_rings));
-        prefaultSlice(std.mem.sliceAsBytes(partial_rx));
-        prefaultSlice(std.mem.sliceAsBytes(rx_ring_storage));
-        prefaultSlice(std.mem.sliceAsBytes(recv_ready_event_idx));
-        prefaultSlice(std.mem.sliceAsBytes(send_ready_event_idx));
+        return .{
+            .conn_rx_queues = conn_rx_queues,
+            .rx_rings = rx_rings,
+            .rx_ring_storage = rx_ring_storage,
+            .partial_rx = partial_rx,
+            .recv_ready_event_idx = recv_ready_event_idx,
+            .send_ready_event_idx = send_ready_event_idx,
+            .tcp_rx_flow_cache = tcp_rx_flow_cache,
+            .udp_rx_flow_cache = udp_rx_flow_cache,
+        };
+    }
+
+    fn prefaultRuntimeState(state: *const InitRuntimeState) void {
+        prefaultSlice(std.mem.sliceAsBytes(state.rx_rings));
+        prefaultSlice(std.mem.sliceAsBytes(state.partial_rx));
+        prefaultSlice(std.mem.sliceAsBytes(state.rx_ring_storage));
+        prefaultSlice(std.mem.sliceAsBytes(state.recv_ready_event_idx));
+        prefaultSlice(std.mem.sliceAsBytes(state.send_ready_event_idx));
+    }
+
+    fn populateEngine(
+        out: *Engine,
+        allocator: std.mem.Allocator,
+        cfg: Config,
+        platform: traits_mod.Platform,
+        sessions: session_table_mod.SessionTable,
+        routes: *route_mod.RouteTable,
+        arp_cache: arp_mod.ArpCache,
+        timer: Timer,
+        cc: traits_mod.CongestionControl,
+        runtime_state: InitRuntimeState,
+        tx_ring: spsc_ring_mod.SpscRing,
+        pool: pool_mod.Pool,
+        syn_cookie_key: [16]u8,
+    ) void {
+        out.allocator = allocator;
+        out.cfg = cfg;
+        out.platform = platform;
+        out.sessions = sessions;
+        out.routes = routes;
+        out.arp_cache = arp_cache;
+        out.timer = timer;
+        out.cc = cc;
+        out.conn_rx_queues = runtime_state.conn_rx_queues;
+        out.rx_rings = runtime_state.rx_rings;
+        out.partial_rx = runtime_state.partial_rx;
+        out.stats = .{};
+        out.perf_probe = .{};
+        out.tcp_rx_flow_cache = runtime_state.tcp_rx_flow_cache;
+        out.udp_rx_flow_cache = runtime_state.udp_rx_flow_cache;
+        out.reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator);
+        out.pending_events = undefined;
+        out.pending_event_head = 0;
+        out.pending_event_count = 0;
+        out.recv_ready_event_idx = runtime_state.recv_ready_event_idx;
+        out.send_ready_event_idx = runtime_state.send_ready_event_idx;
+        out.pending_tx = null;
+        out.pending_tx_data = undefined;
+        out.tx_ring = tx_ring;
+        out.tx_buf_cache = undefined;
+        out.tx_buf_cache_count = 0;
+        out.pool = pool;
+        out.deadline = null;
+        out.last_now_ns = 0;
+        out.syn_cookie_key = syn_cookie_key;
+        out.gc_udp_index = 0;
+        out.rx_ring_storage = runtime_state.rx_ring_storage;
+    }
+
+    fn deinitCachesAndPool(self: *Engine) void {
+        self.tcp_rx_flow_cache.deinit();
+        self.udp_rx_flow_cache.deinit();
+        if (self.tx_buf_cache_count > 0) {
+            self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
+            self.tx_buf_cache_count = 0;
+        }
+        self.pool.deinit();
+    }
+
+    pub fn initWithFullInto(out: *Engine, allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!void {
+        try config_mod.validate(&cfg);
+        var sessions = try session_table_mod.SessionTable.initWithPlatform(allocator, cfg, platform);
+        errdefer sessions.deinit();
+        sessions.setLookupStatsEnabled(cfg.debug_mode);
+
+        var timer = try Timer.initWithCapacity(allocator, cfg.tables.timer_capacity);
+        errdefer timer.deinit();
+
+        const runtime_state = try allocRuntimeState(allocator, cfg, &sessions);
+        prefaultRuntimeState(&runtime_state);
 
         var tx_ring = try spsc_ring_mod.SpscRing.initWithOpt(allocator, ringCapacity(cfg), !cfg.single_threaded);
         errdefer tx_ring.deinit(allocator);
@@ -436,38 +521,7 @@ pub const Engine = struct {
             platform.random(platform.ctx, &syn_cookie_key);
         }
 
-        out.allocator = allocator;
-        out.cfg = cfg;
-        out.platform = platform;
-        out.sessions = sessions;
-        out.routes = routes;
-        out.arp_cache = arp_cache;
-        out.timer = timer;
-        out.cc = cc;
-        out.conn_rx_queues = conn_rx_queues;
-        out.rx_rings = rx_rings;
-        out.partial_rx = partial_rx;
-        out.stats = .{};
-        out.perf_probe = .{};
-        out.tcp_rx_flow_cache = tcp_rx_flow_cache;
-        out.udp_rx_flow_cache = udp_rx_flow_cache;
-        out.reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator);
-        out.pending_events = undefined;
-        out.pending_event_head = 0;
-        out.pending_event_count = 0;
-        out.recv_ready_event_idx = recv_ready_event_idx;
-        out.send_ready_event_idx = send_ready_event_idx;
-        out.pending_tx = null;
-        out.pending_tx_data = undefined;
-        out.tx_ring = tx_ring;
-        out.tx_buf_cache = undefined;
-        out.tx_buf_cache_count = 0;
-        out.pool = pool;
-        out.deadline = null;
-        out.last_now_ns = 0;
-        out.syn_cookie_key = syn_cookie_key;
-        out.gc_udp_index = 0;
-        out.rx_ring_storage = rx_ring_storage;
+        populateEngine(out, allocator, cfg, platform, sessions, routes, arp_cache, timer, cc, runtime_state, tx_ring, pool, syn_cookie_key);
     }
 
     /// 释放协议引擎资源
@@ -475,13 +529,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.reassembly.deinit(&self.pool);
         session_api.deinitEngine(self);
-        self.tcp_rx_flow_cache.deinit();
-        self.udp_rx_flow_cache.deinit();
-        if (self.tx_buf_cache_count > 0) {
-            self.pool.freeBatch(self.tx_buf_cache[0..self.tx_buf_cache_count]);
-            self.tx_buf_cache_count = 0;
-        }
-        self.pool.deinit();
+        deinitCachesAndPool(self);
     }
 
     pub fn resetPerfProbe(self: *Engine) void {
@@ -631,8 +679,10 @@ pub const Engine = struct {
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
                             if (self.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
+                                self.stats.tcp_flow_cache_hits += 1;
                                 tcp_ptrs[i] = self.sessions.getByConnHandle(cached_conn);
                             } else {
+                                self.stats.tcp_flow_cache_misses += 1;
                                 tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
                             }
                         }
@@ -660,10 +710,13 @@ pub const Engine = struct {
                             },
                             .peer_mac = [_]u8{0} ** 6,
                         };
-                        udp_ptrs[i] = if (self.udp_rx_flow_cache.lookup(dst_ip, dst_port, src_ip, src_port)) |cached_conn|
-                            self.sessions.getByUdpConnHandle(cached_conn)
-                        else
-                            self.sessions.findUdpByTupleFamily(dst_ip, dst_port, src_ip, src_port, .ipv4);
+                        udp_ptrs[i] = if (self.udp_rx_flow_cache.lookup(dst_ip, dst_port, src_ip, src_port)) |cached_conn| blk: {
+                            self.stats.udp_flow_cache_hits += 1;
+                            break :blk self.sessions.getByUdpConnHandle(cached_conn);
+                        } else blk: {
+                            self.stats.udp_flow_cache_misses += 1;
+                            break :blk self.sessions.findUdpByTupleFamily(dst_ip, dst_port, src_ip, src_port, .ipv4);
+                        };
                     }
                 }
             }
@@ -730,7 +783,7 @@ pub const Engine = struct {
                     }
                 } else {
                     const m = &metas[j];
-                    tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j]) catch |err| {
+                    tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j], null, null) catch |err| {
                         self.pool.free(pkt);
                         return err;
                     };
@@ -879,7 +932,7 @@ pub const Engine = struct {
         if (l2_buf.data_len >= 64) {
             if (FastParser.parseTcpIpv4AVX512(data_ptr)) |res| {
                 const l3_t0 = self.probeNow(debug_mode);
-                tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null) catch |err| {
+                tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null, null, null) catch |err| {
                     self.pool.free(l2_buf);
                     return err;
                 };
@@ -935,7 +988,7 @@ pub const Engine = struct {
                                 .flow_hash = flow_hash,
                             };
 
-                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, null) catch |err| {
+                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, null, null, null) catch |err| {
                                 self.pool.free(l2_buf);
                                 return err;
                             };
@@ -1006,7 +1059,7 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = self.probeNow(debug_mode);
                         defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null, null) catch |err| {
+                        self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null, null, null, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
                             return err;
@@ -1047,7 +1100,7 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = self.probeNow(debug_mode);
                         defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
-                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null) catch |err| {
+                        self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null, ip6.hdr.src, ip6.hdr.dst) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
                             return err;
@@ -1580,8 +1633,8 @@ pub const Engine = struct {
         }
     }
 
-    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf, meta: ?tcp_impl.TcpParsedMeta, session: ?*session_table_mod.TcpSessionEntry) types.Error!void {
-        return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf, meta, session);
+    fn handleTcpRx(self: *Engine, l3_proto: EventL3Proto, src_ip: u32, dst_ip: u32, peer_mac: types.MacAddr, buf: *buffer_mod.PacketBuf, meta: ?tcp_impl.TcpParsedMeta, session: ?*session_table_mod.TcpSessionEntry, src_ip6: ?types.Ipv6Addr, dst_ip6: ?types.Ipv6Addr) types.Error!void {
+        return tcp_impl.handleTcpRx(self, l3_proto, src_ip, dst_ip, peer_mac, buf, meta, session, src_ip6, dst_ip6);
     }
 
     fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr, peer_mac: types.MacAddr) types.Error!void {

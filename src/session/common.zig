@@ -116,8 +116,18 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         }
 
         pub inline fn hashKey(self: *const Self, key: types.PcbKey, seed: [16]u8) u32 {
+            const family_bits: u64 = switch (key.family) {
+                .ipv4 => 0,
+                .ipv6 => 1,
+            };
+            const proto_bits: u64 = switch (key.proto) {
+                .tcp => 1,
+                .udp => 2,
+                .icmp => 3,
+                else => 0,
+            };
             const lo: u64 = (@as(u64, key.local_ip) << 32) | key.remote_ip;
-            const hi: u64 = (@as(u64, key.local_port) << 48) | (@as(u64, key.remote_port) << 32);
+            const hi: u64 = (@as(u64, key.local_port) << 48) | (@as(u64, key.remote_port) << 32) | (family_bits << 8) | proto_bits;
             const s: u64 = @as(u64, seed[0]) | (@as(u64, seed[1]) << 8) |
                 (@as(u64, seed[2]) << 16) | (@as(u64, seed[3]) << 24) |
                 (@as(u64, seed[4]) << 32) | (@as(u64, seed[5]) << 40) |

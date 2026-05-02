@@ -103,89 +103,33 @@ TIME_WAIT      2MSL timeout            删除 TCB                CLOSED
 
 ### 代码实现
 
+当前权威 TCP 状态机入口位于 `src/l4/tcp/tcp_state.zig`，推荐统一通过 `transition(state, input)` 驱动状态迁移；旧的 `state.zig` 仅应视为兼容辅助层，不再作为新的语义来源。
+
 ```zig
-pub const TcpState = enum(u8) {
-    closed = 0,
-    listen = 1,
-    syn_sent = 2,
-    syn_received = 3,
-    established = 4,
-    fin_wait_1 = 5,
-    fin_wait_2 = 6,
-    close_wait = 7,
-    last_ack = 8,
-    time_wait = 9,
+pub const Input = struct {
+    flags: u8 = 0,
+    active_open: bool = false,
+    passive_open: bool = false,
+    close_requested: bool = false,
+    timeout: bool = false,
 };
 
-pub fn handleTcpEvent(conn: *TcpConn, event: TcpEvent) void {
-    switch (conn.state) {
-        .closed => {
-            if (event == .passive_open) {
-                conn.state = .listen;
-            } else if (event == .active_open) {
-                conn.sendSyn();
-                conn.state = .syn_sent;
-            }
-        },
-        .listen => {
-            if (event == .recv_syn) {
-                conn.sendSynAck();
-                conn.state = .syn_received;
-            }
-        },
-        .syn_sent => {
-            if (event == .recv_syn_ack) {
-                conn.sendAck();
-                conn.state = .established;
-            }
-        },
-        .syn_received => {
-            if (event == .recv_ack) {
-                conn.state = .established;
-            }
-        },
-        .established => {
-            if (event == .close) {
-                conn.sendFin();
-                conn.state = .fin_wait_1;
-            } else if (event == .recv_fin) {
-                conn.sendAck();
-                conn.state = .close_wait;
-            }
-        },
-        .fin_wait_1 => {
-            if (event == .recv_ack) {
-                conn.state = .fin_wait_2;
-            } else if (event == .recv_fin_ack) {
-                conn.sendAck();
-                conn.state = .time_wait;
-            }
-        },
-        .fin_wait_2 => {
-            if (event == .recv_fin) {
-                conn.sendAck();
-                conn.state = .time_wait;
-            }
-        },
-        .close_wait => {
-            if (event == .close) {
-                conn.sendFin();
-                conn.state = .last_ack;
-            }
-        },
-        .last_ack => {
-            if (event == .recv_ack) {
-                conn.state = .closed;
-            }
-        },
-        .time_wait => {
-            if (event == .timeout_2msl) {
-                conn.state = .closed;
-            }
-        },
-    }
+pub fn transition(state: TcpState, input: Input) StateTransition {
+    // ...统一入口...
 }
 ```
+
+`StateTransition` 统一描述：
+
+- `new_state`
+- `send_syn`
+- `send_syn_ack`
+- `send_ack`
+- `send_fin`
+- `send_rst`
+- `notify_established`
+- `notify_closed`
+- `notify_error`
 
 ## UDP 会话状态
 

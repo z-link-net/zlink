@@ -66,7 +66,7 @@ pub const timer = @import("timer/timer.zig");
 /// Session types
 /// ═══════════════════════════════════════════════════════════
 pub const session_types = @import("session/types.zig");
-pub const TcpState = @import("l4/tcp/state.zig").State;
+pub const TcpState = session_types.TcpState;
 
 /// ═══════════════════════════════════════════════════════════
 /// 验证模块 (STABLE)

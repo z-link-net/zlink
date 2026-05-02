@@ -9,6 +9,7 @@ const std = @import("std");
 const core = @import("../../core/types.zig");
 const session = @import("../../session/types.zig");
 const tcp_mod = @import("tcp.zig");
+const tcp_state_mod = @import("tcp_state.zig");
 
 /// TCP连接状态
 /// TCP connection states
@@ -92,204 +93,34 @@ pub const Tcb = struct {
 /// 处理状态转换
 /// Handle state transition
 pub fn transition(tcb: *Tcb, event: Event) TransitionResult {
-    var result = TransitionResult{
-        .new_state = tcb.state,
-        .send_response = false,
-        .response_flags = 0,
-        .notify_app = false,
-        .err = null,
+    const input = switch (event) {
+        .open => tcp_state_mod.Input{ .passive_open = true },
+        .close => tcp_state_mod.Input{ .close_requested = true },
+        .syn => tcp_state_mod.Input{ .flags = tcp_mod.TCP_FLAG_SYN },
+        .syn_ack => tcp_state_mod.Input{ .flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK },
+        .ack => tcp_state_mod.Input{ .flags = tcp_mod.TCP_FLAG_ACK },
+        .fin => tcp_state_mod.Input{ .flags = tcp_mod.TCP_FLAG_FIN },
+        .fin_ack => tcp_state_mod.Input{ .flags = tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK },
+        .rst => tcp_state_mod.Input{ .flags = tcp_mod.TCP_FLAG_RST },
+        .timeout => tcp_state_mod.Input{ .timeout = true },
+        .send => tcp_state_mod.Input{},
     };
 
-    switch (tcb.state) {
-        .closed => {
-            switch (event) {
-                .open => {
-                    tcb.state = .listen;
-                    result.new_state = .listen;
-                },
-                .syn => {
-                    tcb.state = .syn_received;
-                    result.new_state = .syn_received;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .listen => {
-            switch (event) {
-                .close => {
-                    tcb.state = .closed;
-                    result.new_state = .closed;
-                },
-                .syn => {
-                    tcb.state = .syn_received;
-                    result.new_state = .syn_received;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .syn_sent => {
-            switch (event) {
-                .close => {
-                    tcb.state = .closed;
-                    result.new_state = .closed;
-                },
-                .syn_ack => {
-                    tcb.state = .established;
-                    result.new_state = .established;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                    result.notify_app = true;
-                },
-                .rst => {
-                    tcb.state = .closed;
-                    result.new_state = .closed;
-                    result.notify_app = true;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .syn_received => {
-            switch (event) {
-                .ack => {
-                    tcb.state = .established;
-                    result.new_state = .established;
-                    result.notify_app = true;
-                },
-                .rst => {
-                    tcb.state = .closed;
-                    result.new_state = .closed;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .established => {
-            switch (event) {
-                .close => {
-                    tcb.state = .fin_wait_1;
-                    result.new_state = .fin_wait_1;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK;
-                },
-                .fin => {
-                    tcb.state = .close_wait;
-                    result.new_state = .close_wait;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                    result.notify_app = true;
-                },
-                .fin_ack => {
-                    tcb.state = .close_wait;
-                    result.new_state = .close_wait;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                    result.notify_app = true;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .fin_wait_1 => {
-            switch (event) {
-                .ack => {
-                    tcb.state = .fin_wait_2;
-                    result.new_state = .fin_wait_2;
-                },
-                .fin => {
-                    tcb.state = .time_wait;
-                    result.new_state = .time_wait;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                },
-                .fin_ack => {
-                    tcb.state = .time_wait;
-                    result.new_state = .time_wait;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .fin_wait_2 => {
-            switch (event) {
-                .fin => {
-                    tcb.state = .time_wait;
-                    result.new_state = .time_wait;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .close_wait => {
-            switch (event) {
-                .close => {
-                    tcb.state = .last_ack;
-                    result.new_state = .last_ack;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .closing => {
-            switch (event) {
-                .ack => {
-                    tcb.state = .time_wait;
-                    result.new_state = .time_wait;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .last_ack => {
-            switch (event) {
-                .ack => {
-                    tcb.state = .closed;
-                    result.new_state = .closed;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-        .time_wait => {
-            switch (event) {
-                .timeout => {
-                    tcb.state = .closed;
-                    result.new_state = .closed;
-                },
-                .fin => {
-                    tcb.state = .time_wait;
-                    result.new_state = .time_wait;
-                    result.send_response = true;
-                    result.response_flags = tcp_mod.TCP_FLAG_ACK;
-                },
-                else => {
-                    result.err = core.Error.Invalid;
-                },
-            }
-        },
-    }
+    const new_semantics = tcp_state_mod.transition(tcb.state, input);
+
+    var result = TransitionResult{
+        .new_state = new_semantics.new_state,
+        .send_response = new_semantics.send_syn or new_semantics.send_syn_ack or new_semantics.send_ack or new_semantics.send_fin or new_semantics.send_rst,
+        .response_flags = 0,
+        .notify_app = new_semantics.notify_established or new_semantics.notify_closed,
+        .err = if (new_semantics.notify_error) core.Error.Invalid else null,
+    };
+
+    if (new_semantics.send_syn) result.response_flags |= tcp_mod.TCP_FLAG_SYN;
+    if (new_semantics.send_syn_ack) result.response_flags |= tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK;
+    if (new_semantics.send_ack) result.response_flags |= tcp_mod.TCP_FLAG_ACK;
+    if (new_semantics.send_fin) result.response_flags |= tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK;
+    if (new_semantics.send_rst) result.response_flags |= tcp_mod.TCP_FLAG_RST;
 
     if (result.new_state != tcb.state) {
         tcb.state = result.new_state;
@@ -376,6 +207,23 @@ test "tcp state transition" {
     result = transition(&tcb, .ack);
     try testing.expectEqual(State.established, result.new_state);
     try testing.expect(result.notify_app);
+}
+
+test "tcp state compatibility layer keeps listen close and time_wait timeout semantics" {
+    const testing = std.testing;
+
+    var tcb = initTcb(1, 80, 1000);
+    _ = transition(&tcb, .open);
+    try testing.expectEqual(State.listen, tcb.state);
+
+    var result = transition(&tcb, .close);
+    try testing.expectEqual(State.closed, result.new_state);
+    try testing.expectEqual(State.closed, tcb.state);
+
+    tcb.state = .time_wait;
+    result = transition(&tcb, .timeout);
+    try testing.expectEqual(State.closed, result.new_state);
+    try testing.expectEqual(State.closed, tcb.state);
 }
 
 test "tcp state helpers" {

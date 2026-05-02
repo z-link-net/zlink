@@ -17,6 +17,7 @@ const icmpv6_mod = @import("../l3/icmpv6.zig");
 const udp_mod = @import("../l4/udp/udp.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const deliver_mod = @import("../session/deliver.zig");
+const session_types_mod = @import("../session/types.zig");
 const traits_mod = @import("traits.zig");
 
 pub const Engine = engine_mod.Engine;
@@ -434,6 +435,9 @@ test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
     try testing.expectEqual(EventType.connected, ev.typ);
     try testing.expect(ev.conn != null);
     try testing.expectEqual(conn.slot, ev.conn.?.slot);
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(session_types_mod.TcpState.established, session.tcp_state);
 }
 
 test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
@@ -529,6 +533,9 @@ test "engine ingestFrame can classify tcp fin for an existing connection" {
     try testing.expectEqual(EventType.closed, ev.typ);
     try testing.expect(ev.conn != null);
     try testing.expectEqual(conn.slot, ev.conn.?.slot);
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(session_types_mod.TcpState.close_wait, session.tcp_state);
 }
 
 test "engine ingestFrame can classify tcp rst for an existing connection" {

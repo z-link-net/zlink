@@ -22,6 +22,7 @@ const pool_mod = @import("../mem/pool.zig");
 const session_table_mod = @import("../session/table.zig");
 const session_types = @import("../session/types.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
+const tcp_state_mod = @import("../l4/tcp/tcp_state.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const ipv6_mod = @import("../l3/ipv6.zig");
 const ethernet = @import("../l2/ethernet.zig");
@@ -446,24 +447,15 @@ pub fn shouldDropForPaws(
     return false;
 }
 
-/// 推进 TCP 状态机（FIN 处理）
+/// 推进 TCP 状态机（FIN/关闭处理）
 pub fn advanceTcpStateOnFin(
     session: *session_table_mod.Session,
     tcp: tcp_mod.TcpView,
-) void {
-    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) return;
-
-    if (session.tcp_state == .established) {
-        session.tcp_state = .close_wait;
-    } else if (session.tcp_state == .fin_wait_1) {
-        if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
-            session.tcp_state = .time_wait;
-        } else {
-            session.tcp_state = .closing;
-        }
-    } else if (session.tcp_state == .fin_wait_2) {
-        session.tcp_state = .time_wait;
-    }
+) tcp_state_mod.StateTransition {
+    const input = tcp_state_mod.Input{ .flags = tcp.flags };
+    const transition = tcp_state_mod.transition(session.tcp_state, input);
+    session.tcp_state = transition.new_state;
+    return transition;
 }
 
 pub fn enqueueTcpControlPacket(
@@ -679,18 +671,24 @@ fn processMatchedSession(
 
     if (session.tcp_state == .syn_sent) {
         if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and has_ack) {
-            session.tcp_state = .established;
+            const transition = tcp_state_mod.transition(.syn_sent, .{ .flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK });
+            session.tcp_state = transition.new_state;
             self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num +% 1;
             self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
             self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
-            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
-            outcome.event_type = .connected;
+            if (transition.send_ack) {
+                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
+            }
+            if (transition.notify_established) {
+                outcome.event_type = .connected;
+            }
             // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
             updateFastPathMask(session, self.sessions.getTcpCtrl(session));
             buildAckTemplate(self, session, l3_proto);
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
-        session.tcp_state = .established;
+        const transition = tcp_state_mod.transition(.syn_received, .{ .flags = tcp_mod.TCP_FLAG_ACK });
+        session.tcp_state = transition.new_state;
         self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
         self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
         // Preserve pre-seeded rcv_nxt (tests and pre-accepted conn path may set it explicitly).
@@ -702,28 +700,33 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).rcv_wscale = 7;
             self.sessions.getTcpCtrl(session).wscale_ok = true;
         }
-        if (!has_payload) outcome.event_type = .connected;
+        if (!has_payload and transition.notify_established) outcome.event_type = .connected;
         // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
         updateFastPathMask(session, self.sessions.getTcpCtrl(session));
         buildAckTemplate(self, session, l3_proto);
     }
 
     if (prev_state == .fin_wait_1 and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
-        session.tcp_state = .fin_wait_2;
+        const transition = tcp_state_mod.transition(prev_state, .{ .flags = tcp_mod.TCP_FLAG_ACK });
+        session.tcp_state = transition.new_state;
         session.fast_path_mask = 0; // 非 established，使 fast path 失效
     }
 
     if (prev_state == .last_ack and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
-        self.sessions.close(session.socket_id);
-        self.pool.free(buf);
-        probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
-        outcome.free_buf = false;
-        return outcome;
+        const transition = tcp_state_mod.transition(prev_state, .{ .flags = tcp_mod.TCP_FLAG_ACK });
+        session.tcp_state = transition.new_state;
+        if (transition.notify_closed) {
+            self.sessions.close(session.socket_id);
+            self.pool.free(buf);
+            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+            outcome.free_buf = false;
+            return outcome;
+        }
     }
 
-    advanceTcpStateOnFin(session, tcp);
+    const fin_transition = advanceTcpStateOnFin(session, tcp);
 
-    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
+    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (fin_transition.send_ack or session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
         enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
     }
 

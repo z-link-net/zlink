@@ -25,6 +25,48 @@ pub const StateTransition = struct {
     notify_error: bool = false,
 };
 
+pub const Input = struct {
+    flags: u8 = 0,
+    active_open: bool = false,
+    passive_open: bool = false,
+    close_requested: bool = false,
+    timeout: bool = false,
+};
+
+pub fn transition(state: session_types.TcpState, input: Input) StateTransition {
+    if (input.timeout) {
+        return switch (state) {
+            .time_wait => .{ .new_state = .closed, .notify_closed = true },
+            else => .{ .new_state = state },
+        };
+    }
+
+    return switch (state) {
+        .closed => blk: {
+            if (input.passive_open) break :blk .{ .new_state = .listen };
+            if (input.active_open) break :blk .{ .new_state = .syn_sent, .send_syn = true };
+            break :blk .{ .new_state = state };
+        },
+        .listen => blk: {
+            if (input.active_open) break :blk .{ .new_state = .syn_sent, .send_syn = true };
+            if (input.close_requested) break :blk .{ .new_state = .closed, .notify_closed = true };
+            break :blk handleListen(state, input.flags);
+        },
+        .syn_sent => handleSynSent(state, input.flags),
+        .syn_received => handleSynReceived(state, input.flags),
+        .established => handleEstablished(state, input.flags, input.close_requested),
+        .fin_wait_1 => handleFinWait1(state, input.flags),
+        .fin_wait_2 => handleFinWait2(state, input.flags),
+        .close_wait => handleCloseWait(state, input.close_requested),
+        .closing => handleClosing(state, input.flags),
+        .last_ack => handleLastAck(state, input.flags),
+        .time_wait => if ((input.flags & tcp_mod.TCP_FLAG_FIN) != 0)
+            .{ .new_state = .time_wait, .send_ack = true }
+        else
+            .{ .new_state = .time_wait },
+    };
+}
+
 /// 处理 TCP SYN 包（服务端监听状态）
 /// Handle TCP SYN packet (server listening state)
 ///
@@ -326,6 +368,77 @@ pub fn handleLastAck(state: session_types.TcpState, flags: u8) StateTransition {
     };
 }
 
+test "tcp_state: transition passive open enters listen" {
+    const testing = std.testing;
+
+    const result = transition(.closed, .{ .passive_open = true });
+    try testing.expectEqual(session_types.TcpState.listen, result.new_state);
+}
+
+test "tcp_state: transition active open sends SYN" {
+    const testing = std.testing;
+
+    const result = transition(.closed, .{ .active_open = true });
+    try testing.expectEqual(session_types.TcpState.syn_sent, result.new_state);
+    try testing.expect(result.send_syn);
+}
+
+test "tcp_state: transition listen active open sends SYN" {
+    const testing = std.testing;
+
+    const result = transition(.listen, .{ .active_open = true });
+    try testing.expectEqual(session_types.TcpState.syn_sent, result.new_state);
+    try testing.expect(result.send_syn);
+}
+
+test "tcp_state: transition time_wait timeout closes connection" {
+    const testing = std.testing;
+
+    const result = transition(.time_wait, .{ .timeout = true });
+    try testing.expectEqual(session_types.TcpState.closed, result.new_state);
+    try testing.expect(result.notify_closed);
+}
+
+test "tcp_state: transition time_wait FIN sends ACK and stays time_wait" {
+    const testing = std.testing;
+
+    const result = transition(.time_wait, .{ .flags = tcp_mod.TCP_FLAG_FIN });
+    try testing.expectEqual(session_types.TcpState.time_wait, result.new_state);
+    try testing.expect(result.send_ack);
+}
+
+test "tcp_state: transition non-timeout leaves time_wait unchanged" {
+    const testing = std.testing;
+
+    const result = transition(.time_wait, .{});
+    try testing.expectEqual(session_types.TcpState.time_wait, result.new_state);
+    try testing.expect(!result.notify_closed);
+}
+
+test "tcp_state: transition delegates listen SYN handling" {
+    const testing = std.testing;
+
+    const result = transition(.listen, .{ .flags = tcp_mod.TCP_FLAG_SYN });
+    try testing.expectEqual(session_types.TcpState.syn_received, result.new_state);
+    try testing.expect(result.send_syn_ack);
+}
+
+test "tcp_state: syn_received receives ACK" {
+    const testing = std.testing;
+
+    const result = handleSynReceived(.syn_received, tcp_mod.TCP_FLAG_ACK);
+    try testing.expectEqual(session_types.TcpState.established, result.new_state);
+    try testing.expect(result.notify_established);
+}
+
+test "tcp_state: syn_sent receives RST" {
+    const testing = std.testing;
+
+    const result = handleSynSent(.syn_sent, tcp_mod.TCP_FLAG_RST);
+    try testing.expectEqual(session_types.TcpState.closed, result.new_state);
+    try testing.expect(result.notify_closed);
+}
+
 test "tcp_state: listen receives SYN" {
     const testing = std.testing;
 
@@ -357,4 +470,67 @@ test "tcp_state: established close requested" {
     const result = handleEstablished(.established, 0, true);
     try testing.expectEqual(session_types.TcpState.fin_wait_1, result.new_state);
     try testing.expect(result.send_fin);
+}
+
+test "tcp_state: fin_wait_1 receives ACK" {
+    const testing = std.testing;
+
+    const result = handleFinWait1(.fin_wait_1, tcp_mod.TCP_FLAG_ACK);
+    try testing.expectEqual(session_types.TcpState.fin_wait_2, result.new_state);
+}
+
+test "tcp_state: fin_wait_1 receives FIN+ACK" {
+    const testing = std.testing;
+
+    const result = handleFinWait1(.fin_wait_1, tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK);
+    try testing.expectEqual(session_types.TcpState.time_wait, result.new_state);
+    try testing.expect(result.send_ack);
+}
+
+test "tcp_state: fin_wait_2 receives FIN" {
+    const testing = std.testing;
+
+    const result = handleFinWait2(.fin_wait_2, tcp_mod.TCP_FLAG_FIN);
+    try testing.expectEqual(session_types.TcpState.time_wait, result.new_state);
+    try testing.expect(result.send_ack);
+}
+
+test "tcp_state: close_wait close requested" {
+    const testing = std.testing;
+
+    const result = handleCloseWait(.close_wait, true);
+    try testing.expectEqual(session_types.TcpState.last_ack, result.new_state);
+    try testing.expect(result.send_fin);
+}
+
+test "tcp_state: closing receives ACK" {
+    const testing = std.testing;
+
+    const result = handleClosing(.closing, tcp_mod.TCP_FLAG_ACK);
+    try testing.expectEqual(session_types.TcpState.time_wait, result.new_state);
+}
+
+test "tcp_state: last_ack receives ACK" {
+    const testing = std.testing;
+
+    const result = handleLastAck(.last_ack, tcp_mod.TCP_FLAG_ACK);
+    try testing.expectEqual(session_types.TcpState.closed, result.new_state);
+    try testing.expect(result.notify_closed);
+}
+
+test "tcp_state: invalid state reports error" {
+    const testing = std.testing;
+
+    const result = handleEstablished(.listen, 0, false);
+    try testing.expectEqual(session_types.TcpState.listen, result.new_state);
+    try testing.expect(result.notify_error);
+}
+
+test "tcp_state: closed with empty input stays closed" {
+    const testing = std.testing;
+
+    const result = transition(.closed, .{});
+    try testing.expectEqual(session_types.TcpState.closed, result.new_state);
+    try testing.expect(!result.send_syn);
+    try testing.expect(!result.notify_closed);
 }

@@ -408,6 +408,21 @@ pub const SessionTable = struct {
         return self.findUdpByLocalPortFamily(local_port, family);
     }
 
+    pub fn findTcpConnByTupleUnified(self: *const SessionTable, local_port: core.Port, remote_port: core.Port, family: types.AddressFamily, remote_ip4: core.Ipv4Addr, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
+        return switch (family) {
+            .ipv4 => self.findTcpConnByTupleFamily(0, local_port, remote_ip4, remote_port, .ipv4, null),
+            .ipv6 => if (remote_ip6) |ip6| self.findTcpConnByTuple6(local_port, ip6, remote_port) else null,
+        };
+    }
+
+    pub fn findTcpListenerUnified(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+        return self.findTcpListenerByLocalPortFamily(local_port, family);
+    }
+
+    pub fn findUdpByLocalPortUnified(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+        return self.findUdpByLocalPortFamily(local_port, family);
+    }
+
     pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
         if (self.tcp_v6_exact.get(makeTcpKeyV6(.tcp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port))) |idx| {
             self.recordLookupHit();
@@ -793,4 +808,29 @@ test "session table removes tcp pcb index on close" {
     table.close(session.socket_id);
 
     try testing.expect(table.getByPcb(pcb_id) == null);
+}
+
+test "session table unified IPv6 listener lookup" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const listener = try table.createTcpListenerHandleV6(8080);
+    const session = table.getByListenerHandle(listener).?;
+
+    try testing.expectEqual(session, table.findTcpListenerUnified(8080, .ipv6).?);
+}
+
+test "session table unified IPv6 exact tuple lookup" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const conn = try table.connectTcpHandleV6(remote_ip6, 443);
+    const session = table.getByConnHandle(conn).?;
+
+    try testing.expectEqual(session, table.findTcpConnByTupleUnified(session.key.local_port, 443, .ipv6, 0, remote_ip6).?);
 }

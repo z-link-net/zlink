@@ -1518,6 +1518,13 @@ test "engine tx ring applies backpressure when configured depth is full" {
     try testing.expectError(types.Error.NoMem, engine.sendTo(conn, 0xC0A80102, 53, "b"));
 
     try testing.expectEqual(@as(u64, 1), engine.getStats().tx_dropped_queue_full);
+
+    const stats = engine.getStats();
+    try testing.expectEqual(@as(u64, 1), stats.tx_dropped_queue_full);
+    try testing.expect(stats.tx_ring_depth >= 1);
+    try testing.expect(stats.pool_available_2048 > 0);
+    try testing.expect(stats.pool_available_512 > 0);
+    try testing.expect(stats.pool_available_256 > 0);
 }
 
 test "engine stats expose rx queue drop and clear counters" {

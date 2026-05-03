@@ -874,10 +874,8 @@ pub fn handleTcpRx(
                     }
                     break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
                 }
-                if (src_ip6) |v6| {
-                    if (self.sessions.findTcpConnByTuple6(tcp.hdr.dst_port, v6, tcp.hdr.src_port)) |s| {
-                        break :blk s;
-                    }
+                if (self.sessions.findTcpConnByTupleUnified(tcp.hdr.dst_port, tcp.hdr.src_port, family, src_ip, src_ip6)) |s| {
+                    break :blk s;
                 }
                 break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
             };
@@ -937,10 +935,8 @@ pub fn handleTcpRx(
                 }
             }
         } else {
-            if (src_ip6) |v6| {
-                if (self.sessions.findTcpConnByTuple6(tcp.hdr.dst_port, v6, tcp.hdr.src_port)) |session| {
-                    matched_conn = session.connHandle();
-                }
+            if (self.sessions.findTcpConnByTupleUnified(tcp.hdr.dst_port, tcp.hdr.src_port, family, src_ip, src_ip6)) |session| {
+                matched_conn = session.connHandle();
             }
             if (matched_conn == null) {
                 if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
@@ -1010,10 +1006,7 @@ pub fn handleTcpRx(
     }
 
     if (matched_conn == null and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0) {
-        const listener_session = if (family == .ipv6)
-            self.sessions.findTcpListenerByLocalPort6(tcp.hdr.dst_port)
-        else
-            self.sessions.findTcpListenerByLocalPortFamily(tcp.hdr.dst_port, .ipv4);
+        const listener_session = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
         if (listener_session) |listener_session_found| {
             if (verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {
                 if (session_api.countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) {

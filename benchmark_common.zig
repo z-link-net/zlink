@@ -13,6 +13,47 @@ pub fn getTimeNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
+pub const BenchmarkSample = struct {
+    samples: [8]f64,
+    count: usize,
+
+    pub fn init() BenchmarkSample {
+        return .{ .samples = undefined, .count = 0 };
+    }
+
+    pub fn add(self: *BenchmarkSample, val: f64) void {
+        if (self.count < self.samples.len) {
+            self.samples[self.count] = val;
+            self.count += 1;
+        }
+    }
+
+    pub fn min(self: *const BenchmarkSample) f64 {
+        if (self.count == 0) return 0;
+        var m = self.samples[0];
+        for (self.samples[1..self.count]) |v| {
+            if (v < m) m = v;
+        }
+        return m;
+    }
+
+    pub fn max(self: *const BenchmarkSample) f64 {
+        if (self.count == 0) return 0;
+        var m = self.samples[0];
+        for (self.samples[1..self.count]) |v| {
+            if (v > m) m = v;
+        }
+        return m;
+    }
+
+    pub fn avg(self: *const BenchmarkSample) f64 {
+        if (self.count == 0) return 0;
+        var s: f64 = 0;
+        for (self.samples[0..self.count]) |v| s += v;
+        return s / @as(f64, @floatFromInt(self.count));
+    }
+};
+
 pub fn benchmarkConfigTcp() config_mod.Config {
     var cfg = config_mod.defaultConfig();
     cfg.offload.rx_checksum = false;
@@ -64,17 +105,6 @@ pub fn drainEvents(engine: *engine_mod.Engine) void {
     }
 }
 
-fn ingestOneFrameForBenchmark(engine: *engine_mod.Engine, frame: []const u8) !void {
-    const pkt = try engine.pool.alloc(0, 0);
-    errdefer engine.pool.free(pkt);
-    const headroom: u16 = @intCast(pkt.buf_len - frame.len);
-    pkt.data_off = headroom;
-    @memcpy(pkt.buf_addr[headroom .. headroom + frame.len], frame);
-    pkt.data_len = @intCast(frame.len);
-    var batch = [_]*buffer_mod.PacketBuf{pkt};
-    engine.ingestBatch(batch[0..], 0);
-}
-
 pub fn buildUdpFrame() [64]u8 {
     var frame: [64]u8 = [_]u8{0} ** 64;
     frame[12] = 0x08;
@@ -90,7 +120,7 @@ pub fn buildUdpFrame() [64]u8 {
     return frame;
 }
 
-fn runTcpTxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
+fn runTcpTxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
     const iterations = 500_000;
     const batch_size = 64;
     const batch_iterations = iterations / batch_size;
@@ -130,12 +160,13 @@ fn runTcpTxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
         (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
     const stats = engine.getStats();
     std.debug.print(
-        "TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [cache hit={d} miss={d} queue_drop={d}]\n",
-        .{ mpps, gbps, payload.len, frame_bytes, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped },
+        "TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [cache hit={d} miss={d} qdrop={d} tx_depth={d}]\n",
+        .{ mpps, gbps, payload.len, frame_bytes, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped, stats.tx_ring_depth },
     );
+    return mpps;
 }
 
-fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
+fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
     const iterations = 200_000;
     const batch_size = 64;
     const batch_iterations = iterations / batch_size;
@@ -166,10 +197,11 @@ fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     const elapsed_ns = getTimeNs() - start;
     const mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
     const stats = engine.getStats();
-    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps  [cache hit={d} miss={d} tx_drop={d}]\n", .{ mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.tx_dropped_queue_full });
+    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps  [cache hit={d} miss={d} tx_drop={d} tx_depth={d}]\n", .{ mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth });
+    return mpps;
 }
 
-fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
+fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
     const iterations = 4096;
     const batch_size = 64;
     const prebuilt_count = 512;
@@ -263,7 +295,7 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     const stats = engine.getStats();
 
     std.debug.print(
-        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns cache_hit={d} cache_miss={d} coll={d} depth_x100={d} qdrop={d}]\n",
+        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns cache_hit={d} cache_miss={d} coll={d} depth_x100={d} qdrop={d} tx_depth={d}]\n",
         .{
             mpps,
             mbps,
@@ -275,8 +307,10 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
             stats.max_exact_collision_chain,
             stats.avg_exact_bucket_depth_x100,
             stats.rx_queue_dropped,
+            stats.tx_ring_depth,
         },
     );
+    return mpps;
 }
 
 fn runUdpRxV4BenchmarkWithEngine(rx_engine: *engine_mod.Engine) !void {
@@ -303,8 +337,8 @@ fn runUdpRxV4BenchmarkWithEngine(rx_engine: *engine_mod.Engine) !void {
     const rx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - rx_start)) / 1e9)) / 1e6;
     const stats = rx_engine.getStats();
     std.debug.print(
-        "UDPv4 RX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} coll={d} depth_x100={d} qdrop={d}]\n",
-        .{ rx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.max_listener_collision_chain, stats.avg_listener_bucket_depth_x100, stats.rx_queue_dropped },
+        "UDPv4 RX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} coll={d} depth_x100={d} qdrop={d} tx_depth={d}]\n",
+        .{ rx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.max_listener_collision_chain, stats.avg_listener_bucket_depth_x100, stats.rx_queue_dropped, stats.tx_ring_depth },
     );
 }
 
@@ -332,8 +366,8 @@ fn runUdpTxV4BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
     const stats = tx_engine.getStats();
     std.debug.print(
-        "UDPv4 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d}]\n",
-        .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full },
+        "UDPv4 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d} tx_depth={d}]\n",
+        .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth },
     );
 }
 
@@ -355,7 +389,7 @@ fn runUdpTxV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     }
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
     const stats = tx_engine.getStats();
-    std.debug.print("UDPv6 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d}]\n", .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full });
+    std.debug.print("UDPv6 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d} tx_depth={d}]\n", .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth });
 }
 
 fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_mod.Engine) !void {
@@ -374,11 +408,30 @@ pub fn runTcpTxBenchmarkForTests(allocator: std.mem.Allocator) !void {
 pub fn runTcpTxBenchmarkDirect(allocator: std.mem.Allocator) !void {
     var cfg = benchmarkConfigTcp();
     cfg.ipv6_addr = [_]u8{0} ** 16;
-    var engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
-    defer engine.deinit();
-    try runTcpTxBenchmarkWithEngine(&engine);
-    try runTcpV6TxBenchmarkWithEngine(&engine);
-    try runTcpRxBenchmarkWithEngine(&engine);
+
+    const repeat_count = 3;
+    var tx_samples = BenchmarkSample.init();
+    var v6_samples = BenchmarkSample.init();
+    var rx_samples = BenchmarkSample.init();
+    var run: usize = 0;
+
+    while (run < repeat_count) : (run += 1) {
+        var engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+        defer engine.deinit();
+        tx_samples.add(try runTcpTxBenchmarkWithEngine(&engine));
+        v6_samples.add(try runTcpV6TxBenchmarkWithEngine(&engine));
+        rx_samples.add(try runTcpRxBenchmarkWithEngine(&engine));
+    }
+
+    std.debug.print(
+        "\n=== TCP Summary ({d} runs) ===\nTX: min={d:2.3} avg={d:2.3} max={d:2.3} Mpps\nV6: min={d:2.3} avg={d:2.3} max={d:2.3} Mpps\nRX: min={d:2.3} avg={d:2.3} max={d:2.3} Mpps\n",
+        .{
+            repeat_count,
+            tx_samples.min(), tx_samples.avg(), tx_samples.max(),
+            v6_samples.min(), v6_samples.avg(), v6_samples.max(),
+            rx_samples.min(), rx_samples.avg(), rx_samples.max(),
+        },
+    );
 }
 
 pub fn runUdpRxV4BenchmarkDirect(allocator: std.mem.Allocator) !void {

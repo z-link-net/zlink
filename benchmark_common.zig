@@ -13,25 +13,39 @@ pub fn getTimeNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
+fn benchmarkProbeMode() bool {
+    return false;
+}
+
 
 pub fn benchmarkConfigTcp() config_mod.Config {
     var cfg = config_mod.defaultConfig();
+    cfg.debug_mode = false;
     cfg.offload.rx_checksum = false;
     cfg.memory.pool_size_2048 = 4096;
     cfg.memory.pool_size_512 = 2048;
     cfg.memory.pool_size_256 = 2048;
-    cfg.tables.max_tcp_conn = 1024;
-    cfg.tables.max_udp_sessions = 256;
+    cfg.tables.max_tcp_conn = 512;
+    cfg.tables.max_udp_sessions = 64;
     cfg.tables.max_listeners = 64;
+    cfg.tables.max_pending_tx = 8192;
     cfg.tables.max_events = 1024;
     cfg.tables.timer_capacity = 1024;
-    cfg.tables.default_ring_capacity = 256;
-    cfg.tables.max_rx_frames_per_conn = 256;
+    cfg.tables.default_ring_capacity = 1024;
+    cfg.tables.max_rx_frames_per_conn = 1024;
     return cfg;
 }
 
+pub fn benchmarkConfigTcpProbe() config_mod.Config {
+    var cfg = benchmarkConfigTcp();
+    cfg.debug_mode = true;
+    return cfg;
+}
+
+
 pub fn benchmarkConfigUdp() config_mod.Config {
     var cfg = config_mod.defaultConfig();
+    cfg.debug_mode = false;
     cfg.memory.pool_size_2048 = 4096;
     cfg.memory.pool_size_512 = 2048;
     cfg.memory.pool_size_256 = 2048;
@@ -44,6 +58,13 @@ pub fn benchmarkConfigUdp() config_mod.Config {
     cfg.tables.max_rx_frames_per_conn = 256;
     return cfg;
 }
+
+pub fn benchmarkConfigUdpProbe() config_mod.Config {
+    var cfg = benchmarkConfigUdp();
+    cfg.debug_mode = true;
+    return cfg;
+}
+
 
 pub fn drainTx(engine: *engine_mod.Engine) void {
     var out: [128]*buffer_mod.PacketBuf = undefined;
@@ -375,6 +396,16 @@ pub fn runTcpTxBenchmarkDirect(allocator: std.mem.Allocator) !void {
     _ = try runTcpRxBenchmarkWithEngine(&engine);
 }
 
+pub fn runTcpTxBenchmarkProbe(allocator: std.mem.Allocator) !void {
+    var cfg = benchmarkConfigTcpProbe();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+    var engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer engine.deinit();
+    _ = try runTcpTxBenchmarkWithEngine(&engine);
+    _ = try runTcpV6TxBenchmarkWithEngine(&engine);
+    _ = try runTcpRxBenchmarkWithEngine(&engine);
+}
+
 pub fn runUdpRxV4BenchmarkDirect(allocator: std.mem.Allocator) !void {
     var cfg = benchmarkConfigUdp();
     cfg.ipv6_addr = [_]u8{0} ** 16;
@@ -413,10 +444,34 @@ pub fn runUdpBenchmarkForTests(allocator: std.mem.Allocator) !void {
 pub fn runUdpBenchmarkDirect(allocator: std.mem.Allocator) !void {
     var cfg = benchmarkConfigUdp();
     cfg.ipv6_addr = [_]u8{0} ** 16;
+
     var rx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     defer rx_engine.deinit();
+    try runUdpRxV4BenchmarkWithEngine(&rx_engine);
+
     var tx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     defer tx_engine.deinit();
-    try runUdpBenchmarkWithEngine(&rx_engine, &tx_engine);
-    try runUdpTxV6BenchmarkWithEngine(&tx_engine);
+    try runUdpTxV4BenchmarkWithEngine(&tx_engine);
+
+    var tx6_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer tx6_engine.deinit();
+    try runUdpTxV6BenchmarkWithEngine(&tx6_engine);
 }
+
+pub fn runUdpBenchmarkProbe(allocator: std.mem.Allocator) !void {
+    var cfg = benchmarkConfigUdpProbe();
+    cfg.ipv6_addr = [_]u8{0} ** 16;
+
+    var rx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer rx_engine.deinit();
+    try runUdpRxV4BenchmarkWithEngine(&rx_engine);
+
+    var tx_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer tx_engine.deinit();
+    try runUdpTxV4BenchmarkWithEngine(&tx_engine);
+
+    var tx6_engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer tx6_engine.deinit();
+    try runUdpTxV6BenchmarkWithEngine(&tx6_engine);
+}
+

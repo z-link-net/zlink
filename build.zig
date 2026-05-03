@@ -163,6 +163,19 @@ pub fn build(b: *std.Build) void {
     const run_bench_tcp_direct = b.addRunArtifact(bench_tcp_exe);
     const bench_tcp_direct_step = b.step("bench-tcp-direct", "Run TCP benchmark executable directly");
     bench_tcp_direct_step.dependOn(&run_bench_tcp_direct.step);
+    const bench_tcp_probe_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_tcp_probe.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_tcp_probe_exe_root.addImport("zlink", zlink_mod);
+    const bench_tcp_probe_exe = b.addExecutable(.{
+        .name = "benchmark_tcp_probe",
+        .root_module = bench_tcp_probe_exe_root,
+    });
+    const run_bench_tcp_probe_direct = b.addRunArtifact(bench_tcp_probe_exe);
+    const bench_tcp_probe_direct_step = b.step("bench-tcp-probe-direct", "Run TCP benchmark executable in probe mode");
+    bench_tcp_probe_direct_step.dependOn(&run_bench_tcp_probe_direct.step);
 
     // UDP benchmark
     const bench_udp_cmd = b.addSystemCommand(&[_][]const u8{
@@ -193,6 +206,19 @@ pub fn build(b: *std.Build) void {
     const run_bench_udp_direct = b.addRunArtifact(bench_udp_exe);
     const bench_udp_direct_step = b.step("bench-udp-direct", "Run UDP benchmark executable directly");
     bench_udp_direct_step.dependOn(&run_bench_udp_direct.step);
+    const bench_udp_probe_exe_root = b.createModule(.{
+        .root_source_file = b.path("benchmark_udp_probe.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_udp_probe_exe_root.addImport("zlink", zlink_mod);
+    const bench_udp_probe_exe = b.addExecutable(.{
+        .name = "benchmark_udp_probe",
+        .root_module = bench_udp_probe_exe_root,
+    });
+    const run_bench_udp_probe_direct = b.addRunArtifact(bench_udp_probe_exe);
+    const bench_udp_probe_direct_step = b.step("bench-udp-probe-direct", "Run UDP benchmark executable in probe mode");
+    bench_udp_probe_direct_step.dependOn(&run_bench_udp_probe_direct.step);
 
     const bench_udp_rx_v4_exe_root = b.createModule(.{
         .root_source_file = b.path("benchmark_udp_rx_v4.zig"),

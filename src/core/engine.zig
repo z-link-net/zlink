@@ -568,7 +568,7 @@ pub const Engine = struct {
     }
 
     inline fn probeEnabled() bool {
-        return builtin.mode == .Debug;
+        return true;
     }
 
     inline fn probeNow(self: *const Engine, debug_mode: bool) u64 {

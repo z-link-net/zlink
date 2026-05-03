@@ -15,6 +15,7 @@ pub fn getTimeNs() u64 {
 
 pub fn benchmarkConfigTcp() config_mod.Config {
     var cfg = config_mod.defaultConfig();
+    cfg.offload.rx_checksum = false;
     cfg.memory.pool_size_2048 = 4096;
     cfg.memory.pool_size_512 = 2048;
     cfg.memory.pool_size_256 = 2048;
@@ -61,6 +62,17 @@ pub fn drainEvents(engine: *engine_mod.Engine) void {
             }
         }
     }
+}
+
+fn ingestOneFrameForBenchmark(engine: *engine_mod.Engine, frame: []const u8) !void {
+    const pkt = try engine.pool.alloc(0, 0);
+    errdefer engine.pool.free(pkt);
+    const headroom: u16 = @intCast(pkt.buf_len - frame.len);
+    pkt.data_off = headroom;
+    @memcpy(pkt.buf_addr[headroom .. headroom + frame.len], frame);
+    pkt.data_len = @intCast(frame.len);
+    var batch = [_]*buffer_mod.PacketBuf{pkt};
+    engine.ingestBatch(batch[0..], 0);
 }
 
 pub fn buildUdpFrame() [64]u8 {
@@ -118,8 +130,8 @@ fn runTcpTxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
         (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
     const stats = engine.getStats();
     std.debug.print(
-        "TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [lookup hit={d} miss={d} queue_drop={d}]\n",
-        .{ mpps, gbps, payload.len, frame_bytes, stats.session_lookup_hits, stats.session_lookup_misses, stats.rx_queue_dropped },
+        "TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [cache hit={d} miss={d} queue_drop={d}]\n",
+        .{ mpps, gbps, payload.len, frame_bytes, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped },
     );
 }
 
@@ -154,7 +166,7 @@ fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     const elapsed_ns = getTimeNs() - start;
     const mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
     const stats = engine.getStats();
-    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps  [lookup hit={d} miss={d} tx_drop={d}]\n", .{ mpps, stats.session_lookup_hits, stats.session_lookup_misses, stats.tx_dropped_queue_full });
+    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps  [cache hit={d} miss={d} tx_drop={d}]\n", .{ mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.tx_dropped_queue_full });
 }
 
 fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
@@ -166,8 +178,10 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
 
     std.debug.print("\n--- ZLink TCP RX Stress Test ({d} iterations) ---\n", .{iterations});
 
-    _ = try engine.listen(8080);
-    const conn = try engine.createAcceptedTcp(8080);
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
     try engine.setTcpRecvNext(conn, 1000);
     drainTx(engine);
     drainEvents(engine);
@@ -211,7 +225,6 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
         pkt_ptr.* = pkt;
     }
 
-    const out_buf: [2048]u8 = undefined;
     const start_ns = getTimeNs();
     const loop_count = iterations / prebuilt_count;
 
@@ -233,7 +246,6 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
                     if (err == error.WouldBlock) break;
                     return err;
                 };
-                _ = out_buf;
                 engine.releaseRxPacket(pkt);
                 received_in_batch += 1;
             }
@@ -251,15 +263,15 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !void {
     const stats = engine.getStats();
 
     std.debug.print(
-        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns hits={d} misses={d} coll={d} depth_x100={d} qdrop={d}]\n",
+        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns cache_hit={d} cache_miss={d} coll={d} depth_x100={d} qdrop={d}]\n",
         .{
             mpps,
             mbps,
             probe.session_lookup_ns / probe_packets,
             probe.tcp_parse_ns / probe_packets,
             probe.ring_ops_ns / probe_packets,
-            stats.session_lookup_hits,
-            stats.session_lookup_misses,
+            stats.tcp_flow_cache_hits,
+            stats.tcp_flow_cache_misses,
             stats.max_exact_collision_chain,
             stats.avg_exact_bucket_depth_x100,
             stats.rx_queue_dropped,

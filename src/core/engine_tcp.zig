@@ -860,6 +860,12 @@ pub fn handleTcpRx(
             const matched_fast = if (fast_session) |s| s else blk: {
                 const flow_hash = if (meta) |m| m.flow_hash else null;
                 if (family == .ipv4) {
+                    if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
+                        self.stats.tcp_flow_cache_hits += 1;
+                        if (self.sessions.getByConnHandle(cached_conn)) |s| break :blk s;
+                    } else {
+                        self.stats.tcp_flow_cache_misses += 1;
+                    }
                     if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |s| {
                         break :blk s;
                     }
@@ -903,16 +909,32 @@ pub fn handleTcpRx(
     const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
 
     var matched_conn = result.matched_conn;
+    if (family == .ipv4 and matched_conn != null and !has_control_flags) {
+        if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
+
+            self.stats.tcp_flow_cache_hits += 1;
+            matched_conn = cached_conn;
+        } else {
+            self.stats.tcp_flow_cache_misses += 1;
+            self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, matched_conn.?);
+        }
+    }
     if (matched_conn == null) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
         const flow_hash = if (meta) |m| m.flow_hash else null;
         if (family == .ipv4) {
-            if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
-                matched_conn = session.connHandle();
-            } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
-                matched_conn = session.connHandle();
-            } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
-                matched_conn = session.connHandle();
+            if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
+                self.stats.tcp_flow_cache_hits += 1;
+                matched_conn = cached_conn;
+            } else {
+                self.stats.tcp_flow_cache_misses += 1;
+                if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
+                    matched_conn = session.connHandle();
+                } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                    matched_conn = session.connHandle();
+                } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                    matched_conn = session.connHandle();
+                }
             }
         } else {
             if (src_ip6) |v6| {

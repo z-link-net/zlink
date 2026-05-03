@@ -706,6 +706,18 @@ pub const Engine = struct {
                                 self.stats.tcp_flow_cache_misses += 1;
                                 tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
                             }
+                        } else if (FastParser.parseTcpIpv4Generic(data, pkt.data_len)) |res| {
+                            metas[i] = res;
+                            valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
+                            is_udp[i] = false;
+                            l3_offs[i] = @intCast(l3_off);
+                            if (self.rx.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
+                                self.stats.tcp_flow_cache_hits += 1;
+                                tcp_ptrs[i] = self.sessions.getByConnHandle(cached_conn);
+                            } else {
+                                self.stats.tcp_flow_cache_misses += 1;
+                                tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
+                            }
                         }
                     } else if (proto == 17) { // UDP
                         const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
@@ -1009,7 +1021,15 @@ pub const Engine = struct {
                                 .flow_hash = flow_hash,
                             };
 
-                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, null, null, null) catch |err| {
+                            const fast_session = if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, src_port, dst_port)) |cached_conn| blk: {
+                                self.stats.tcp_flow_cache_hits += 1;
+                                break :blk self.sessions.getByConnHandle(cached_conn);
+                            } else blk: {
+                                self.stats.tcp_flow_cache_misses += 1;
+                                break :blk self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash);
+                            };
+
+                            tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, fast_session, null, null) catch |err| {
                                 self.pool.free(l2_buf);
                                 return err;
                             };

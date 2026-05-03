@@ -1543,6 +1543,40 @@ test "engine stats expose rx queue drop and clear counters" {
     try testing.expect(stats.rx_queue_cleared_packets >= 1);
 }
 
+test "engine stats expose tcp flow cache hits and misses" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+    _ = conn;
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+    _ = engine.pollEvent();
+    try ingestOneForTest(&engine, frame[0..]);
+    _ = engine.pollEvent();
+
+    const stats = engine.getStats();
+    try testing.expect(stats.tcp_flow_cache_misses >= 1);
+    try testing.expect(stats.tcp_flow_cache_hits >= 1);
+}
+
 test "engine stats expose queue, pool and lookup observability" {
     const testing = std.testing;
 

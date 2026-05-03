@@ -694,6 +694,7 @@ pub const Engine = struct {
                     }
 
                     if (proto == 6) { // TCP
+                        const tcp_parse_t0 = self.probeNow(debug_mode);
                         if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14))) |res| {
                             metas[i] = res;
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
@@ -706,6 +707,7 @@ pub const Engine = struct {
                                 self.stats.tcp_flow_cache_misses += 1;
                                 tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
                             }
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
                         } else if (FastParser.parseTcpIpv4Generic(data, pkt.data_len)) |res| {
                             metas[i] = res;
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
@@ -718,6 +720,7 @@ pub const Engine = struct {
                                 self.stats.tcp_flow_cache_misses += 1;
                                 tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
                             }
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
                         }
                     } else if (proto == 17) { // UDP
                         const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);

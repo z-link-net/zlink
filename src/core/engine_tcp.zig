@@ -848,7 +848,9 @@ pub fn handleTcpRx(
             .options = &[_]u8{},
         };
     } else {
+        const parse_t0 = probeNow(self.platform, debug_mode);
         tcp = try tcp_mod.parse(buf);
+        probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_parse_ns, parse_t0);
     }
 
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;

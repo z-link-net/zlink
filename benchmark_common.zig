@@ -13,46 +13,6 @@ pub fn getTimeNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
-pub const BenchmarkSample = struct {
-    samples: [8]f64,
-    count: usize,
-
-    pub fn init() BenchmarkSample {
-        return .{ .samples = undefined, .count = 0 };
-    }
-
-    pub fn add(self: *BenchmarkSample, val: f64) void {
-        if (self.count < self.samples.len) {
-            self.samples[self.count] = val;
-            self.count += 1;
-        }
-    }
-
-    pub fn min(self: *const BenchmarkSample) f64 {
-        if (self.count == 0) return 0;
-        var m = self.samples[0];
-        for (self.samples[1..self.count]) |v| {
-            if (v < m) m = v;
-        }
-        return m;
-    }
-
-    pub fn max(self: *const BenchmarkSample) f64 {
-        if (self.count == 0) return 0;
-        var m = self.samples[0];
-        for (self.samples[1..self.count]) |v| {
-            if (v > m) m = v;
-        }
-        return m;
-    }
-
-    pub fn avg(self: *const BenchmarkSample) f64 {
-        if (self.count == 0) return 0;
-        var s: f64 = 0;
-        for (self.samples[0..self.count]) |v| s += v;
-        return s / @as(f64, @floatFromInt(self.count));
-    }
-};
 
 pub fn benchmarkConfigTcp() config_mod.Config {
     var cfg = config_mod.defaultConfig();

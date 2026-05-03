@@ -79,6 +79,109 @@ pub const TcpSession = struct {
     ack_template_headroom: u16 = 0,
 };
 
+pub const TcpProtocolTableV6 = struct {
+    allocator: std.mem.Allocator,
+    buckets: []u32,
+    mask: u32,
+
+    pub fn init(allocator: std.mem.Allocator, size: u32) !TcpProtocolTableV6 {
+        const buckets = try allocator.alloc(u32, size);
+        @memset(buckets, common.INVALID_IDX);
+        return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
+    }
+
+    pub fn deinit(self: *TcpProtocolTableV6) void {
+        self.allocator.free(self.buckets);
+    }
+
+    pub fn hashKey(self: *const TcpProtocolTableV6, key: types.PcbKeyV6, seed: [16]u8) u32 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&key));
+        h.update(&seed);
+        return @as(u32, @intCast(h.final() & self.mask));
+    }
+
+    pub fn bind(self: *TcpProtocolTableV6, hot: []TcpSessionEntry, session: *TcpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
+        const h1 = self.hashKey(key, seed);
+        const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(TcpSessionEntry)));
+        session.next = common.INVALID_IDX;
+
+        var idx = self.buckets[h1];
+        while (idx != common.INVALID_IDX) {
+            if (idx == slot_idx) return;
+            idx = hot[idx].next;
+        }
+
+        session.next = self.buckets[h1];
+        self.buckets[h1] = slot_idx;
+    }
+
+    pub fn unbind(self: *TcpProtocolTableV6, hot: []TcpSessionEntry, session: *TcpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
+        const h1 = self.hashKey(key, seed);
+        const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(TcpSessionEntry)));
+
+        var cur_idx = &self.buckets[h1];
+        while (cur_idx.* != common.INVALID_IDX) {
+            if (cur_idx.* == slot_idx) {
+                cur_idx.* = hot[slot_idx].next;
+                session.next = common.INVALID_IDX;
+                return;
+            }
+            cur_idx = &hot[cur_idx.*].next;
+        }
+        session.next = common.INVALID_IDX;
+    }
+
+    pub fn find(self: *const TcpProtocolTableV6, hot: []TcpSessionEntry, cold: []TcpSession, key: types.PcbKeyV6, seed: [16]u8) ?*TcpSessionEntry {
+        const h1 = self.hashKey(key, seed);
+        var idx = self.buckets[h1];
+        while (idx != common.INVALID_IDX) {
+            const s = &hot[idx];
+            if (s.in_use and s.addr_family == .ipv6 and s.key.local_port == key.local_port and s.key.remote_port == key.remote_port and std.mem.eql(u8, cold[idx].remote_ip6[0..], key.remote_ip[0..])) {
+                return s;
+            }
+            idx = s.next;
+        }
+        return null;
+    }
+
+    pub fn getMaxCollisionChainLength(self: *const TcpProtocolTableV6, hot: []TcpSessionEntry) u32 {
+        var max_chain: u32 = 0;
+        for (self.buckets) |head_idx| {
+            var depth: u32 = 0;
+            var idx = head_idx;
+            var guard: usize = 0;
+            while (idx != common.INVALID_IDX and guard < hot.len) : (guard += 1) {
+                if (idx >= hot.len) break;
+                depth += 1;
+                idx = hot[idx].next;
+            }
+            if (depth > max_chain) max_chain = depth;
+        }
+        return max_chain;
+    }
+
+    pub fn getAverageBucketDepthX100(self: *const TcpProtocolTableV6, hot: []TcpSessionEntry) u32 {
+        var total_depth: u64 = 0;
+        var non_empty: u64 = 0;
+        for (self.buckets) |head_idx| {
+            var depth: u32 = 0;
+            var idx = head_idx;
+            var guard: usize = 0;
+            while (idx != common.INVALID_IDX and guard < hot.len) : (guard += 1) {
+                if (idx >= hot.len) break;
+                depth += 1;
+                idx = hot[idx].next;
+            }
+            if (depth > 0) {
+                total_depth += depth;
+                non_empty += 1;
+            }
+        }
+        return if (non_empty == 0) 0 else @intCast((total_depth * 100) / non_empty);
+    }
+};
+
 pub const TcpTable = struct {
     inner: common.ProtocolTable(.tcp, TcpSessionEntry, TcpSession),
 

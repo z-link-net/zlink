@@ -33,6 +33,84 @@ pub const UdpSession = struct {
     tx_template_valid: bool = false,
 };
 
+pub const UdpProtocolTableV6 = struct {
+    allocator: std.mem.Allocator,
+    buckets: []u32,
+    mask: u32,
+
+    pub fn init(allocator: std.mem.Allocator, size: u32) !UdpProtocolTableV6 {
+        const buckets = try allocator.alloc(u32, size);
+        @memset(buckets, common.INVALID_IDX);
+        return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
+    }
+
+    pub fn deinit(self: *UdpProtocolTableV6) void {
+        self.allocator.free(self.buckets);
+    }
+
+    pub fn hashKey(self: *const UdpProtocolTableV6, key: types.PcbKeyV6, seed: [16]u8) u32 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&key));
+        h.update(&seed);
+        return @as(u32, @intCast(h.final() & self.mask));
+    }
+
+    pub fn bind(self: *UdpProtocolTableV6, hot: []UdpSessionEntry, session: *UdpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
+        const h1 = self.hashKey(key, seed);
+        const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(UdpSessionEntry)));
+        session.next = common.INVALID_IDX;
+        var idx = self.buckets[h1];
+        while (idx != common.INVALID_IDX) {
+            if (idx == slot_idx) return;
+            idx = hot[idx].next;
+        }
+        session.next = self.buckets[h1];
+        self.buckets[h1] = slot_idx;
+    }
+
+    pub fn unbind(self: *UdpProtocolTableV6, hot: []UdpSessionEntry, session: *UdpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
+        const h1 = self.hashKey(key, seed);
+        const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(UdpSessionEntry)));
+        var cur_idx = &self.buckets[h1];
+        while (cur_idx.* != common.INVALID_IDX) {
+            if (cur_idx.* == slot_idx) {
+                cur_idx.* = hot[slot_idx].next;
+                session.next = common.INVALID_IDX;
+                return;
+            }
+            cur_idx = &hot[cur_idx.*].next;
+        }
+        session.next = common.INVALID_IDX;
+    }
+
+    pub fn find(self: *const UdpProtocolTableV6, hot: []UdpSessionEntry, cold: []UdpSession, key: types.PcbKeyV6, seed: [16]u8) ?*UdpSessionEntry {
+        const h1 = self.hashKey(key, seed);
+        var idx = self.buckets[h1];
+        while (idx != common.INVALID_IDX) {
+            const s = &hot[idx];
+            if (s.in_use and s.addr_family == .ipv6 and s.key.local_port == key.local_port and s.key.remote_port == key.remote_port and std.mem.eql(u8, cold[idx].remote_ip6[0..], key.remote_ip[0..])) {
+                return s;
+            }
+            idx = s.next;
+        }
+        return null;
+    }
+
+    pub fn findWildcard(self: *const UdpProtocolTableV6, hot: []UdpSessionEntry, local_port: core.Port) ?*UdpSessionEntry {
+        for (self.buckets) |head_idx| {
+            var idx = head_idx;
+            var guard: usize = 0;
+            while (idx != common.INVALID_IDX and guard < hot.len) : (guard += 1) {
+                if (idx >= hot.len) break;
+                const s = &hot[idx];
+                if (s.in_use and s.addr_family == .ipv6 and s.key.local_port == local_port and s.key.remote_port == 0) return s;
+                idx = s.next;
+            }
+        }
+        return null;
+    }
+};
+
 pub const UdpTable = struct {
     inner: common.ProtocolTable(.udp, UdpSessionEntry, UdpSession),
 

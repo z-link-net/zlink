@@ -43,11 +43,11 @@ pub const SessionTable = struct {
     socket_index: []SocketIndexEntry,
     pcb_index: []u32,
 
-    tcp_v6_exact: std.AutoHashMapUnmanaged(types.PcbKeyV6, u32),
-    tcp_v6_listeners: std.AutoHashMapUnmanaged(core.Port, u32),
-    tcp_v6_wildcard: std.AutoHashMapUnmanaged(core.Port, u32),
-    udp_v6_exact: std.AutoHashMapUnmanaged(types.PcbKeyV6, u32),
-    udp_v6_wildcard: std.AutoHashMapUnmanaged(core.Port, u32),
+    tcp_v6_exact: tcp_table_mod.TcpProtocolTableV6,
+    tcp_v6_listeners: common.PortMap,
+    tcp_v6_wildcard: common.PortMap,
+    udp_v6_exact: udp_table_mod.UdpProtocolTableV6,
+    udp_v6_wildcard: common.PortMap,
 
     sock_opts: []types.SockOpt,
 
@@ -164,36 +164,38 @@ pub const SessionTable = struct {
     }
 
     fn bindTcpV6Exact(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv6Addr, remote_ip: core.Ipv6Addr, remote_port: core.Port) core.Error!void {
-        self.tcp_v6_exact.put(self.allocator, makeTcpKeyV6(.tcp, local_ip, session.key.local_port, remote_ip, remote_port), session.slot_index - 1) catch return core.Error.NoMem;
+        const key = makeTcpKeyV6(.tcp, local_ip, session.key.local_port, remote_ip, remote_port);
+        self.tcp_v6_exact.bind(self.tcp.hot, session, key, self.hash_seed);
     }
 
-    fn bindTcpV6Listener(self: *SessionTable, session: *TcpSessionEntry) core.Error!void {
-        self.tcp_v6_listeners.put(self.allocator, session.key.local_port, session.slot_index - 1) catch return core.Error.NoMem;
+    fn bindTcpV6Listener(self: *SessionTable, session: *TcpSessionEntry) void {
+        self.tcp_v6_listeners.put(session.key.local_port, session.slot_index - 1);
     }
 
-    fn bindTcpV6Wildcard(self: *SessionTable, session: *TcpSessionEntry) core.Error!void {
-        self.tcp_v6_wildcard.put(self.allocator, session.key.local_port, session.slot_index - 1) catch return core.Error.NoMem;
+    fn bindTcpV6Wildcard(self: *SessionTable, session: *TcpSessionEntry) void {
+        self.tcp_v6_wildcard.put(session.key.local_port, session.slot_index - 1);
     }
 
-    fn bindUdpV6Wildcard(self: *SessionTable, session: *UdpSessionEntry) core.Error!void {
-        self.udp_v6_wildcard.put(self.allocator, session.key.local_port, session.slot_index - self.udpSlotBase() - 1) catch return core.Error.NoMem;
+    fn bindUdpV6Wildcard(self: *SessionTable, session: *UdpSessionEntry) void {
+        self.udp_v6_wildcard.put(session.key.local_port, session.slot_index - self.udpSlotBase() - 1);
     }
 
     fn unbindTcpV6Exact(self: *SessionTable, session: *const TcpSessionEntry) void {
         const ctrl = self.getTcpCtrlConst(session);
-        _ = self.tcp_v6_exact.remove(makeTcpKeyV6(.tcp, [_]u8{0} ** 16, session.key.local_port, ctrl.remote_ip6, session.key.remote_port));
+        const key = makeTcpKeyV6(.tcp, [_]u8{0} ** 16, session.key.local_port, ctrl.remote_ip6, session.key.remote_port);
+        self.tcp_v6_exact.unbind(self.tcp.hot, @constCast(session), key, self.hash_seed);
     }
 
     fn unbindTcpV6Listener(self: *SessionTable, session: *const TcpSessionEntry) void {
-        _ = self.tcp_v6_listeners.remove(session.key.local_port);
+        self.tcp_v6_listeners.remove(session.key.local_port);
     }
 
     fn unbindTcpV6Wildcard(self: *SessionTable, session: *const TcpSessionEntry) void {
-        _ = self.tcp_v6_wildcard.remove(session.key.local_port);
+        self.tcp_v6_wildcard.remove(session.key.local_port);
     }
 
     fn unbindUdpV6Wildcard(self: *SessionTable, session: *const UdpSessionEntry) void {
-        _ = self.udp_v6_wildcard.remove(session.key.local_port);
+        self.udp_v6_wildcard.remove(session.key.local_port);
     }
 
 
@@ -272,11 +274,11 @@ pub const SessionTable = struct {
         self.pcb_index = allocator.alloc(u32, tcp_slots * 2) catch return core.Error.NoMem;
         @memset(self.pcb_index, INVALID_IDX);
 
-        self.tcp_v6_exact = .{};
-        self.tcp_v6_listeners = .{};
-        self.tcp_v6_wildcard = .{};
-        self.udp_v6_exact = .{};
-        self.udp_v6_wildcard = .{};
+        self.tcp_v6_exact = tcp_table_mod.TcpProtocolTableV6.init(allocator, table_size) catch return core.Error.NoMem;
+        self.tcp_v6_listeners = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(listener_slots * 2, 64))) catch return core.Error.NoMem;
+        self.tcp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(exact_entries * 2, 64))) catch return core.Error.NoMem;
+        self.udp_v6_exact = udp_table_mod.UdpProtocolTableV6.init(allocator, table_size) catch return core.Error.NoMem;
+        self.udp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(udp_slots * 2, 64))) catch return core.Error.NoMem;
 
         self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
@@ -297,11 +299,11 @@ pub const SessionTable = struct {
     pub fn deinit(self: *SessionTable) void {
         self.tcp.deinit();
         self.udp.deinit();
-        self.tcp_v6_exact.deinit(self.allocator);
-        self.tcp_v6_listeners.deinit(self.allocator);
-        self.tcp_v6_wildcard.deinit(self.allocator);
-        self.udp_v6_exact.deinit(self.allocator);
-        self.udp_v6_wildcard.deinit(self.allocator);
+        self.tcp_v6_exact.deinit();
+        self.tcp_v6_listeners.deinit();
+        self.tcp_v6_wildcard.deinit();
+        self.udp_v6_exact.deinit();
+        self.udp_v6_wildcard.deinit();
         self.allocator.free(self.listener_buckets);
         self.allocator.free(self.pending_tcp_buckets);
         self.allocator.free(self.socket_index);
@@ -357,13 +359,15 @@ pub const SessionTable = struct {
 
     pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         if (family == .ipv6) {
-            if (self.tcp_v6_wildcard.get(local_port)) |idx| {
+            const wildcard_idx = self.tcp_v6_wildcard.get(local_port);
+            if (wildcard_idx != common.INVALID_IDX) {
                 self.recordListenerLookupHit();
-                return &self.tcp.hot[idx];
+                return &self.tcp.hot[wildcard_idx];
             }
-            if (self.tcp_v6_listeners.get(local_port)) |idx| {
+            const listener_idx = self.tcp_v6_listeners.get(local_port);
+            if (listener_idx != common.INVALID_IDX) {
                 self.recordListenerLookupHit();
-                return &self.tcp.hot[idx];
+                return &self.tcp.hot[listener_idx];
             }
             self.recordListenerLookupMiss();
             return null;
@@ -436,16 +440,18 @@ pub const SessionTable = struct {
     }
 
     pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
-        if (self.tcp_v6_exact.get(makeTcpKeyV6(.tcp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port))) |idx| {
+        const key = makeTcpKeyV6(.tcp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port);
+        if (self.tcp_v6_exact.find(self.tcp.hot, self.tcp.cold, key, self.hash_seed)) |s| {
             self.recordLookupHit();
-            return &self.tcp.hot[idx];
+            return s;
         }
         self.recordLookupMiss();
         return null;
     }
 
     pub fn findTcpListenerByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*TcpSessionEntry {
-        if (self.tcp_v6_listeners.get(local_port)) |idx| {
+        const idx = self.tcp_v6_listeners.get(local_port);
+        if (idx != common.INVALID_IDX) {
             self.recordListenerLookupHit();
             return &self.tcp.hot[idx];
         }
@@ -454,7 +460,8 @@ pub const SessionTable = struct {
     }
 
     pub fn findUdpByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
-        if (self.udp_v6_wildcard.get(local_port)) |idx| {
+        const idx = self.udp_v6_wildcard.get(local_port);
+        if (idx != common.INVALID_IDX) {
             self.recordListenerLookupHit();
             return &self.udp.hot[idx];
         }
@@ -520,7 +527,7 @@ pub const SessionTable = struct {
             self.udp.unbind(s, h1);
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
-            try self.bindUdpV6Wildcard(s);
+            self.bindUdpV6Wildcard(s);
         }
         return conn;
     }
@@ -550,7 +557,7 @@ pub const SessionTable = struct {
             self.tcp.unbind(s, h1);
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
-            try self.bindTcpV6Listener(s);
+            self.bindTcpV6Listener(s);
         }
         return listener;
     }
@@ -581,7 +588,7 @@ pub const SessionTable = struct {
         if (self.getByConnHandle(conn)) |s| {
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
-            try self.bindTcpV6Wildcard(s);
+            self.bindTcpV6Wildcard(s);
         }
         return conn;
     }
@@ -653,14 +660,16 @@ pub const SessionTable = struct {
         if (listener) return self.listenerBucketStats().max_chain;
         const tcp_stats = bucketStats(self.tcp);
         const udp_stats = bucketStats(self.udp);
-        return @max(tcp_stats.max_chain, udp_stats.max_chain);
+        const tcp_v6_exact_stats = self.tcp_v6_exact.getMaxCollisionChainLength(self.tcp.hot);
+        return @max(@max(tcp_stats.max_chain, udp_stats.max_chain), tcp_v6_exact_stats);
     }
 
     pub fn getAverageBucketDepthX100(self: *const SessionTable, listener: bool) u32 {
         if (listener) return self.listenerBucketStats().avg_depth_x100;
         const tcp_stats = bucketStats(self.tcp);
         const udp_stats = bucketStats(self.udp);
-        return @max(tcp_stats.avg_depth_x100, udp_stats.avg_depth_x100);
+        const tcp_v6_exact_avg = self.tcp_v6_exact.getAverageBucketDepthX100(self.tcp.hot);
+        return @max(@max(tcp_stats.avg_depth_x100, udp_stats.avg_depth_x100), tcp_v6_exact_avg);
     }
 
     pub fn prefetchByHash(self: *const SessionTable, hash: u32) void {
@@ -863,4 +872,28 @@ test "session table unified IPv6 lookup miss counters" {
 
     try testing.expect(table.findTcpListenerUnified(8080, .ipv6) == null);
     try testing.expectEqual(@as(u64, 1), table.getListenerLookupMisses());
+}
+
+test "session table v6 wildcard bind and lookup via local port family" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const conn = try table.createAcceptedTcpHandleV6(8080);
+    const session = table.getByConnHandle(conn).?;
+    try testing.expectEqual(session, table.findTcpConnByLocalPortFamily(8080, .ipv6).?);
+    try testing.expectEqual(@as(u64, 1), table.getListenerLookupHits());
+}
+
+test "session table v6 local udp wildcard bind and lookup" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const conn = try table.createUdpHandleV6(5353);
+    const session = table.getByUdpConnHandle(conn).?;
+    try testing.expectEqual(session, table.findUdpByLocalPort6(5353).?);
+    try testing.expectEqual(@as(u64, 1), table.getListenerLookupHits());
 }

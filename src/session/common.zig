@@ -8,6 +8,35 @@ pub const INVALID_IDX = 0xFFFFFFFF;
 pub const TOMBSTONE_IDX = 0xFFFFFFFE;
 pub const SOCKET_ID_INVALID: u32 = 0;
 
+/// 端口→槽位单映射（非链表，用于监听器/通配符）
+pub const PortMap = struct {
+    allocator: std.mem.Allocator,
+    buckets: []u32,
+    mask: u32,
+
+    pub fn init(allocator: std.mem.Allocator, size: u32) !PortMap {
+        const buckets = try allocator.alloc(u32, size);
+        @memset(buckets, INVALID_IDX);
+        return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
+    }
+
+    pub fn deinit(self: *PortMap) void {
+        self.allocator.free(self.buckets);
+    }
+
+    pub fn put(self: *PortMap, port: core.Port, slot: u32) void {
+        self.buckets[@as(u32, port) & self.mask] = slot;
+    }
+
+    pub fn remove(self: *PortMap, port: core.Port) void {
+        self.buckets[@as(u32, port) & self.mask] = INVALID_IDX;
+    }
+
+    pub fn get(self: *const PortMap, port: core.Port) u32 {
+        return self.buckets[@as(u32, port) & self.mask];
+    }
+};
+
 pub const SocketIndexEntry = struct {
     id: u32 = SOCKET_ID_INVALID,
     slot: u32 = INVALID_IDX,

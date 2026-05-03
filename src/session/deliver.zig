@@ -24,6 +24,8 @@ pub const RxQueue = struct {
     head: u16,
     tail: u16,
     count: u16,
+    dropped_no_mem: u64,
+    cleared_packets: u64,
 
     pub const DEFAULT_RX_QUEUE_SIZE: u16 = 256;
 
@@ -45,6 +47,8 @@ pub const RxQueue = struct {
             .head = 0,
             .tail = 0,
             .count = 0,
+            .dropped_no_mem = 0,
+            .cleared_packets = 0,
         };
     }
 
@@ -58,10 +62,15 @@ pub const RxQueue = struct {
         self.head = 0;
         self.tail = 0;
         self.count = 0;
+        self.dropped_no_mem = 0;
+        self.cleared_packets = 0;
     }
 
     pub fn pushOwned(self: *RxQueue, entry: RxEntry) core.Error!void {
-        if (self.count >= self.capacity) return core.Error.NoMem;
+        if (self.count >= self.capacity) {
+            self.dropped_no_mem += 1;
+            return core.Error.NoMem;
+        }
         self.entries[self.tail] = entry;
         self.tail = (self.tail + 1) % self.capacity;
         self.count += 1;
@@ -89,9 +98,12 @@ pub const RxQueue = struct {
     }
 
     pub fn clear(self: *RxQueue, pool: anytype) void {
+        var cleared: u64 = 0;
         while (self.pop()) |entry| {
             pool.free(entry.pkt);
+            cleared += 1;
         }
+        self.cleared_packets += cleared;
         self.head = 0;
         self.tail = 0;
         self.count = 0;

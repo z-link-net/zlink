@@ -52,6 +52,12 @@ pub fn writeNextTx(engine: anytype, out: []u8) types.Error!usize {
 
 pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
     var stats = engine.stats;
+    var rx_queue_dropped: u64 = 0;
+    var rx_queue_cleared_packets: u64 = 0;
+    for (engine.rx.conn_rx_queues) |queue| {
+        rx_queue_dropped += queue.dropped_no_mem;
+        rx_queue_cleared_packets += queue.cleared_packets;
+    }
     stats.session_lookup_hits = engine.sessions.getLookupHits();
     stats.session_lookup_misses = engine.sessions.getLookupMisses();
     stats.listener_lookup_hits = engine.sessions.getListenerLookupHits();
@@ -62,6 +68,8 @@ pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
     stats.avg_listener_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(true);
     stats.tx_ring_depth = engine.tx.tx_ring.depth();
     stats.event_queue_depth = @intCast(engine.events.pending_event_count);
+    stats.rx_queue_dropped = rx_queue_dropped;
+    stats.rx_queue_cleared_packets = rx_queue_cleared_packets;
     stats.pool_available_2048 = engine.pool.available2048();
     stats.pool_available_512 = engine.pool.available512();
     stats.pool_available_256 = engine.pool.available256();

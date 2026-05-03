@@ -1520,6 +1520,29 @@ test "engine tx ring applies backpressure when configured depth is full" {
     try testing.expectEqual(@as(u64, 1), engine.getStats().tx_dropped_queue_full);
 }
 
+test "engine stats expose rx queue drop and clear counters" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_rx_frames_per_conn = 1;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    try enqueueOwnedPacketForTest(&engine, conn, "a");
+    try testing.expectError(types.Error.NoMem, enqueueOwnedPacketForTest(&engine, conn, "b"));
+
+    var stats = engine.getStats();
+    try testing.expectEqual(@as(u64, 1), stats.rx_queue_dropped);
+
+    try engine.close(conn);
+    stats = engine.getStats();
+    try testing.expect(stats.rx_queue_cleared_packets >= 1);
+}
+
 test "engine stats expose queue, pool and lookup observability" {
     const testing = std.testing;
 

@@ -51,6 +51,12 @@ pub const SessionTable = struct {
 
     sock_opts: []types.SockOpt,
 
+    lookup_stats_enabled: bool = true,
+    lookup_hits: u64 = 0,
+    lookup_misses: u64 = 0,
+    listener_lookup_hits: u64 = 0,
+    listener_lookup_misses: u64 = 0,
+
     next_socket_id: u32 = 1,
     next_pcb_id: u32 = 1,
     next_conn_generation: u32 = 1,
@@ -71,6 +77,82 @@ pub const SessionTable = struct {
 
     pub fn totalHandleSlots(self: *const SessionTable) usize {
         return @as(usize, self.tcp_slot_count + self.udp_slot_count + 1);
+    }
+
+    inline fn recordLookupHit(self: *const SessionTable) void {
+        const mutable: *SessionTable = @constCast(self);
+        if (mutable.lookup_stats_enabled) mutable.lookup_hits += 1;
+    }
+
+    inline fn recordLookupMiss(self: *const SessionTable) void {
+        const mutable: *SessionTable = @constCast(self);
+        if (mutable.lookup_stats_enabled) mutable.lookup_misses += 1;
+    }
+
+    inline fn recordListenerLookupHit(self: *const SessionTable) void {
+        const mutable: *SessionTable = @constCast(self);
+        if (mutable.lookup_stats_enabled) mutable.listener_lookup_hits += 1;
+    }
+
+    inline fn recordListenerLookupMiss(self: *const SessionTable) void {
+        const mutable: *SessionTable = @constCast(self);
+        if (mutable.lookup_stats_enabled) mutable.listener_lookup_misses += 1;
+    }
+
+    fn bucketStats(table: anytype) struct { max_chain: u32, avg_depth_x100: u32 } {
+        var total_depth: u64 = 0;
+        var non_empty: u64 = 0;
+        var max_chain: u32 = 0;
+
+        for (table.buckets) |head_idx| {
+            var depth: u32 = 0;
+            var idx = head_idx;
+            var guard: usize = 0;
+            while (idx != INVALID_IDX and guard < table.hot.len) : (guard += 1) {
+                if (idx >= table.hot.len) break;
+                depth += 1;
+                idx = table.hot[idx].next;
+            }
+            if (depth > 0) {
+                total_depth += depth;
+                non_empty += 1;
+                if (depth > max_chain) max_chain = depth;
+            }
+        }
+
+        const avg_depth_x100: u32 = if (non_empty == 0)
+            0
+        else
+            @intCast((total_depth * 100) / non_empty);
+
+        return .{ .max_chain = max_chain, .avg_depth_x100 = avg_depth_x100 };
+    }
+
+    fn listenerBucketStats(self: *const SessionTable) struct { max_chain: u32, avg_depth_x100: u32 } {
+        var total_depth: u64 = 0;
+        var non_empty: u64 = 0;
+        var max_chain: u32 = 0;
+
+        for (self.listener_groups) |group| {
+            var depth: u32 = 0;
+            for (group.control, 0..) |ctrl, i| {
+                if (ctrl == 0x80) continue;
+                const slot_idx = group.slots[i];
+                if (slot_idx < self.tcp.hot.len and self.tcp.hot[slot_idx].in_use) depth += 1;
+            }
+            if (depth > 0) {
+                total_depth += depth;
+                non_empty += 1;
+                if (depth > max_chain) max_chain = depth;
+            }
+        }
+
+        const avg_depth_x100: u32 = if (non_empty == 0)
+            0
+        else
+            @intCast((total_depth * 100) / non_empty);
+
+        return .{ .max_chain = max_chain, .avg_depth_x100 = avg_depth_x100 };
     }
 
     fn makeTcpKeyV6(proto: core.Proto, local_ip: core.Ipv6Addr, local_port: core.Port, remote_ip: core.Ipv6Addr, remote_port: core.Port) types.PcbKeyV6 {
@@ -244,9 +326,17 @@ pub const SessionTable = struct {
     pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (opt_hash) |h| {
-            if (self.tcp.findByHash(key, h & self.tcp.mask)) |s| return s;
+            if (self.tcp.findByHash(key, h & self.tcp.mask)) |s| {
+                self.recordLookupHit();
+                return s;
+            }
         }
-        return self.tcp.find(key, self.hash_seed);
+        if (self.tcp.find(key, self.hash_seed)) |s| {
+            self.recordLookupHit();
+            return s;
+        }
+        self.recordLookupMiss();
+        return null;
     }
 
     pub fn findTcpConnForPacketFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
@@ -255,12 +345,24 @@ pub const SessionTable = struct {
 
     pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         if (family == .ipv6) {
-            if (self.tcp_v6_wildcard.get(local_port)) |idx| return &self.tcp.hot[idx];
-            if (self.tcp_v6_listeners.get(local_port)) |idx| return &self.tcp.hot[idx];
+            if (self.tcp_v6_wildcard.get(local_port)) |idx| {
+                self.recordListenerLookupHit();
+                return &self.tcp.hot[idx];
+            }
+            if (self.tcp_v6_listeners.get(local_port)) |idx| {
+                self.recordListenerLookupHit();
+                return &self.tcp.hot[idx];
+            }
+            self.recordListenerLookupMiss();
             return null;
         }
         const key = types.PcbKey{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        return self.tcp.find(key, self.hash_seed);
+        if (self.tcp.find(key, self.hash_seed)) |s| {
+            self.recordListenerLookupHit();
+            return s;
+        }
+        self.recordListenerLookupMiss();
+        return null;
     }
 
     pub fn findTcpWildcardConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
@@ -269,8 +371,12 @@ pub const SessionTable = struct {
             if (session.state == .listening) continue;
             if (session.addr_family != family) continue;
             if (session.key.local_port != local_port) continue;
-            if (session.key.remote_port == 0) return session;
+            if (session.key.remote_port == 0) {
+                self.recordLookupHit();
+                return session;
+            }
         }
+        self.recordLookupMiss();
         return null;
     }
 
@@ -281,7 +387,12 @@ pub const SessionTable = struct {
     pub fn findUdpByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         if (family == .ipv6) return self.findUdpByLocalPort6(local_port);
         const key = types.PcbKey{ .proto = .udp, .family = family, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        return self.udp.find(key, self.hash_seed);
+        if (self.udp.find(key, self.hash_seed)) |s| {
+            self.recordListenerLookupHit();
+            return s;
+        }
+        self.recordListenerLookupMiss();
+        return null;
     }
 
     pub fn findUdpByLocalPort(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
@@ -290,24 +401,37 @@ pub const SessionTable = struct {
 
     pub fn findUdpByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         const key = types.PcbKey{ .proto = .udp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
-        if (self.udp.find(key, self.hash_seed)) |s| return s;
+        if (self.udp.find(key, self.hash_seed)) |s| {
+            self.recordLookupHit();
+            return s;
+        }
         return self.findUdpByLocalPortFamily(local_port, family);
     }
 
     pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
         if (self.tcp_v6_exact.get(makeTcpKeyV6(.tcp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port))) |idx| {
+            self.recordLookupHit();
             return &self.tcp.hot[idx];
         }
+        self.recordLookupMiss();
         return null;
     }
 
     pub fn findTcpListenerByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*TcpSessionEntry {
-        if (self.tcp_v6_listeners.get(local_port)) |idx| return &self.tcp.hot[idx];
+        if (self.tcp_v6_listeners.get(local_port)) |idx| {
+            self.recordListenerLookupHit();
+            return &self.tcp.hot[idx];
+        }
+        self.recordListenerLookupMiss();
         return null;
     }
 
     pub fn findUdpByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
-        if (self.udp_v6_wildcard.get(local_port)) |idx| return &self.udp.hot[idx];
+        if (self.udp_v6_wildcard.get(local_port)) |idx| {
+            self.recordListenerLookupHit();
+            return &self.udp.hot[idx];
+        }
+        self.recordListenerLookupMiss();
         return null;
     }
 
@@ -479,40 +603,37 @@ pub const SessionTable = struct {
     }
 
     pub fn setLookupStatsEnabled(self: *SessionTable, enabled: bool) void {
-        _ = self;
-        _ = enabled;
+        self.lookup_stats_enabled = enabled;
     }
 
     pub fn getLookupHits(self: *const SessionTable) u64 {
-        _ = self;
-        return 0;
+        return self.lookup_hits;
     }
 
     pub fn getLookupMisses(self: *const SessionTable) u64 {
-        _ = self;
-        return 0;
+        return self.lookup_misses;
     }
 
     pub fn getListenerLookupHits(self: *const SessionTable) u64 {
-        _ = self;
-        return 0;
+        return self.listener_lookup_hits;
     }
 
     pub fn getListenerLookupMisses(self: *const SessionTable) u64 {
-        _ = self;
-        return 0;
+        return self.listener_lookup_misses;
     }
 
     pub fn getMaxCollisionChainLength(self: *const SessionTable, listener: bool) u32 {
-        _ = self;
-        _ = listener;
-        return 0;
+        if (listener) return self.listenerBucketStats().max_chain;
+        const tcp_stats = bucketStats(self.tcp);
+        const udp_stats = bucketStats(self.udp);
+        return @max(tcp_stats.max_chain, udp_stats.max_chain);
     }
 
     pub fn getAverageBucketDepthX100(self: *const SessionTable, listener: bool) u32 {
-        _ = self;
-        _ = listener;
-        return 0;
+        if (listener) return self.listenerBucketStats().avg_depth_x100;
+        const tcp_stats = bucketStats(self.tcp);
+        const udp_stats = bucketStats(self.udp);
+        return @max(tcp_stats.avg_depth_x100, udp_stats.avg_depth_x100);
     }
 
     pub fn prefetchByHash(self: *const SessionTable, hash: u32) void {

@@ -62,6 +62,14 @@ fn drainTxForTest(engine: *Engine) void {
     }
 }
 
+fn flushTxCountForTest(engine: *Engine) usize {
+    var out: [64]*buffer_mod.PacketBuf = undefined;
+    const n = engine.flushTx(out[0..]);
+    var i: usize = 0;
+    while (i < n) : (i += 1) engine.getPool().free(out[i]);
+    return n;
+}
+
 fn enqueueOwnedPacketForTest(engine: *Engine, conn: ConnHandle, payload: []const u8) types.Error!void {
     const pkt = try engine.getPool().alloc(0, @intCast(payload.len));
     errdefer engine.getPool().free(pkt);
@@ -306,6 +314,80 @@ test "engine ingestFrame auto replies to ICMPv6 echo request" {
     try testing.expectEqualSlices(u8, frame[58..67], out[58..67]);
 }
 
+test "engine ingestFrame updates ndp cache from icmpv6 router advert" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var frame: [14 + 40 + 24]u8 = [_]u8{0} ** (14 + 40 + 24);
+    const src_mac = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+    frame[6] = src_mac[0];
+    frame[7] = src_mac[1];
+    frame[8] = src_mac[2];
+    frame[9] = src_mac[3];
+    frame[10] = src_mac[4];
+    frame[11] = src_mac[5];
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+    frame[14] = 0x60;
+    frame[18] = 0x00;
+    frame[19] = 0x18;
+    frame[20] = 58;
+    frame[21] = 64;
+    frame[22] = 0xfe;
+    frame[23] = 0x80;
+    frame[37] = 0x01;
+    frame[38] = 0xff;
+    frame[39] = 0x02;
+    frame[53] = 0x01;
+    frame[54] = 134;
+    frame[55] = 0;
+    frame[58] = 64;
+    frame[59] = 0x80;
+    frame[60] = 0x07;
+    frame[61] = 0x08;
+    frame[70] = 1;
+    frame[71] = 1;
+    frame[72] = src_mac[0];
+    frame[73] = src_mac[1];
+    frame[74] = src_mac[2];
+    frame[75] = src_mac[3];
+    frame[76] = src_mac[4];
+    frame[77] = src_mac[5];
+
+    var src_ip: types.Ipv6Addr = [_]u8{0} ** 16;
+    var dst_ip: types.Ipv6Addr = [_]u8{0} ** 16;
+    @memcpy(&src_ip, frame[22..38]);
+    @memcpy(&dst_ip, frame[38..54]);
+    var l4_buf = buffer_mod.Buffer{
+        .buf_addr = &frame,
+        .data_off = 14 + 40,
+        .data_len = 24,
+        .buf_len = frame.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const csum = icmpv6_mod.checksumIpv6(src_ip, dst_ip, buffer_mod.sliceConst(&l4_buf));
+    frame[56] = @truncate(csum >> 8);
+    frame[57] = @truncate(csum);
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, ev.typ);
+    try testing.expectEqual(EventL4Proto.icmpv6, ev.l4_proto.?);
+
+    const mac = engine.getNdpCache().lookup(src_ip, 0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, &src_mac, &mac);
+}
+
 test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {
     const testing = std.testing;
 
@@ -471,6 +553,68 @@ test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
     try testing.expect(ev.conn != null);
     try testing.expectEqual(conn.slot, ev.conn.?.slot);
     try testing.expectEqual(@as(u32, 5), ev.readable_bytes);
+}
+
+test "engine tcp delayed ack flushes after four in-order payload packets" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+    try engine.setTcpRecvNext(conn, 1);
+
+    const frames = [_][14 + 20 + 20 + 5]u8{
+        [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0x08, 0x00, 0x45, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01, 0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34, 0x1f, 0x90, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x50, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 'h', 'e', 'l', 'l', 'o' },
+        [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0x08, 0x00, 0x45, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01, 0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34, 0x1f, 0x90, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x02, 0x50, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 'w', 'o', 'r', 'l', 'd' },
+        [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0x08, 0x00, 0x45, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01, 0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34, 0x1f, 0x90, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x02, 0x50, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 'a', 'b', 'c', 'd', 'e' },
+        [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0x08, 0x00, 0x45, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01, 0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34, 0x1f, 0x90, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x02, 0x50, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, '1', '2', '3', '4', '5' },
+    };
+
+    for (frames, 0..) |frame, idx| {
+        try ingestOneForTest(&engine, frame[0..]);
+        _ = engine.pollEvent();
+        if (idx < 3) {
+            try testing.expectEqual(@as(usize, 0), flushTxCountForTest(&engine));
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 1), flushTxCountForTest(&engine));
+}
+
+test "engine tcp out-of-order payload triggers immediate ack" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+    try engine.setTcpRecvNext(conn, 1);
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x2d,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x06,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        'o',  'o',  'o',  'o',  'o',
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+    _ = engine.pollEvent();
+    try testing.expectEqual(@as(usize, 1), flushTxCountForTest(&engine));
 }
 
 test "engine ingestFrame can classify tcp ack for an existing connection" {

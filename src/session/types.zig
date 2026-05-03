@@ -105,12 +105,7 @@ pub const PcbKey = struct {
 
 /// 对外地址结构
 /// External address structure
-pub const SockAddr = struct {
-    /// IPv4 地址
-    ip: core.Ipv4Addr,
-    /// 端口号
-    port: core.Port,
-};
+pub const SockAddr = core.SockAddr;
 
 /// 引擎导出的事件类型
 /// Engine-exported event types

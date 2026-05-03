@@ -563,6 +563,19 @@ const SessionRxOutcome = struct {
     event_type: ?EventType = null,
 };
 
+inline fn shouldFlushAckNow(tcp_ctrl: *const session_table_mod.TcpSession, force_immediate: bool) bool {
+    return force_immediate or tcp_ctrl.unacked_pkts >= 4 or tcp_ctrl.rcv_wnd == 0;
+}
+
+inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Session, l3_proto: EventL3Proto, force_immediate: bool) void {
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    tcp_ctrl.unacked_pkts += 1;
+    if (shouldFlushAckNow(tcp_ctrl, force_immediate)) {
+        enqueueTemplatedAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
+        tcp_ctrl.unacked_pkts = 0;
+    }
+}
+
 /// ACK-only hot path: single mask check replaces 10+ serial conditions
 inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or has_payload) return false;
@@ -643,11 +656,7 @@ fn processMatchedSession(
             outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, self.getPool(), self.cfg.tcp.ooo_mode);
 
             self.sessions.getTcpCtrl(session).rcv_wnd = ring.available();
-            self.sessions.getTcpCtrl(session).unacked_pkts += 1;
-            if (self.sessions.getTcpCtrl(session).unacked_pkts >= 4) {
-                enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
-                self.sessions.getTcpCtrl(session).unacked_pkts = 0;
-            }
+            noteDeliveredDataAck(self, session, l3_proto, false);
         } else {
             self.sessions.getTcpCtrl(session).rcv_wnd = 0;
             self.stats.dropped_frames += 1;
@@ -695,6 +704,12 @@ fn processMatchedSession(
         };
         outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, self.getPool(), ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
+        tcp_ctrl.rcv_wnd = ring.available();
+        if (outcome.delivered > 0) {
+            noteDeliveredDataAck(self, session, l3_proto, false);
+        } else {
+            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        }
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         if (outcome.delivered > 0) outcome.event_type = .recv_ready;
@@ -786,6 +801,12 @@ fn processMatchedSession(
         };
         outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, self.getPool(), ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
+        self.sessions.getTcpCtrl(session).rcv_wnd = ring.available();
+        if (outcome.delivered > 0) {
+            noteDeliveredDataAck(self, session, l3_proto, false);
+        } else {
+            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        }
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {
             outcome.event_type = .recv_ready;

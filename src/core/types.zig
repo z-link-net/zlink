@@ -8,6 +8,10 @@ pub const Ipv4Addr = u32;
 pub const Ipv6Addr = [16]u8;
 pub const MacAddr = [6]u8;
 pub const CoreId = u16;
+pub const SockAddr = struct {
+    ip: Ipv4Addr,
+    port: Port,
+};
 
 /// 协议类型
 /// Protocol types

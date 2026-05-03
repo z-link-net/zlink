@@ -337,6 +337,7 @@ pub const Engine = struct {
     sessions: SessionTable,
     routes: *route_mod.RouteTable,
     arp_cache: arp_mod.ArpCache,
+    ndp_cache: icmpv6_mod.NeighborCache,
     timer: Timer,
     cc: traits_mod.CongestionControl,
     rx: RxRuntime,
@@ -459,6 +460,7 @@ pub const Engine = struct {
         sessions: session_table_mod.SessionTable,
         routes: *route_mod.RouteTable,
         arp_cache: arp_mod.ArpCache,
+        ndp_cache: icmpv6_mod.NeighborCache,
         timer: Timer,
         cc: traits_mod.CongestionControl,
         runtime_state: InitRuntimeState,
@@ -472,6 +474,7 @@ pub const Engine = struct {
         out.sessions = sessions;
         out.routes = routes;
         out.arp_cache = arp_cache;
+        out.ndp_cache = ndp_cache;
         out.timer = timer;
         out.cc = cc;
         out.rx = .{
@@ -539,6 +542,7 @@ pub const Engine = struct {
         errdefer routes.deinit();
 
         const arp_cache = arp_mod.ArpCache.init();
+        const ndp_cache = icmpv6_mod.NeighborCache.init();
         var syn_cookie_key: [16]u8 = undefined;
         if (builtin.is_test) {
             @memcpy(&syn_cookie_key, "ZLinkSecretKey12");
@@ -546,7 +550,7 @@ pub const Engine = struct {
             platform.random(platform.ctx, &syn_cookie_key);
         }
 
-        populateEngine(out, allocator, cfg, platform, sessions, routes, arp_cache, timer, cc, runtime_state, tx_ring, pool, syn_cookie_key);
+        populateEngine(out, allocator, cfg, platform, sessions, routes, arp_cache, ndp_cache, timer, cc, runtime_state, tx_ring, pool, syn_cookie_key);
     }
 
     /// 释放协议引擎资源
@@ -1536,8 +1540,12 @@ pub const Engine = struct {
         return &self.arp_cache;
     }
 
-    /// 重传 ARP 挂起的报文
+    pub fn getNdpCache(self: *Engine) *icmpv6_mod.NeighborCache {
+        return &self.ndp_cache;
+    }
+
     fn replayArpPending(self: *Engine, ip: types.Ipv4Addr, mac: types.MacAddr) void {
+
         const entry = self.arp_cache.get(ip) orelse return;
         var curr = entry.pending_queue;
         entry.pending_queue = null;
@@ -1698,6 +1706,8 @@ pub const Engine = struct {
         const msg = icmpv6_mod.parseEcho(buf) catch |err| {
             return err;
         };
+
+        try icmpv6_mod.handleMsg(&self.ndp_cache, buf, src_ip, self.last_now_ns);
 
         if (msg.hdr.msg_type == icmpv6_mod.ICMPV6_ECHO_REQUEST) {
             if (icmp_impl.shouldRateLimitIcmp(

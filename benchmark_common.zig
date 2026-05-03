@@ -408,30 +408,11 @@ pub fn runTcpTxBenchmarkForTests(allocator: std.mem.Allocator) !void {
 pub fn runTcpTxBenchmarkDirect(allocator: std.mem.Allocator) !void {
     var cfg = benchmarkConfigTcp();
     cfg.ipv6_addr = [_]u8{0} ** 16;
-
-    const repeat_count = 3;
-    var tx_samples = BenchmarkSample.init();
-    var v6_samples = BenchmarkSample.init();
-    var rx_samples = BenchmarkSample.init();
-    var run: usize = 0;
-
-    while (run < repeat_count) : (run += 1) {
-        var engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
-        defer engine.deinit();
-        tx_samples.add(try runTcpTxBenchmarkWithEngine(&engine));
-        v6_samples.add(try runTcpV6TxBenchmarkWithEngine(&engine));
-        rx_samples.add(try runTcpRxBenchmarkWithEngine(&engine));
-    }
-
-    std.debug.print(
-        "\n=== TCP Summary ({d} runs) ===\nTX: min={d:2.3} avg={d:2.3} max={d:2.3} Mpps\nV6: min={d:2.3} avg={d:2.3} max={d:2.3} Mpps\nRX: min={d:2.3} avg={d:2.3} max={d:2.3} Mpps\n",
-        .{
-            repeat_count,
-            tx_samples.min(), tx_samples.avg(), tx_samples.max(),
-            v6_samples.min(), v6_samples.avg(), v6_samples.max(),
-            rx_samples.min(), rx_samples.avg(), rx_samples.max(),
-        },
-    );
+    var engine = try engine_mod.Engine.initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
+    defer engine.deinit();
+    _ = try runTcpTxBenchmarkWithEngine(&engine);
+    _ = try runTcpV6TxBenchmarkWithEngine(&engine);
+    _ = try runTcpRxBenchmarkWithEngine(&engine);
 }
 
 pub fn runUdpRxV4BenchmarkDirect(allocator: std.mem.Allocator) !void {

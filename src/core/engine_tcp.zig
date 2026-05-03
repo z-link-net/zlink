@@ -866,18 +866,8 @@ pub fn handleTcpRx(
                     } else {
                         self.stats.tcp_flow_cache_misses += 1;
                     }
-                    if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |s| {
-                        break :blk s;
-                    }
-                    if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |s| {
-                        break :blk s;
-                    }
-                    break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
                 }
-                if (self.sessions.findTcpConnByTupleUnified(tcp.hdr.dst_port, tcp.hdr.src_port, family, src_ip, src_ip6)) |s| {
-                    break :blk s;
-                }
-                break :blk self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+                break :blk self.sessions.findTcpConnForPacketUnified(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash, src_ip6);
             };
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
 
@@ -926,22 +916,13 @@ pub fn handleTcpRx(
                 matched_conn = cached_conn;
             } else {
                 self.stats.tcp_flow_cache_misses += 1;
-                if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash)) |session| {
-                    matched_conn = session.connHandle();
-                } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
-                    matched_conn = session.connHandle();
-                } else if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
+                if (self.sessions.findTcpConnForPacketUnified(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash, src_ip6)) |session| {
                     matched_conn = session.connHandle();
                 }
             }
         } else {
-            if (self.sessions.findTcpConnByTupleUnified(tcp.hdr.dst_port, tcp.hdr.src_port, family, src_ip, src_ip6)) |session| {
+            if (self.sessions.findTcpConnForPacketUnified(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash, src_ip6)) |session| {
                 matched_conn = session.connHandle();
-            }
-            if (matched_conn == null) {
-                if (self.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)) |session| {
-                    matched_conn = session.connHandle();
-                }
             }
         }
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);

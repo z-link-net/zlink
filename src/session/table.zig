@@ -343,6 +343,18 @@ pub const SessionTable = struct {
         return self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash);
     }
 
+    pub fn findTcpConnForPacketUnified(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
+        if (family == .ipv4) {
+            if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
+            if (self.findTcpWildcardConnByLocalPortFamily(local_port, family)) |s| return s;
+            return self.findTcpConnByLocalPortFamily(local_port, family);
+        }
+        if (remote_ip6) |ip6| {
+            if (self.findTcpConnByTuple6(local_port, ip6, remote_port)) |s| return s;
+        }
+        return self.findTcpConnByLocalPortFamily(local_port, family);
+    }
+
     pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         if (family == .ipv6) {
             if (self.tcp_v6_wildcard.get(local_port)) |idx| {
@@ -820,6 +832,8 @@ test "session table unified IPv6 listener lookup" {
     const session = table.getByListenerHandle(listener).?;
 
     try testing.expectEqual(session, table.findTcpListenerUnified(8080, .ipv6).?);
+    try testing.expectEqual(@as(u64, 1), table.getListenerLookupHits());
+    try testing.expectEqual(@as(u64, 0), table.getListenerLookupMisses());
 }
 
 test "session table unified IPv6 exact tuple lookup" {
@@ -833,4 +847,20 @@ test "session table unified IPv6 exact tuple lookup" {
     const session = table.getByConnHandle(conn).?;
 
     try testing.expectEqual(session, table.findTcpConnByTupleUnified(session.key.local_port, 443, .ipv6, 0, remote_ip6).?);
+    try testing.expectEqual(@as(u64, 1), table.getLookupHits());
+    try testing.expectEqual(@as(u64, 0), table.getLookupMisses());
+}
+
+test "session table unified IPv6 lookup miss counters" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    try testing.expect(table.findTcpConnByTupleUnified(8080, 443, .ipv6, 0, remote_ip6) == null);
+    try testing.expectEqual(@as(u64, 1), table.getLookupMisses());
+
+    try testing.expect(table.findTcpListenerUnified(8080, .ipv6) == null);
+    try testing.expectEqual(@as(u64, 1), table.getListenerLookupMisses());
 }

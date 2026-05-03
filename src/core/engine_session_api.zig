@@ -912,125 +912,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     }
 }
 
-pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
-    const buf = self.allocPacket(meta.frame_len) catch {
-        self.stats.pool_alloc_failures += 1;
-        return types.Error.NoMem;
-    };
-    errdefer self.getPool().free(buf);
-    buf.data_off = 0;
-    buf.data_len = 0;
-    buf.next = null;
-    buf.seq = 0;
-    buf.tx_time_ns = 0;
-
-    if (meta.l4_proto == .tcp and conn != null) {
-        if (self.sessions.getByConnHandle(conn.?)) |session| {
-            const tcp_ctrl = self.sessions.getTcpCtrl(session);
-            if (tcp_ctrl.ack_template_valid and meta.l3_proto == .ipv4) {
-                // FAST PATH: 使用模板
-                const frame = buf.buf_addr[0..meta.frame_len];
-                @memcpy(frame[0..54], &tcp_ctrl.ack_template);
-                @memcpy(frame[54..], payload);
-
-                // 更新 IP Total Len (Offset 16)
-                std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
-                // 更新 TCP Seq (Offset 38)
-                std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
-                // 更新 TCP Ack (Offset 42)
-                std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
-
-                if (!self.cfg.offload.tx_tcp_checksum) {
-                    const tcp_off = 14 + 20;
-                    std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
-                    const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
-                    const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
-                    const tcp_len: u16 = @intCast(meta.frame_len - tcp_off);
-                    const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..meta.frame_len]);
-                    std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
-                }
-                if (!self.cfg.offload.tx_ip_checksum) {
-                    frame[24] = 0;
-                    frame[25] = 0;
-                    const ip_hdr_len: u16 = @intCast((frame[14] & 0x0F) * 4);
-                    const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14 .. 14 + ip_hdr_len]);
-                    std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
-                }
-
-                buf.data_off = 0;
-                buf.data_len = meta.frame_len;
-                buf.next = null;
-
-                if (!self.tx.tx_ring.push(buf)) {
-                    self.stats.tx_dropped_queue_full += 1;
-                    self.getPool().free(buf);
-                    return types.Error.NoMem;
-                }
-                self.stats.tx_frames += 1;
-
-                if (meta.payload_len > 0) {
-                    const is_first = tcp_ctrl.rtx_list == null;
-                    buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                    tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
-                    tcp_ctrl.snd_nxt +%= meta.payload_len;
-
-                    if (is_first) {
-                        const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
-                    }
-                }
-                return;
-            }
-        }
-    }
-
-    if (meta.l4_proto == .udp and conn != null) {
-        if (self.sessions.getByUdpConnHandle(conn.?)) |session| {
-            const udp_ctrl = self.sessions.getUdpCtrl(session);
-            if (udp_ctrl.tx_template_valid and meta.l3_proto == .ipv4) {
-                const frame = buf.buf_addr[0..meta.frame_len];
-                @memcpy(frame[0..42], &udp_ctrl.tx_template);
-                @memcpy(frame[42..], payload);
-
-                std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
-                const udp_len: u16 = udp_mod.UDP_HDR_SIZE + meta.payload_len;
-                std.mem.writeInt(u16, frame[38..40], udp_len, .big);
-
-                if (!self.cfg.offload.tx_udp_checksum) {
-                    const src_ip = std.mem.readInt(u32, frame[26..30], .big);
-                    const dst_ip_raw = std.mem.readInt(u32, frame[30..34], .big);
-                    const udp_checksum = udp_mod.checksumIpv4(src_ip, dst_ip_raw, udp_len, frame[34..meta.frame_len]);
-                    std.mem.writeInt(u16, frame[40..42], udp_checksum, .big);
-                } else {
-                    std.mem.writeInt(u16, frame[40..42], 0, .big);
-                }
-
-                if (!self.cfg.offload.tx_ip_checksum) {
-                    frame[24] = 0;
-                    frame[25] = 0;
-                    const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14..34]);
-                    std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
-                }
-
-                buf.data_off = 0;
-                buf.data_len = meta.frame_len;
-                buf.next = null;
-
-                if (!self.tx.tx_ring.push(buf)) {
-                    self.stats.tx_dropped_queue_full += 1;
-                    self.getPool().free(buf);
-                    return types.Error.NoMem;
-                }
-                self.stats.tx_frames += 1;
-                return;
-            }
-        }
-    }
-
-    const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);
-    buf.data_off = 0;
-    buf.data_len = @intCast(frame_len);
-
+fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle) types.Error!void {
     if (!self.tx.tx_ring.push(buf)) {
         self.getPool().free(buf);
         self.stats.tx_dropped_queue_full += 1;
@@ -1056,6 +938,109 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     }
 
     self.tx.pending_tx = meta;
+}
+
+fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta, payload: []const u8, buf: *buffer_mod.PacketBuf) bool {
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    if (!tcp_ctrl.ack_template_valid or meta.l3_proto != .ipv4) return false;
+
+    const frame = buf.buf_addr[0..meta.frame_len];
+    @memcpy(frame[0..54], &tcp_ctrl.ack_template);
+    @memcpy(frame[54..], payload);
+
+    std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
+    std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
+    std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
+
+    if (!self.cfg.offload.tx_tcp_checksum) {
+        const tcp_off = 14 + 20;
+        std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
+        const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
+        const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
+        const tcp_len: u16 = @intCast(meta.frame_len - tcp_off);
+        const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..meta.frame_len]);
+        std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
+    }
+    if (!self.cfg.offload.tx_ip_checksum) {
+        frame[24] = 0;
+        frame[25] = 0;
+        const ip_hdr_len: u16 = @intCast((frame[14] & 0x0F) * 4);
+        const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14 .. 14 + ip_hdr_len]);
+        std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+    }
+
+    buf.data_off = 0;
+    buf.data_len = meta.frame_len;
+    buf.next = null;
+    return true;
+}
+
+fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta, payload: []const u8, buf: *buffer_mod.PacketBuf) bool {
+    const udp_ctrl = self.sessions.getUdpCtrl(session);
+    if (!udp_ctrl.tx_template_valid or meta.l3_proto != .ipv4) return false;
+
+    const frame = buf.buf_addr[0..meta.frame_len];
+    @memcpy(frame[0..42], &udp_ctrl.tx_template);
+    @memcpy(frame[42..], payload);
+
+    std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
+    const udp_len: u16 = udp_mod.UDP_HDR_SIZE + meta.payload_len;
+    std.mem.writeInt(u16, frame[38..40], udp_len, .big);
+
+    if (!self.cfg.offload.tx_udp_checksum) {
+        const src_ip = std.mem.readInt(u32, frame[26..30], .big);
+        const dst_ip_raw = std.mem.readInt(u32, frame[30..34], .big);
+        const udp_checksum = udp_mod.checksumIpv4(src_ip, dst_ip_raw, udp_len, frame[34..meta.frame_len]);
+        std.mem.writeInt(u16, frame[40..42], udp_checksum, .big);
+    } else {
+        std.mem.writeInt(u16, frame[40..42], 0, .big);
+    }
+
+    if (!self.cfg.offload.tx_ip_checksum) {
+        frame[24] = 0;
+        frame[25] = 0;
+        const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14..34]);
+        std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+    }
+
+    buf.data_off = 0;
+    buf.data_len = meta.frame_len;
+    buf.next = null;
+    return true;
+}
+
+pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
+    const buf = self.allocPacket(meta.frame_len) catch {
+        self.stats.pool_alloc_failures += 1;
+        return types.Error.NoMem;
+    };
+    errdefer self.getPool().free(buf);
+    buf.data_off = 0;
+    buf.data_len = 0;
+    buf.next = null;
+    buf.seq = 0;
+    buf.tx_time_ns = 0;
+
+    if (meta.l4_proto == .tcp and conn != null) {
+        if (self.sessions.getByConnHandle(conn.?)) |session| {
+            if (tryBuildTemplatedTcpFrame(self, session, meta, payload, buf)) {
+                return finalizeQueuedTx(self, buf, meta, conn);
+            }
+        }
+    }
+
+    if (meta.l4_proto == .udp and conn != null) {
+        if (self.sessions.getByUdpConnHandle(conn.?)) |session| {
+            if (tryBuildTemplatedUdpFrame(self, session, meta, payload, buf)) {
+                return finalizeQueuedTx(self, buf, meta, conn);
+            }
+        }
+    }
+
+    const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);
+    buf.data_off = 0;
+    buf.data_len = @intCast(frame_len);
+    return finalizeQueuedTx(self, buf, meta, conn);
 }
 
 fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port: u16, dst_mac: [6]u8, cfg: anytype) void {

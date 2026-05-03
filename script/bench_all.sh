@@ -33,6 +33,9 @@ run_bench "UDP Direct Benchmark" "zig build bench-udp-direct"
 # 3. Warm benchmark (compatibility trend only)
 run_bench "Warm Benchmark" "zig build bench-warm"
 
+# 4. Perf release suite (regression-oriented)
+run_bench "Perf Release Suite" "zig build test-perf-release"
+
 echo -e "\n${BLUE}===============================================${NC}"
 echo -e "${BLUE}                压测与分析完成                 ${NC}"
 echo -e "${BLUE}===============================================${NC}"

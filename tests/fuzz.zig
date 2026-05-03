@@ -8,10 +8,14 @@ var tick_counter: u64 = 0;
 fn initFuzzEngine(allocator: std.mem.Allocator, engine: *zlink.Engine) !void {
     var cfg = zlink.defaultConfig();
     cfg.debug_mode = false;
+    cfg.ipv6_addr = [_]u8{0} ** 16;
     try zlink.Engine.initInto(engine, allocator, cfg);
     _ = engine.listen(80) catch {};
+    _ = engine.listen6(80) catch {};
     _ = engine.connect(0xC0A80102, 443) catch {};
+    _ = engine.connect6([_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 443) catch {};
     _ = engine.openUdp(53) catch {};
+    _ = engine.openUdp6(53) catch {};
 }
 
 fn ingestOne(engine: *zlink.Engine, bytes: []const u8, now_ns: u64) void {
@@ -30,7 +34,7 @@ fn ingestOne(engine: *zlink.Engine, bytes: []const u8, now_ns: u64) void {
 
 fn driveApiMutation(engine: *zlink.Engine, data: []const u8) void {
     if (data.len == 0) return;
-    const selector = data[0] % 6;
+    const selector = data[0] % 8;
     switch (selector) {
         0 => {
             _ = engine.pollEvent();
@@ -57,6 +61,15 @@ fn driveApiMutation(engine: *zlink.Engine, data: []const u8) void {
         },
         5 => {
             engine.advance(tick_counter) catch {};
+        },
+        6 => {
+            const slot: u32 = if (data.len > 1) @as(u32, data[1]) % 1024 else 0;
+            const conn = zlink.ConnHandle{ .slot = slot, .generation = 1 };
+            const payload = if (data.len > 2) data[2..] else data;
+            _ = engine.sendTo6(conn, [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 }, 9999, payload) catch {};
+        },
+        7 => {
+            _ = engine.pollEvent();
         },
         else => {},
     }

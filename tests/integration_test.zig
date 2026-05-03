@@ -230,6 +230,48 @@ test "integration: tcp three-way handshake" {
     try testing.expectEqual(server_conn, ack_ev.conn);
 }
 
+test "integration: ipv6 tcp three-way handshake" {
+    const testing = std.testing;
+
+    var server_cfg = zlink.defaultConfig();
+    server_cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    var client_cfg = zlink.defaultConfig();
+    client_cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
+    var server = try zlink.Engine.init(testing.allocator, server_cfg);
+    defer server.deinit();
+    var client = try zlink.Engine.init(testing.allocator, client_cfg);
+    defer client.deinit();
+
+    const listener = try server.listen6(80);
+    _ = try client.connect6(server_cfg.ipv6_addr.?, 80);
+
+    var client_tx: [1518]u8 = undefined;
+    const syn_frame_len = try client.writeNextTx(&client_tx);
+    try testing.expect(syn_frame_len > 0);
+    try ingestOne(&server, client_tx[0..syn_frame_len]);
+
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+
+    const server_conn = try server.accept(listener);
+    var server_tx: [1518]u8 = undefined;
+    const syn_ack_frame_len = try server.writeNextTx(&server_tx);
+    try testing.expect(syn_ack_frame_len > 0);
+    try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
+
+    var connect_ev: ?zlink.Event = null;
+    while (client.pollEvent()) |ev| {
+        if (ev.typ == .connected) {
+            connect_ev = ev;
+            break;
+        }
+    }
+    try testing.expect(connect_ev != null);
+    try testing.expect(server.sessions.getByConnHandle(server_conn) != null);
+}
+
 test "integration: tcp state machine basic transitions" {
     const testing = std.testing;
 

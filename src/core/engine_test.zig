@@ -1590,6 +1590,36 @@ test "engine enforces configured event queue capacity" {
     try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .recv_ready }));
 }
 
+test "engine sendBuf queues tcp payload and preserves caller payload bytes" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    session.tcp_state = .established;
+    engine.sessions.getTcpCtrl(session).dst_mac = [_]u8{ 6, 7, 8, 9, 10, 11 };
+    engine.sessions.getTcpCtrl(session).snd_nxt = 10;
+    engine.sessions.getTcpCtrl(session).rcv_nxt = 20;
+
+    var pkt = try engine.getPool().alloc(0, 0);
+    pkt.data_off = packetHeadroom(engine.cfg);
+    pkt.data_len = 0;
+    try buffer_mod.copyFrom(pkt, "payload");
+
+    try engine.sendBuf(conn, pkt);
+
+    var out: [1518]u8 = undefined;
+    const written = try engine.writeNextTx(out[0..]);
+    try testing.expect(written > 0);
+    try testing.expect(std.mem.indexOf(u8, out[0..written], "payload") != null);
+}
+
 test "engine sendTo returns NotFound on arp miss" {
     const testing = std.testing;
 

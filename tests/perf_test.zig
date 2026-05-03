@@ -615,12 +615,14 @@ test "perf: tcp rx multi-conn stress" {
 
     _ = try server.listen(8080);
     for (conns, 0..) |*c, idx| {
-        c.* = server.createAcceptedTcp(8080) catch |err| {
-            std.debug.print("\n[debug] Failed to create conn {d}: {s}\n", .{idx, @errorName(err)});
-            return err;
-        };
+        c.* = try server.createAcceptedTcp(8080);
         try server.setTcpRecvNext(c.*, 1000);
         if (server.sessions.getByConnHandle(c.*)) |session| {
+            session.tcp_state = .established;
+            session.fast_path_mask = 0b1111;
+            session.fast_path_expected = 0b1111;
+            const tcp_ctrl = server.sessions.getTcpCtrl(session);
+            tcp_ctrl.rcv_wnd = 65535;
             server.sessions.bindTcpConnTuple(
                 session,
                 0xC0A80102,
@@ -636,26 +638,18 @@ test "perf: tcp rx multi-conn stress" {
 
     const total_iterations = 120000;
     const payload: [100]u8 = [_]u8{'X'} ** 100;
-    const pkts = try std.heap.page_allocator.alloc(*zlink.buffer.PacketBuf, total_iterations);
-    defer std.heap.page_allocator.free(pkts);
+    const frame_len = 14 + 20 + 20 + payload.len;
+    const templates = try std.heap.page_allocator.alloc([160]u8, conn_count);
+    defer std.heap.page_allocator.free(templates);
 
-    for (pkts, 0..) |*pkt_ptr, idx| {
-        const conn_idx = idx % conn_count;
-        const pkt = server.pool.alloc(0, 512) catch |err| {
-            std.debug.print("\n[debug] Failed to alloc pkt {d}: {s}\n", .{idx, @errorName(err)});
-            return err;
-        };
-        pkt.data_off = pkt.buf_len;
-        pkt.data_len = 0;
-
-        var buf = zlink.buffer.Buffer.init(pkt.buf_addr);
-        buf.data_off = pkt.buf_len;
+    for (templates, 0..) |*storage, conn_idx| {
+        var buf = zlink.buffer.Buffer.init(storage[0..].ptr);
+        buf.data_off = @intCast(storage.len);
         buf.data_len = 0;
-        buf.buf_len = pkt.buf_len;
+        buf.buf_len = @intCast(storage.len);
         buf.refcnt = 1;
 
         try zlink.buffer.copyFrom(&buf, &payload);
-        // 为了模拟真实 lookup，我们需要不同的 IP/Port
         try zlink.tcp.write(&buf, .{
             .src_port = @as(u16, @intCast(10000 + conn_idx)),
             .dst_port = 8080,
@@ -668,57 +662,90 @@ test "perf: tcp rx multi-conn stress" {
         });
         try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0x01020304 + @as(u32, @intCast(conn_idx)), 0xC0A80102, @intFromEnum(zlink.Proto.tcp), @intCast(buf.data_len)));
         try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
-        pkt.data_off = buf.data_off;
-        pkt.data_len = buf.data_len;
-        pkt_ptr.* = pkt;
+
+        if (buf.data_len != frame_len) return error.TestUnexpectedResult;
+        const frame = zlink.buffer.sliceConst(&buf);
+        @memcpy(storage[0..frame.len], frame);
     }
 
-    var out_buf: [2048]u8 = undefined;
+    var out_bufs: [32]?*zlink.buffer.PacketBuf = undefined;
+    var events: [256]zlink.Event = undefined;
+
+    // 预热每个连接的 RX ring / event 路径，避免把首次分配成本算进吞吐
+    var warm_idx: usize = 0;
+    while (warm_idx < conn_count) {
+        try server.setTcpRecvNext(conns[warm_idx], 1000);
+        const pkt = try server.pool.alloc(0, 512);
+        @memcpy(pkt.buf_addr[0..frame_len], templates[warm_idx][0..frame_len]);
+        pkt.data_off = 0;
+        pkt.data_len = @intCast(frame_len);
+        var one = [_]*zlink.buffer.PacketBuf{pkt};
+        server.ingestBatch(one[0..], 0);
+
+        while (true) {
+            const ev_count = server.pollEvents(events[0..]);
+            if (ev_count == 0) break;
+            for (events[0..ev_count]) |ev| {
+                if (ev.typ == .recv_ready and ev.conn != null) {
+                    while (true) {
+                        const recv_n = server.recvBatch(ev.conn.?, out_bufs[0..]) catch |err| {
+                            if (err == error.WouldBlock) break;
+                            return err;
+                        };
+                        for (out_bufs[0..recv_n]) |maybe_pkt| {
+                            if (maybe_pkt) |p| server.releaseRxPacket(p);
+                        }
+                    }
+                }
+            }
+        }
+        warm_idx += 1;
+    }
+
     const start_ns = PerfTimer.nowNs();
 
-    const outer_loops = 500;
-    var loop: usize = 0;
-    while (loop < outer_loops) : (loop += 1) {
-        var i: usize = 0;
-        // 重置接收序列号以允许包复用（避免 PAWS 丢包）
-        for (conns) |c| {
-            try server.setTcpRecvNext(c, 1000);
+    var i: usize = 0;
+    while (i < total_iterations) {
+        const batch = @min(64, total_iterations - i);
+        var batch_pkts: [64]*zlink.buffer.PacketBuf = undefined;
+
+        for (0..batch) |j| {
+            const conn_idx = (i + j) % conn_count;
+            try server.setTcpRecvNext(conns[conn_idx], 1000);
+            const pkt = try server.pool.alloc(0, 512);
+            @memcpy(pkt.buf_addr[0..frame_len], templates[conn_idx][0..frame_len]);
+            pkt.data_off = 0;
+            pkt.data_len = @intCast(frame_len);
+            batch_pkts[j] = pkt;
         }
 
-        while (i < total_iterations) {
-            const batch = @min(64, total_iterations - i);
-            for (pkts[i .. i + batch]) |pkt| {
-                server.pool.ref(pkt);
-            }
-            server.ingestBatch(pkts[i .. i + batch], 0);
-            i += batch;
-        }
-        // 如果 ingestBatch free 了，我们就不能复用了。
-        // 我需要修改 ingestBatch 或者在 loop 里重新 alloc。
-        // 但重新 alloc 又会有 overhead。
-    }
+        server.ingestBatch(batch_pkts[0..batch], 0);
 
-    const ingest_ns = PerfTimer.nowNs() - start_ns;
-
-    _ = server.pollEvent();
-    const start_recv_ns = PerfTimer.nowNs();
-    for (conns) |c| {
         while (true) {
-            const n = recvInto(&server, c, out_buf[0..]) catch |err| {
-                if (err == error.WouldBlock) break;
-                return err;
-            };
-            _ = n;
+            const ev_count = server.pollEvents(events[0..]);
+            if (ev_count == 0) break;
+            for (events[0..ev_count]) |ev| {
+                if (ev.typ == .recv_ready and ev.conn != null) {
+                    while (true) {
+                        const recv_n = server.recvBatch(ev.conn.?, out_bufs[0..]) catch |err| {
+                            if (err == error.WouldBlock) break;
+                            return err;
+                        };
+                        for (out_bufs[0..recv_n]) |maybe_pkt| {
+                            if (maybe_pkt) |pkt| server.releaseRxPacket(pkt);
+                        }
+                    }
+                }
+            }
         }
+
+        i += batch;
     }
 
-    const recv_ns = PerfTimer.nowNs() - start_recv_ns;
-    const total_ns = ingest_ns + recv_ns;
+    const total_ns = PerfTimer.nowNs() - start_ns;
 
     std.debug.print("\n[perf] TCP RX Multi-Conn Stress (10000 conns)\n", .{});
     std.debug.print("  iterations : {d}\n", .{total_iterations});
-    std.debug.print("  ingest_ns  : {d} ns/pkt\n", .{ingest_ns / total_iterations});
-    std.debug.print("  recv_ns    : {d} ns/pkt (includes loop overhead)\n", .{recv_ns / total_iterations});
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
 }
@@ -770,11 +797,13 @@ test "perf: udp rx multi-conn stress" {
     const total_iterations = 120000;
     var conns: [conn_count]zlink.ConnHandle = undefined;
 
-    // 创建 10000 个 UDP 会话并预热 Ring
     for (0..conn_count) |i| {
         conns[i] = try server.openUdp(@intCast(10000 + i));
-        // 预热：发送一个包触发 ensureRxRing 避免在计时路径中分配内存
-        const p = try server.pool.alloc(0, 128);
+    }
+
+    var templates: [conn_count][128]u8 = undefined;
+    var frame_len: usize = 0;
+    for (0..conn_count) |i| {
         var raw: [128]u8 = [_]u8{0} ** 128;
         var buf = zlink.buffer.Buffer.init(&raw);
         buf.data_off = 64;
@@ -782,44 +811,46 @@ test "perf: udp rx multi-conn stress" {
         try zlink.udp.write(&buf, .{ .src_port = 54321, .dst_port = @intCast(10000 + i), .length = 8 + 32, .checksum = 0 });
         try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.udp), 8 + 32));
         try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
-        @memcpy(p.buf_addr[buf.data_off .. buf.data_off + buf.data_len], buf.buf_addr[buf.data_off .. buf.data_off + buf.data_len]);
-        p.data_off = buf.data_off;
-        p.data_len = buf.data_len;
-        var arr = [_]*zlink.buffer.PacketBuf{p};
-        server.ingestBatch(arr[0..], 0);
-        // 清理 Ring
-        const rp = try server.recvPacket(conns[i]);
-        server.releaseRxPacket(rp);
+        if (frame_len == 0) frame_len = buf.data_len;
+        @memcpy(templates[i][0..buf.data_len], raw[buf.data_off .. buf.data_off + buf.data_len]);
     }
 
-
-    var pkts: [total_iterations]*zlink.buffer.PacketBuf = undefined;
-    defer {
-        for (pkts) |p| server.pool.free(p);
-    }
-
-    for (0..total_iterations) |i| {
-        const conn_idx = i % conn_count;
-        const pkt = try server.pool.alloc(0, 128);
-        var raw: [128]u8 = [_]u8{0} ** 128;
-        var buf = zlink.buffer.Buffer.init(&raw);
-        buf.data_off = 64;
-        buf.buf_len = 128;
-        try zlink.udp.write(&buf, .{ .src_port = 54321, .dst_port = @intCast(10000 + conn_idx), .length = 8 + 32, .checksum = 0 });
-        try zlink.ipv4.write(&buf, zlink.ipv4.buildHeader(0xC0A80101, 0xC0A80102, @intFromEnum(zlink.Proto.udp), 8 + 32));
-        try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
-        
-        @memcpy(pkt.buf_addr[buf.data_off .. buf.data_off + buf.data_len], buf.buf_addr[buf.data_off .. buf.data_off + buf.data_len]);
-        pkt.data_off = buf.data_off;
-        pkt.data_len = buf.data_len;
-        pkts[i] = pkt;
-    }
-
+    var events: [256]zlink.Event = undefined;
+    var out_bufs: [32]?*zlink.buffer.PacketBuf = undefined;
     const timer = PerfTimer.begin();
     var i: usize = 0;
-    while (i < total_iterations) : (i += 64) {
+    while (i < total_iterations) {
         const batch = @min(64, total_iterations - i);
-        server.ingestBatch(pkts[i .. i + batch], 0);
+        var batch_pkts: [64]*zlink.buffer.PacketBuf = undefined;
+
+        for (0..batch) |j| {
+            const conn_idx = (i + j) % conn_count;
+            const pkt = try server.pool.alloc(0, 128);
+            @memcpy(pkt.buf_addr[64 .. 64 + frame_len], templates[conn_idx][0..frame_len]);
+            pkt.data_off = 64;
+            pkt.data_len = @intCast(frame_len);
+            batch_pkts[j] = pkt;
+        }
+
+        server.ingestBatch(batch_pkts[0..batch], 0);
+        while (true) {
+            const ev_count = server.pollEvents(events[0..]);
+            if (ev_count == 0) break;
+            for (events[0..ev_count]) |ev| {
+                if (ev.typ == .recv_ready and ev.conn != null) {
+                    while (true) {
+                        const recv_n = server.recvBatch(ev.conn.?, out_bufs[0..]) catch |err| {
+                            if (err == error.WouldBlock) break;
+                            return err;
+                        };
+                        for (out_bufs[0..recv_n]) |maybe_pkt| {
+                            if (maybe_pkt) |pkt| server.releaseRxPacket(pkt);
+                        }
+                    }
+                }
+            }
+        }
+
         i += batch;
     }
     const total_ns = timer.elapsedNs();

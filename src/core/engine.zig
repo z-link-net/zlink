@@ -69,6 +69,7 @@ const tcp_impl = @import("engine_tcp.zig");
 const icmp_impl = @import("engine_icmp.zig");
 const helpers = @import("engine_helpers.zig");
 const event_api = @import("engine_event.zig");
+const session_types = @import("../session/types.zig");
 const session_api = @import("engine_session_api.zig");
 const tx_compat = @import("engine_tx_compat.zig");
 
@@ -1528,6 +1529,10 @@ pub const Engine = struct {
 
     pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!types.SockAddr {
         return session_api.getPeerName(self, conn);
+    }
+
+    pub fn getTcpState(self: *Engine, conn: ConnHandle) types.Error!session_types.TcpState {
+        return session_api.getTcpState(self, conn);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

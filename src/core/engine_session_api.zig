@@ -8,6 +8,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");
+const session_types = @import("../session/types.zig");
 const event_mod = @import("event.zig");
 const send_impl = @import("engine_send.zig");
 const stats_impl = @import("engine_stats.zig");
@@ -816,6 +817,11 @@ pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
         };
     }
     return types.Error.NotFound;
+}
+
+pub fn getTcpState(self: anytype, conn: ConnHandle) types.Error!session_types.TcpState {
+    const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
+    return session.tcp_state;
 }
 
 fn countActiveUdpSessions(self: anytype) u32 {

@@ -70,8 +70,9 @@ pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
     stats.event_queue_depth = @intCast(engine.events.pending_event_count);
     stats.rx_queue_dropped = rx_queue_dropped;
     stats.rx_queue_cleared_packets = rx_queue_cleared_packets;
-    stats.pool_available_2048 = engine.pool.available2048();
-    stats.pool_available_512 = engine.pool.available512();
-    stats.pool_available_256 = engine.pool.available256();
+    stats.reassembly_dropped = engine.rx.reassembly.droppedCount();
+    stats.pool_available_2048 = engine.getPoolConst().available2048();
+    stats.pool_available_512 = engine.getPoolConst().available512();
+    stats.pool_available_256 = engine.getPoolConst().available256();
     return stats;
 }

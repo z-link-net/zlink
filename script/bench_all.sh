@@ -17,26 +17,21 @@ echo -e "${BLUE}===============================================${NC}"
 
 run_bench() {
     local name=$1
-    local filter=$2
+    local command=$2
     echo -e "\n${YELLOW}>>> [压测] ${name}${NC}"
-    
-    # 运行 perf stat 获取硬件计数器信息
-    # 包含：指令数、周期数、缓存缺失、缺页中断
+
     perf stat -e instructions,cycles,cache-misses,page-faults \
-        zig build bench-warm -- --test-filter "$filter"
+        bash -lc "$command"
 }
 
-# 1. TCP TX
-run_bench "TCP TX 吞吐量" "warm_tcp_tx"
+# 1. TCP direct
+run_bench "TCP Direct Benchmark" "zig build bench-tcp-direct"
 
-# 2. TCP RX
-run_bench "TCP RX 吞吐量" "warm_tcp_rx"
+# 2. UDP direct
+run_bench "UDP Direct Benchmark" "zig build bench-udp-direct"
 
-# 3. UDP RX
-run_bench "UDP RX 吞吐量" "warm_udp_rx"
-
-# 4. UDP TX
-run_bench "UDP TX 吞吐量" "warm_udp_tx"
+# 3. Warm benchmark (compatibility trend only)
+run_bench "Warm Benchmark" "zig build bench-warm"
 
 echo -e "\n${BLUE}===============================================${NC}"
 echo -e "${BLUE}                压测与分析完成                 ${NC}"

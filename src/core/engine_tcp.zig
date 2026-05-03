@@ -320,7 +320,7 @@ pub fn buildAckTemplate(
 
     // 借用 pool 构建一个完整 ACK 包，然后把头部字节保存到模板
     const tmp = buildTcpControlPacket(
-        &self.pool,
+        self.getPool(),
         self.cfg,
         l3_proto,
         session.key.local_port,
@@ -458,6 +458,40 @@ pub fn advanceTcpStateOnFin(
     return transition;
 }
 
+pub fn beginActiveOpen(session: *session_table_mod.Session) tcp_state_mod.StateTransition {
+    const transition = tcp_state_mod.transition(session.tcp_state, .{ .active_open = true });
+    session.tcp_state = transition.new_state;
+    return transition;
+}
+
+pub fn beginLocalClose(state: session_types.TcpState) tcp_state_mod.StateTransition {
+    return tcp_state_mod.transition(state, .{ .close_requested = true });
+}
+
+pub fn acceptWithSynCookie(session: *session_table_mod.Session) tcp_state_mod.StateTransition {
+    const transition = tcp_state_mod.transition(.syn_received, .{ .flags = tcp_mod.TCP_FLAG_ACK });
+    session.tcp_state = transition.new_state;
+    return transition;
+}
+
+pub fn handleSynReceivedAck(session: *session_table_mod.Session, tcp: tcp_mod.TcpView) tcp_state_mod.StateTransition {
+    const transition = tcp_state_mod.transition(.syn_received, .{ .flags = tcp.flags });
+    session.tcp_state = transition.new_state;
+    return transition;
+}
+
+pub fn handleSynSentSynAck(session: *session_table_mod.Session, _: tcp_mod.TcpView) tcp_state_mod.StateTransition {
+    const transition = tcp_state_mod.transition(.syn_sent, .{ .flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK });
+    session.tcp_state = transition.new_state;
+    return transition;
+}
+
+pub fn handleFinWaitAck(session: *session_table_mod.Session, tcp: tcp_mod.TcpView) tcp_state_mod.StateTransition {
+    const transition = tcp_state_mod.transition(session.tcp_state, .{ .flags = tcp.flags });
+    session.tcp_state = transition.new_state;
+    return transition;
+}
+
 pub fn enqueueTcpControlPacket(
     self: anytype,
     l3_proto: EventL3Proto,
@@ -471,7 +505,7 @@ pub fn enqueueTcpControlPacket(
     flags: u8,
 ) void {
     if (buildTcpControlPacket(
-        &self.pool,
+        self.getPool(),
         self.cfg,
         l3_proto,
         src_port,
@@ -606,7 +640,7 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).rcv_nxt += buf.data_len;
             outcome.delivered = buf.data_len;
             outcome.free_buf = false;
-            outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, &self.pool, self.cfg.tcp.ooo_mode);
+            outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, self.getPool(), self.cfg.tcp.ooo_mode);
 
             self.sessions.getTcpCtrl(session).rcv_wnd = ring.available();
             self.sessions.getTcpCtrl(session).unacked_pkts += 1;
@@ -659,7 +693,7 @@ fn processMatchedSession(
             outcome.free_buf = true;
             return outcome;
         };
-        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
+        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, self.getPool(), ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -671,8 +705,7 @@ fn processMatchedSession(
 
     if (session.tcp_state == .syn_sent) {
         if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and has_ack) {
-            const transition = tcp_state_mod.transition(.syn_sent, .{ .flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK });
-            session.tcp_state = transition.new_state;
+            const transition = handleSynSentSynAck(session, tcp);
             self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num +% 1;
             self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
             self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
@@ -687,8 +720,7 @@ fn processMatchedSession(
             buildAckTemplate(self, session, l3_proto);
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
-        const transition = tcp_state_mod.transition(.syn_received, .{ .flags = tcp_mod.TCP_FLAG_ACK });
-        session.tcp_state = transition.new_state;
+        const transition = handleSynReceivedAck(session, tcp);
         self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
         self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
         // Preserve pre-seeded rcv_nxt (tests and pre-accepted conn path may set it explicitly).
@@ -707,14 +739,12 @@ fn processMatchedSession(
     }
 
     if (prev_state == .fin_wait_1 and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
-        const transition = tcp_state_mod.transition(prev_state, .{ .flags = tcp_mod.TCP_FLAG_ACK });
-        session.tcp_state = transition.new_state;
+        _ = handleFinWaitAck(session, tcp);
         session.fast_path_mask = 0; // 非 established，使 fast path 失效
     }
 
     if (prev_state == .last_ack and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
-        const transition = tcp_state_mod.transition(prev_state, .{ .flags = tcp_mod.TCP_FLAG_ACK });
-        session.tcp_state = transition.new_state;
+        const transition = handleFinWaitAck(session, tcp);
         if (transition.notify_closed) {
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
@@ -735,7 +765,7 @@ fn processMatchedSession(
             &self.sessions,
             session,
             tcp,
-            &self.pool,
+            self.getPool(),
             &self.timer,
             self.cc,
             &self.tx.tx_ring,
@@ -754,7 +784,7 @@ fn processMatchedSession(
             outcome.free_buf = true;
             return outcome;
         };
-        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, &self.pool, ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
+        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, self.getPool(), ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
         outcome.free_buf = false;
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {
@@ -946,7 +976,7 @@ pub fn handleTcpRx(
 
         const tcp_ctx = TcpCtx{
             .allocator = self.allocator,
-            .pool = &self.pool,
+            .pool = self.getPool(),
             .tx_ring = &self.tx.tx_ring,
             .timer = &self.timer,
             .sessions = &self.sessions,
@@ -997,7 +1027,7 @@ pub fn handleTcpRx(
                     return;
                 } else if ((if (family == .ipv6) self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port) else self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port))) |conn| {
                     if (self.sessions.getByConnHandle(conn)) |session| {
-                        session.tcp_state = .established;
+                        const transition = acceptWithSynCookie(session);
                         session.last_rx_ns = self.last_now_ns;
                         if (family == .ipv4) {
                             session.key.remote_ip = src_ip;
@@ -1015,6 +1045,9 @@ pub fn handleTcpRx(
                         self.cc.init(self.cc.ctx);
                         updateFastPathMask(session, self.sessions.getTcpCtrl(session));
                         buildAckTemplate(self, session, l3_proto);
+                        if (!transition.notify_established) {
+                            session.fast_path_mask = 0;
+                        }
                     }
 
                     try session_api.pushEvent(self, .{

@@ -54,10 +54,10 @@
 
 ### 协议能力边界
 
-- IPv4 分片重组当前未实现。
-  - Engine 在接收路径中检测到 IPv4 分片后会直接丢弃该报文。
-  - 当前行为会递增 `rx_dropped_unsupported_proto`，并返回 `NotSupported`。
-  - 上层若依赖被分片的 IPv4 业务流，应在接入层避免分片或自行完成重组。
+- IPv4 分片重组已接入主 RX 路径。
+  - 当前实现支持基础 IPv4 fragment reassembly、冲突尾分片清理、overlap 丢弃与超时 GC。
+  - `Stats.reassembly_dropped` 可用于观测重组冲突/异常导致的丢弃。
+  - 当前仍不应表述为“完整 IPv4 分片能力”，例如更复杂异常流量与跨层调优仍属后续范围。
 - ICMPv4 当前主要实现 Echo Request / Echo Reply 基础处理，并带有限速预算控制。
 - ICMPv6 当前更适合表述为部分支持。
   - 接收路径存在解析与占位处理。
@@ -89,6 +89,7 @@
   - `NoMem` 错误计数
   - `tx_dropped_queue_full`
   - `rx_dropped_*` 系列
+  - `reassembly_dropped`
   - 活跃连接数与队列深度
 ## 容量估算模板
 

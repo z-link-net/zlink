@@ -329,6 +329,8 @@ pub const Engine = struct {
         rx_ring_storage: []spsc_ring_mod.SpscRing,
     };
 
+    const MemoryRuntime = struct {};
+
     allocator: std.mem.Allocator,
     cfg: Config,
     platform: traits_mod.Platform,
@@ -342,6 +344,7 @@ pub const Engine = struct {
     perf_probe: PerfProbe = .{},
     events: EventRuntime,
     tx: TxRuntime,
+    mem: MemoryRuntime,
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
@@ -496,6 +499,7 @@ pub const Engine = struct {
             .tx_buf_cache = undefined,
             .tx_buf_cache_count = 0,
         };
+        out.mem = .{};
         out.pool = pool;
         out.deadline = null;
         out.last_now_ns = 0;
@@ -1606,6 +1610,14 @@ pub const Engine = struct {
     /// Get engine statistics
     pub fn getStats(self: *const Engine) Stats {
         return tx_compat.getStats(self);
+    }
+
+    pub fn getPool(self: *Engine) *pool_mod.Pool {
+        return &self.pool;
+    }
+
+    pub fn getPoolConst(self: *const Engine) *const pool_mod.Pool {
+        return &self.pool;
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

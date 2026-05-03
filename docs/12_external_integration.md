@@ -3,7 +3,7 @@
 > 文档状态：draft  
 > 适用分支：main  
 > 校对范围：`src/lib.zig`、`src/core/engine.zig`、`tests/integration_test.zig`  
-> 最近校对时间：2026-04-26T00:00:00Z
+> 最近校对时间：2026-05-03T12:00:00Z
 
 ## 1. 这份文档解决什么问题
 
@@ -263,13 +263,16 @@ cfg.tcp.tx_inline_payload_cap = 1400; // <= 1500
 
 ### 8.3 Conn 级参数（`SockOpt`）说明
 
-`session/types.zig` 已定义连接参数模型 `SockOpt`（如 `tcp_nodelay`、`keepalive_*`、`recv_buf_size` 等）。  
-但在当前 `main` 分支可见代码中，`Engine` 公共 API 还没有稳定导出 `getSockOpt/setSockOpt` 入口。
+`session/types.zig` 已定义连接参数模型 `SockOpt`（如 `tcp_nodelay`、`keepalive_*`、`recv_buf_size` 等），并且当前 `Engine` 已稳定提供：
+
+- `getSockOpt(conn)`
+- `setSockOpt(conn, opt)`
 
 结论：
 
-- 现在可以稳定调的是 `Config`（Engine 级）。
-- `SockOpt` 建议先作为“预留配置模型”，等 `Engine` 对外接口稳定后再接成运行期热调。
+- 启动前通过 `Config` 调 Engine 级资源与协议参数。
+- 运行期通过 `SockOpt` 做连接级热调。
+- 不建议把 TCP 内部状态字段直接暴露成可写参数。
 
 ## 9. 生产建议参数模板（可直接复制）
 

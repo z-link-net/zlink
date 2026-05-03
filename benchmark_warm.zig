@@ -112,7 +112,8 @@ test "warm_tcp_tx" {
     const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
     const frame_bytes: u64 = payload.len + 14 + 20 + 20;
     const gbps = (@as(f64, @floatFromInt(BENCH_ITERS * frame_bytes)) * 8.0) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
-    std.debug.print("TCP TX [Warm, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)\n", .{ BATCH, mpps, gbps, payload.len, frame_bytes });
+    const stats = engine.getStats();
+    std.debug.print("TCP TX [Warm, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B) [pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, gbps, payload.len, frame_bytes, stats.pool_alloc_failures, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
 }
 
 test "warm_udp_rx" {
@@ -157,7 +158,8 @@ test "warm_udp_rx" {
     const elapsed_ns = getTimeNs() - start;
 
     const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
-    std.debug.print("UDP RX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
+    const stats = engine.getStats();
+    std.debug.print("UDP RX [Warm, Batch={d}]: {d:2.2} Mpps [qdrop={d} ring_fail={d} ev_drop={d} reasm_drop={d}]\n", .{ BATCH, mpps, stats.rx_queue_dropped, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.reassembly_dropped });
 }
 
 test "warm_udp_tx" {
@@ -199,7 +201,8 @@ test "warm_udp_tx" {
     const elapsed_ns = getTimeNs() - start;
 
     const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
-    std.debug.print("UDP TX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
+    const stats = engine.getStats();
+    std.debug.print("UDP TX [Warm, Batch={d}]: {d:2.2} Mpps [tx_drop={d} pool_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, stats.tx_dropped_queue_full, stats.pool_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
 }
 
 fn buildTcpFrame(seq: u32, ack: u32) [64]u8 {
@@ -281,5 +284,6 @@ test "warm_tcp_rx" {
     const elapsed_ns = getTimeNs() - start;
 
     const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
-    std.debug.print("TCP RX [Warm, Batch={d}]: {d:2.2} Mpps\n", .{ BATCH, mpps });
+    const stats = engine.getStats();
+    std.debug.print("TCP RX [Warm, Batch={d}]: {d:2.2} Mpps [cache_hit={d} cache_miss={d} qdrop={d} ring_fail={d} reasm_drop={d}]\n", .{ BATCH, mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped, stats.rx_ring_alloc_failures, stats.reassembly_dropped });
 }

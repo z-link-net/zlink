@@ -57,6 +57,9 @@
   - `tx_tcp_checksum`
   - `tx_udp_checksum`
   - `tx_tso`
+- 观测/基准口径
+  - direct benchmark（`bench-tcp-direct` / `bench-udp-direct`）作为性能基线
+  - warm benchmark（`bench-warm`）作为稳态趋势参考
 - 全局核心开关
   - `single_threaded`: **单线程模式开关**。开启后消除原子操作，适合绑定核心的 Worker。
   - `hash_seed`: 哈希种子设置。

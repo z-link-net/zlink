@@ -97,7 +97,8 @@ pub fn deinitEngine(self: anytype) void {
     self.allocator.free(self.rx.partial_rx);
     self.allocator.free(self.events.recv_ready_event_idx);
     self.allocator.free(self.events.send_ready_event_idx);
-    deliver_mod.clearAllQueues(&self.pool, self.rx.conn_rx_queues);
+        deliver_mod.clearAllQueues(self.getPool(), self.rx.conn_rx_queues);
+
     deliver_mod.deinitAllQueues(self.rx.conn_rx_queues);
     self.allocator.free(self.rx.conn_rx_queues);
     self.timer.deinit();
@@ -131,11 +132,11 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         closeTimedOutTcpSession(self, session);
                         return;
                     }
-                    if (tcp_rtx.handleRtoTimeout(tcp_ctrl, &self.pool)) |rtx_pkt| {
+                    if (tcp_rtx.handleRtoTimeout(tcp_ctrl, self.getPool())) |rtx_pkt| {
                         // 发生超时丢包，通知拥塞控制
                         notifyLoss(self.cc, .timeout);
                         if (!self.tx.tx_ring.push(rtx_pkt)) {
-                            self.pool.free(rtx_pkt);
+                            self.getPool().free(rtx_pkt);
                             self.stats.tx_dropped_queue_full += 1;
                         } else {
                             self.stats.tx_frames += 1;
@@ -195,7 +196,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         } else {
                             const l3_proto = sessionL3Proto(session);
 
-                            var probe_buf = self.pool.alloc(0, 0) catch {
+                            var probe_buf = self.getPool().alloc(0, 0) catch {
                                 self.stats.pool_alloc_failures += 1;
                                 return types.Error.NoMem;
                             };
@@ -220,7 +221,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 try ethernet.buildFrame(probe_buf, self.sessions.getTcpCtrl(session).dst_mac, self.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6);
                             }
                             if (!self.tx.tx_ring.push(probe_buf)) {
-                                self.pool.free(probe_buf);
+                                self.getPool().free(probe_buf);
                             }
 
                             self.sessions.getTcpCtrl(session).keepalive_probe_count += 1;
@@ -281,7 +282,8 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
         null,
     ), null);
 
-    session.tcp_state = .syn_sent;
+    const transition = tcp_impl.beginActiveOpen(session);
+    session.tcp_state = transition.new_state;
     const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
     _ = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch {};
     return conn;
@@ -300,7 +302,8 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
         remote_ip,
     ), null);
 
-    session.tcp_state = .syn_sent;
+    const transition = tcp_impl.beginActiveOpen(session);
+    session.tcp_state = transition.new_state;
     const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
     _ = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch {};
     return conn;
@@ -309,7 +312,7 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
 pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     var data_released = false;
-    errdefer if (!data_released) self.pool.free(data_buf);
+    errdefer if (!data_released) self.getPool().free(data_buf);
 
     const l3_proto = sessionL3Proto(session);
     const l4_proto = sessionL4Proto(session);
@@ -343,9 +346,9 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
             hdr_buf = data_buf;
             hdr_buf.data_off -= header_len;
         } else {
-            hdr_buf = try self.pool.allocFast(frame_len);
+            hdr_buf = try self.getPool().allocFast(frame_len);
             @memcpy(hdr_buf.buf_addr[header_len .. header_len + payload_len], data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + payload_len]);
-            self.pool.free(data_buf);
+            self.getPool().free(data_buf);
             data_released = true;
         }
 
@@ -383,16 +386,16 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
             const written = try tx_impl.serializeTx(hdr_buf.buf_addr[hdr_buf.data_off..], meta, null, self.cfg, &self.arp_cache);
             hdr_buf.data_len = @intCast(written);
         } else {
-            hdr_buf = self.pool.allocFast(frame_len) catch {
+            hdr_buf = self.getPool().allocFast(frame_len) catch {
                 self.stats.pool_alloc_failures += 1;
                 return types.Error.NoMem;
             };
-            errdefer self.pool.free(hdr_buf);
+            errdefer self.getPool().free(hdr_buf);
 
             const written = try tx_impl.serializeTx(hdr_buf.buf_addr[0..hdr_buf.buf_len], meta, data_buf.buf_addr[data_buf.data_off .. data_buf.data_off + data_buf.data_len], self.cfg, &self.arp_cache);
             hdr_buf.data_off = 0;
             hdr_buf.data_len = @intCast(written);
-            self.pool.free(data_buf);
+            self.getPool().free(data_buf);
             data_released = true;
         }
     }
@@ -401,7 +404,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     if (!self.tx.tx_ring.push(hdr_buf)) {
         self.stats.tx_dropped_queue_full += 1;
-        self.pool.free(hdr_buf);
+        self.getPool().free(hdr_buf);
         return types.Error.NoMem;
     }
 
@@ -410,7 +413,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         const ctrl = tcp_ctrl.?;
         const is_first = ctrl.rtx_list == null;
         buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
-        tcp_rtx.enqueueRtx(ctrl, hdr_buf, ctrl.snd_nxt, &self.pool, self.last_now_ns);
+        tcp_rtx.enqueueRtx(ctrl, hdr_buf, ctrl.snd_nxt, self.getPool(), self.last_now_ns);
         ctrl.snd_nxt +%= payload_len;
 
         if (is_first) {
@@ -636,17 +639,15 @@ pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf)
 }
 
 pub fn releaseRxPacket(self: anytype, pkt: *buffer_mod.PacketBuf) void {
-    self.pool.free(pkt);
+    self.getPool().free(pkt);
 }
 
 pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         const l3_proto = sessionL3Proto(session);
 
-        session.tcp_state = switch (session.tcp_state) {
-            .close_wait => .last_ack,
-            else => .fin_wait_1,
-        };
+        const transition = tcp_impl.beginLocalClose(session.tcp_state);
+        session.tcp_state = transition.new_state;
         session.fast_path_mask = 0;
 
         tcp_impl.enqueueTcpControlPacket(
@@ -666,12 +667,12 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
         _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
 
         clearPartialRxSlot(self, conn.slot);
-        self.tcp_rx_flow_cache.invalidate(conn);
+        self.rx.tcp_rx_flow_cache.invalidate(conn);
         releaseSessionTcpBuffers(self, session);
-        if (conn.slot < self.rx_rings.len) {
-            if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+        if (conn.slot < self.rx.rx_rings.len) {
+            if (self.rx.rx_rings[conn.slot]) |ring| drainRing(self, ring);
         }
-        deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
+        deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
 
         try pushEvent(self, .{
             .typ = .closed,
@@ -686,12 +687,12 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
         const l3_proto = sessionL3Proto(session);
 
         clearPartialRxSlot(self, conn.slot);
-        self.udp_rx_flow_cache.invalidate(conn);
+        self.rx.udp_rx_flow_cache.invalidate(conn);
         self.sessions.close(session.socket_id);
-        if (conn.slot < self.rx_rings.len) {
-            if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+        if (conn.slot < self.rx.rx_rings.len) {
+            if (self.rx.rx_rings[conn.slot]) |ring| drainRing(self, ring);
         }
-        deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
+        deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
 
         try pushEvent(self, .{
             .typ = .closed,
@@ -724,12 +725,12 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
 
         clearPartialRxSlot(self, conn.slot);
         releaseSessionTcpBuffers(self, session);
-        self.tcp_rx_flow_cache.invalidate(conn);
+        self.rx.tcp_rx_flow_cache.invalidate(conn);
         self.sessions.close(session.socket_id);
-        if (conn.slot < self.rx_rings.len) {
-            if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+        if (conn.slot < self.rx.rx_rings.len) {
+            if (self.rx.rx_rings[conn.slot]) |ring| drainRing(self, ring);
         }
-        deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
+        deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
 
         try pushEvent(self, .{
             .typ = .reset,
@@ -744,12 +745,12 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
         const l3_proto = sessionL3Proto(session);
 
         clearPartialRxSlot(self, conn.slot);
-        self.udp_rx_flow_cache.invalidate(conn);
+        self.rx.udp_rx_flow_cache.invalidate(conn);
         self.sessions.close(session.socket_id);
-        if (conn.slot < self.rx_rings.len) {
-            if (self.rx_rings[conn.slot]) |ring| drainRing(self, ring);
+        if (conn.slot < self.rx.rx_rings.len) {
+            if (self.rx.rx_rings[conn.slot]) |ring| drainRing(self, ring);
         }
-        deliver_mod.clearConnQueue(&self.pool, self.conn_rx_queues, conn);
+        deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
 
         try pushEvent(self, .{
             .typ = .reset,
@@ -916,7 +917,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };
-    errdefer self.pool.free(buf);
+    errdefer self.getPool().free(buf);
     buf.data_off = 0;
     buf.data_len = 0;
     buf.next = null;
@@ -962,7 +963,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
 
                 if (!self.tx.tx_ring.push(buf)) {
                     self.stats.tx_dropped_queue_full += 1;
-                    self.pool.free(buf);
+                    self.getPool().free(buf);
                     return types.Error.NoMem;
                 }
                 self.stats.tx_frames += 1;
@@ -970,7 +971,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
                 if (meta.payload_len > 0) {
                     const is_first = tcp_ctrl.rtx_list == null;
                     buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                    tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+                    tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
                     tcp_ctrl.snd_nxt +%= meta.payload_len;
 
                     if (is_first) {
@@ -1017,7 +1018,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
 
                 if (!self.tx.tx_ring.push(buf)) {
                     self.stats.tx_dropped_queue_full += 1;
-                    self.pool.free(buf);
+                    self.getPool().free(buf);
                     return types.Error.NoMem;
                 }
                 self.stats.tx_frames += 1;
@@ -1031,7 +1032,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     buf.data_len = @intCast(frame_len);
 
     if (!self.tx.tx_ring.push(buf)) {
-        self.pool.free(buf);
+        self.getPool().free(buf);
         self.stats.tx_dropped_queue_full += 1;
         return types.Error.NoMem;
     }
@@ -1043,7 +1044,7 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
                 const tcp_ctrl = self.sessions.getTcpCtrl(session);
                 const is_first = tcp_ctrl.rtx_list == null;
                 buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, &self.pool, self.last_now_ns);
+                tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
                 tcp_ctrl.snd_nxt +%= meta.payload_len;
 
                 if (is_first) {
@@ -1096,7 +1097,7 @@ pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
     if (slot >= self.rx.partial_rx.len) return;
     if (self.rx.partial_rx[slot].pkt) |pkt| {
-        self.pool.free(pkt);
+        self.getPool().free(pkt);
         self.rx.partial_rx[slot] = .{};
     }
 }
@@ -1108,14 +1109,14 @@ pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
 
     for (&tcp_ctrl.ooo_slots) |*slot| {
         if (slot.*) |pkt| {
-            self.pool.free(pkt);
+            self.getPool().free(pkt);
             slot.* = null;
         }
     }
 
     for (&tcp_ctrl.ooo_bitmap_slots) |*slot| {
         if (slot.*) |pkt| {
-            self.pool.free(pkt);
+            self.getPool().free(pkt);
             slot.* = null;
         }
     }
@@ -1132,7 +1133,7 @@ fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     if (conn.slot < self.rx.rx_rings.len) {
         if (self.rx.rx_rings[conn.slot]) |ring| drainRing(self, ring);
     }
-    deliver_mod.clearConnQueue(&self.pool, self.rx.conn_rx_queues, conn);
+    deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
     self.sessions.close(session.socket_id);
 }
 
@@ -1140,12 +1141,12 @@ fn releasePacketList(self: anytype, head: *?*buffer_mod.PacketBuf) void {
     while (head.*) |pkt| {
         head.* = pkt.next;
         pkt.next = null;
-        self.pool.free(pkt);
+        self.getPool().free(pkt);
     }
 }
 
 pub fn drainRing(self: anytype, ring: anytype) void {
     while (ring.pop()) |pkt| {
-        self.pool.free(pkt);
+        self.getPool().free(pkt);
     }
 }

@@ -45,6 +45,14 @@ pub const ReassemblyKey = struct {
     }
 };
 
+pub const ReassemblyDropReason = enum {
+    capacity,
+    conflicting_tail,
+    overlap,
+    reassemble_error,
+    invalid_length,
+};
+
 /// IP 重组管理器
 /// IP reassembly manager
 pub const ReassemblyBuffer = struct {
@@ -52,6 +60,7 @@ pub const ReassemblyBuffer = struct {
     entries: std.AutoHashMap(ReassemblyKey, *ReassemblyEntry),
     max_entries: usize = 1024,
     timeout_ns: u64 = 30 * std.time.ns_per_s, // 30 seconds default
+    dropped: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) ReassemblyBuffer {
         return .{
@@ -67,6 +76,14 @@ pub const ReassemblyBuffer = struct {
             self.allocator.destroy(entry.*);
         }
         self.entries.deinit();
+    }
+
+    pub fn noteDrop(self: *ReassemblyBuffer, _: ReassemblyDropReason) void {
+        self.dropped += 1;
+    }
+
+    pub fn droppedCount(self: *const ReassemblyBuffer) u64 {
+        return self.dropped;
     }
 
     /// 添加一个分片（消费 pkt 所有权）
@@ -85,6 +102,7 @@ pub const ReassemblyBuffer = struct {
         const more = ipv4.moreFragments(&view.hdr);
         const end_u32 = @as(u32, offset) + view.payload_len;
         if (end_u32 > std.math.maxInt(u16)) {
+            self.noteDrop(.invalid_length);
             pool.free(pkt);
             return null;
         }
@@ -92,6 +110,7 @@ pub const ReassemblyBuffer = struct {
 
         const entry = self.entries.get(key) orelse blk: {
             if (self.entries.count() >= self.max_entries) {
+                self.noteDrop(.capacity);
                 var oldest_key: ?ReassemblyKey = null;
                 var oldest_expires: u64 = std.math.maxInt(u64);
                 var it = self.entries.iterator();
@@ -125,6 +144,7 @@ pub const ReassemblyBuffer = struct {
             if (entry.total_len) |existing_total| {
                 if (existing_total != end) {
                     // 冲突的尾分片，丢弃整个重组条目
+                    self.noteDrop(.conflicting_tail);
                     pool.free(pkt);
                     self.dropEntry(key, entry, pool);
                     return null;
@@ -141,6 +161,7 @@ pub const ReassemblyBuffer = struct {
                 return null;
             },
             .overlap => {
+                self.noteDrop(.overlap);
                 pool.free(pkt);
                 self.dropEntry(key, entry, pool);
                 return null;
@@ -151,6 +172,7 @@ pub const ReassemblyBuffer = struct {
         if (self.isComplete(entry)) {
             const result = self.reassemble(entry, pool) catch {
                 // 重组失败时释放本条目，避免长期占用与重复超时
+                self.noteDrop(.reassemble_error);
                 self.dropEntry(key, entry, pool);
                 return null;
             };

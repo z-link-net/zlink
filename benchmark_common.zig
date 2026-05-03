@@ -18,13 +18,29 @@ fn benchmarkProbeMode() bool {
 }
 
 
+fn formatCommonStats(stats: engine_mod.Stats) struct {
+    pool_alloc_failures: u64,
+    rx_ring_alloc_failures: u64,
+    event_queue_dropped: u64,
+    event_queue_depth: u32,
+    reassembly_dropped: u64,
+} {
+    return .{
+        .pool_alloc_failures = stats.pool_alloc_failures,
+        .rx_ring_alloc_failures = stats.rx_ring_alloc_failures,
+        .event_queue_dropped = stats.event_queue_dropped,
+        .event_queue_depth = stats.event_queue_depth,
+        .reassembly_dropped = stats.reassembly_dropped,
+    };
+}
+
 pub fn benchmarkConfigTcp() config_mod.Config {
     var cfg = config_mod.defaultConfig();
     cfg.debug_mode = false;
     cfg.offload.rx_checksum = false;
-    cfg.memory.pool_size_2048 = 4096;
-    cfg.memory.pool_size_512 = 2048;
-    cfg.memory.pool_size_256 = 2048;
+    cfg.memory.pool_size_2048 = 131072;
+    cfg.memory.pool_size_512 = 8192;
+    cfg.memory.pool_size_256 = 8192;
     cfg.tables.max_tcp_conn = 512;
     cfg.tables.max_udp_sessions = 64;
     cfg.tables.max_listeners = 64;
@@ -46,9 +62,9 @@ pub fn benchmarkConfigTcpProbe() config_mod.Config {
 pub fn benchmarkConfigUdp() config_mod.Config {
     var cfg = config_mod.defaultConfig();
     cfg.debug_mode = false;
-    cfg.memory.pool_size_2048 = 4096;
-    cfg.memory.pool_size_512 = 2048;
-    cfg.memory.pool_size_256 = 2048;
+    cfg.memory.pool_size_2048 = 131072;
+    cfg.memory.pool_size_512 = 8192;
+    cfg.memory.pool_size_256 = 8192;
     cfg.tables.max_tcp_conn = 512;
     cfg.tables.max_udp_sessions = 2048;
     cfg.tables.max_listeners = 64;
@@ -140,9 +156,10 @@ fn runTcpTxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
     const gbps = (@as(f64, @floatFromInt(iterations * frame_bytes)) * 8.0) /
         (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
     const stats = engine.getStats();
+    const common = formatCommonStats(stats);
     std.debug.print(
-        "TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [cache hit={d} miss={d} qdrop={d} tx_depth={d}]\n",
-        .{ mpps, gbps, payload.len, frame_bytes, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped, stats.tx_ring_depth },
+        "TCP TX [Batch=64]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B)  [cache hit={d} miss={d} qdrop={d} tx_depth={d} pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n",
+        .{ mpps, gbps, payload.len, frame_bytes, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped, stats.tx_ring_depth, common.pool_alloc_failures, common.rx_ring_alloc_failures, common.event_queue_dropped, common.event_queue_depth },
     );
     return mpps;
 }
@@ -178,7 +195,8 @@ fn runTcpV6TxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
     const elapsed_ns = getTimeNs() - start;
     const mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
     const stats = engine.getStats();
-    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps  [cache hit={d} miss={d} tx_drop={d} tx_depth={d}]\n", .{ mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth });
+    const common = formatCommonStats(stats);
+    std.debug.print("TCPv6 TX [Batch=64]: {d:2.3} Mpps  [cache hit={d} miss={d} tx_drop={d} tx_depth={d} pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth, common.pool_alloc_failures, common.rx_ring_alloc_failures, common.event_queue_dropped, common.event_queue_depth });
     return mpps;
 }
 
@@ -274,9 +292,10 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
     const probe = engine.getPerfProbe();
     const probe_packets = if (probe.packets == 0) 1 else probe.packets;
     const stats = engine.getStats();
+    const common = formatCommonStats(stats);
 
     std.debug.print(
-        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns cache_hit={d} cache_miss={d} coll={d} depth_x100={d} qdrop={d} tx_depth={d}]\n",
+        "TCP RX [Batch=64]: {d:2.3} Mpps  |  {d:2.0} MB/s  [lookup={d}ns parse={d}ns ring={d}ns cache_hit={d} cache_miss={d} coll={d} depth_x100={d} qdrop={d} tx_depth={d} pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d} reasm_drop={d}]\n",
         .{
             mpps,
             mbps,
@@ -289,6 +308,11 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
             stats.avg_exact_bucket_depth_x100,
             stats.rx_queue_dropped,
             stats.tx_ring_depth,
+            common.pool_alloc_failures,
+            common.rx_ring_alloc_failures,
+            common.event_queue_dropped,
+            common.event_queue_depth,
+            common.reassembly_dropped,
         },
     );
     return mpps;
@@ -317,9 +341,10 @@ fn runUdpRxV4BenchmarkWithEngine(rx_engine: *engine_mod.Engine) !void {
     }
     const rx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - rx_start)) / 1e9)) / 1e6;
     const stats = rx_engine.getStats();
+    const common = formatCommonStats(stats);
     std.debug.print(
-        "UDPv4 RX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} coll={d} depth_x100={d} qdrop={d} tx_depth={d}]\n",
-        .{ rx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.max_listener_collision_chain, stats.avg_listener_bucket_depth_x100, stats.rx_queue_dropped, stats.tx_ring_depth },
+        "UDPv4 RX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} coll={d} depth_x100={d} qdrop={d} tx_depth={d} pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d} reasm_drop={d}]\n",
+        .{ rx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.max_listener_collision_chain, stats.avg_listener_bucket_depth_x100, stats.rx_queue_dropped, stats.tx_ring_depth, common.pool_alloc_failures, common.rx_ring_alloc_failures, common.event_queue_dropped, common.event_queue_depth, common.reassembly_dropped },
     );
 }
 
@@ -346,9 +371,10 @@ fn runUdpTxV4BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     }
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
     const stats = tx_engine.getStats();
+    const common = formatCommonStats(stats);
     std.debug.print(
-        "UDPv4 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d} tx_depth={d}]\n",
-        .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth },
+        "UDPv4 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d} tx_depth={d} pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n",
+        .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth, common.pool_alloc_failures, common.rx_ring_alloc_failures, common.event_queue_dropped, common.event_queue_depth },
     );
 }
 
@@ -370,7 +396,8 @@ fn runUdpTxV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     }
     const tx_mpps = (@as(f64, @floatFromInt(iterations)) / (@as(f64, @floatFromInt(getTimeNs() - tx_start)) / 1e9)) / 1e6;
     const stats = tx_engine.getStats();
-    std.debug.print("UDPv6 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d} tx_depth={d}]\n", .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth });
+    const common = formatCommonStats(stats);
+    std.debug.print("UDPv6 TX [Batch=64]: {d:2.2} Mpps  [listener hit={d} miss={d} tx_drop={d} tx_depth={d} pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ tx_mpps, stats.listener_lookup_hits, stats.listener_lookup_misses, stats.tx_dropped_queue_full, stats.tx_ring_depth, common.pool_alloc_failures, common.rx_ring_alloc_failures, common.event_queue_dropped, common.event_queue_depth });
 }
 
 fn runUdpBenchmarkWithEngine(rx_engine: *engine_mod.Engine, tx_engine: *engine_mod.Engine) !void {

@@ -3,7 +3,7 @@
 > 文档状态：stable  
 > 适用分支：main  
 > 校对范围：`docs/02_architecture.md`、`src/core/engine.zig`、`src/core/config.zig`、`src/session/table.zig`  
-> 最近校对时间：2026-04-07T15:05:00Z
+> 最近校对时间：2026-05-03T12:00:00Z
 
 ## 1. 概述
 
@@ -109,8 +109,8 @@
 
 - 协调 RX / TX / Time 路径
 - 管理会话表与监听器
-- 维护事件队列
-- 维护待发送帧与统计信息
+- 聚合 `RxRuntime` / `EventRuntime` / `TxRuntime` 等内部运行时子系统
+- 维护统计信息、截止时间与主边界方法
 
 关键公开入口包括：
 
@@ -127,7 +127,8 @@
 接收路径辅助逻辑，负责：
 
 - L2/L3 分发
-- TCP / UDP / ICMPv6 占位匹配
+- 批量解析与 Session 匹配
+- TCP / UDP / ICMPv6 RX 路径协同
 - 统计计数与校验辅助
 
 ### `src/core/engine_tx.zig`
@@ -285,10 +286,11 @@ Session 表通过多层哈希索引实现高效查找。
 
 ### 7.2 协议边界
 
-- IPv4 分片重组当前未实现；RX 路径遇到分片会丢弃并返回 `NotSupported`
+- IPv4 分片重组已接入主 RX 路径；当前仅覆盖基础 IPv4 reassembly，不应表述为完整碎片生态支持
 - ICMPv6 当前为部分支持，不能表述为完整支持
 - `writeNextTx()` 是兼容性序列化接口，更适合测试或简单集成
 - TCP ACK / Delayed ACK 与拥塞控制联动仍在持续收敛
+- IPv6 会话查找当前仍保留按本地端口回退的兼容路径，双栈索引语义尚未完全收敛
 
 ### 7.3 文档边界
 
@@ -296,12 +298,21 @@ Session 表通过多层哈希索引实现高效查找。
 
 ---
 
-## 8. 扩展方向
+## 8. 扩展准入条件
+
+后续新增复杂协议能力前，应同时满足：
+
+1. `Engine` 顶层继续保持主边界聚合器角色，新运行时状态优先进入内部子系统而不是顶层平铺字段。
+2. TCP 状态迁移继续统一走 `src/l4/tcp/tcp_state.zig` 的 `transition(...)` 权威入口，不在调用层新增第二套状态规则。
+3. `Stats` / direct benchmark / tuning 文档三者口径一致，新增热路径资源消耗可通过真实计数器解释。
+4. `README.md`、`docs/02_architecture.md`、`docs/05_limits.md` 对当前实现边界保持一致。
+
+## 9. 扩展方向
 
 后续扩展可优先考虑：
 
 1. 文档示例与 API 自动校验持续完善
-2. `engine.zig` 继续按职责拆分
-3. IPv4 分片重组策略
-4. 更稳定的复杂 TX 抽象
-5. 更完整的 ICMPv6 / ACK 策略收敛
+2. IPv6 会话索引与双栈语义收敛
+3. 更稳定的复杂 TX 抽象
+4. 更完整的 ICMPv6 / ACK 策略收敛
+5. 性能基线自动化与 warm/direct benchmark 对照

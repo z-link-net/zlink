@@ -3,7 +3,7 @@
 > 文档状态：stable  
 > 适用分支：main  
 > 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`  
-> 最近校对时间：2026-04-07T13:43:05Z
+> 最近校对时间：2026-05-03T12:00:00Z
 
 轻量级协议栈核心库，用 Zig 编写。
 ## 概述
@@ -155,6 +155,15 @@ src/
   - 真实驱动事件队列可入队上限，但当前实际容量为 `min(max_events, MAX_PENDING_EVENTS)`。
 
 `calculateMemorySize()` 现已按上述语义估算 RX queue / RX ring / TX ring / event queue 的内存开销；调整这些配置项时，应同步重新评估内存预算。
+
+## 扩展准入条件
+
+在继续扩 IPv6 双栈、ICMPv6、ACK 策略或更复杂 TX 抽象前，当前仓库约束为：
+
+1. `Engine` 继续保持主边界聚合器角色，新增运行时状态优先收进内部子系统，不再回到顶层平铺字段。
+2. TCP 状态迁移继续统一走 `src/l4/tcp/tcp_state.zig` 的 `transition(...)`。
+3. direct benchmark 输出必须能解释热路径结果，至少覆盖 queue/ring/event/pool/reassembly 等真实统计。
+4. `README.md`、`docs/02_architecture.md`、`docs/05_limits.md` 对当前实现边界保持一致。
 
 ## API 稳定性
 

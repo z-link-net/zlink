@@ -36,10 +36,10 @@ fn packetHeadroom(cfg: config_mod.Config) u16 {
 
 fn ingestOneForTest(engine: *Engine, frame: []const u8) types.Error!void {
     if (frame.len == 0) return types.Error.Invalid;
-    var pkt = engine.pool.alloc(0, 0) catch return types.Error.NoMem;
+    var pkt = engine.getPool().alloc(0, 0) catch return types.Error.NoMem;
     pkt.data_off = packetHeadroom(engine.cfg);
     if (frame.len > pkt.buf_len - pkt.data_off) {
-        engine.pool.free(pkt);
+        engine.getPool().free(pkt);
         return types.Error.Invalid;
     }
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame);
@@ -58,13 +58,13 @@ fn drainTxForTest(engine: *Engine) void {
         const n = engine.flushTx(out[0..]);
         if (n == 0) break;
         var i: usize = 0;
-        while (i < n) : (i += 1) engine.pool.free(out[i]);
+        while (i < n) : (i += 1) engine.getPool().free(out[i]);
     }
 }
 
 fn enqueueOwnedPacketForTest(engine: *Engine, conn: ConnHandle, payload: []const u8) types.Error!void {
-    const pkt = try engine.pool.alloc(0, @intCast(payload.len));
-    errdefer engine.pool.free(pkt);
+    const pkt = try engine.getPool().alloc(0, @intCast(payload.len));
+    errdefer engine.getPool().free(pkt);
     try buffer_mod.copyFrom(pkt, payload);
     try deliver_mod.enqueuePacketToConn(engine.rx.conn_rx_queues, conn, pkt);
 }
@@ -199,7 +199,7 @@ test "engine ingestFrame rejects ICMPv6 frame with bad checksum" {
     frame[56] = 0x12;
     frame[57] = 0x34;
 
-    var pkt = try engine.pool.alloc(0, 0);
+    var pkt = try engine.getPool().alloc(0, 0);
     pkt.data_off = packetHeadroom(engine.cfg);
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
     pkt.data_len = frame.len;
@@ -326,7 +326,7 @@ test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" 
         'd',  'n',  's',  '!',
     };
 
-    var pkt = try engine.pool.alloc(0, 0);
+    var pkt = try engine.getPool().alloc(0, 0);
     pkt.data_off = packetHeadroom(engine.cfg);
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
     pkt.data_len = frame.len;
@@ -361,7 +361,7 @@ test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
         'd',  'n',  's',  '!',
     };
 
-    var pkt = try engine.pool.alloc(0, 0);
+    var pkt = try engine.getPool().alloc(0, 0);
     pkt.data_off = packetHeadroom(engine.cfg);
     pkt.ol_flags = buffer_mod.OL_RX_CSUM_OK;
     @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + frame.len], frame[0..]);
@@ -1550,6 +1550,46 @@ test "engine stats expose rx queue drop and clear counters" {
     try testing.expect(stats.rx_queue_cleared_packets >= 1);
 }
 
+test "engine stats expose reassembly drops on overlapping ipv4 fragments" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const frag1 = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00,
+        0x45, 0x00, 0x00, 0x1c,
+        0x22, 0x33,
+        0x20, 0x00,
+        0x40, 0x11,
+        0x00, 0x00,
+        0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02,
+        'A',  'B',  'C',  'D',  'E',  'F',  'G',  'H',
+    };
+    const frag2 = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00,
+        0x45, 0x00, 0x00, 0x1c,
+        0x22, 0x33,
+        0x00, 0x00,
+        0x40, 0x11,
+        0x00, 0x00,
+        0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02,
+        'I',  'J',  'K',  'L',  'M',  'N',  'O',  'P',
+    };
+
+    try ingestOneForTest(&engine, frag1[0..]);
+    try ingestOneForTest(&engine, frag2[0..]);
+
+    const stats = engine.getStats();
+    try testing.expectEqual(@as(u64, 1), stats.reassembly_dropped);
+}
+
 test "engine stats expose tcp flow cache hits and misses" {
     const testing = std.testing;
 
@@ -1614,18 +1654,18 @@ test "engine abort releases tcp rtx and ooo buffers" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    const baseline = engine.pool.available();
+    const baseline = engine.getPool().available();
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
     drainTxForTest(&engine);
 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
-    const rtx_pkt = try engine.pool.alloc(0, 0);
+    const rtx_pkt = try engine.getPool().alloc(0, 0);
     rtx_pkt.data_len = 32;
     rtx_pkt.next = null;
     session.tcp_ctrl.rtx_list = rtx_pkt;
 
-    const ooo_pkt = try engine.pool.alloc(0, 0);
+    const ooo_pkt = try engine.getPool().alloc(0, 0);
     ooo_pkt.data_len = 48;
     ooo_pkt.next = null;
     session.tcp_ctrl.ooo_list = ooo_pkt;
@@ -1635,7 +1675,7 @@ test "engine abort releases tcp rtx and ooo buffers" {
     _ = engine.pollEvent();
     drainTxForTest(&engine);
 
-    try testing.expectEqual(baseline, engine.pool.available());
+    try testing.expectEqual(baseline, engine.getPool().available());
 }
 
 test "engine close drains rx ring buffers and pool usage returns" {
@@ -1644,7 +1684,7 @@ test "engine close drains rx ring buffers and pool usage returns" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    const baseline = engine.pool.available();
+    const baseline = engine.getPool().available();
     const conn = try engine.openUdp(5353);
     _ = engine.pollEvent();
 
@@ -1665,5 +1705,5 @@ test "engine close drains rx ring buffers and pool usage returns" {
     _ = engine.pollEvent();
     drainTxForTest(&engine);
 
-    try testing.expectEqual(baseline, engine.pool.available());
+    try testing.expectEqual(baseline, engine.getPool().available());
 }

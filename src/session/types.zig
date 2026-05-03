@@ -236,6 +236,7 @@ pub const Stats = struct {
     event_queue_dropped: u64 = 0,
     rx_queue_dropped: u64 = 0,
     rx_queue_cleared_packets: u64 = 0,
+    reassembly_dropped: u64 = 0,
     pool_available_2048: u32 = 0,
     pool_available_512: u32 = 0,
     pool_available_256: u32 = 0,

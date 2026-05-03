@@ -1018,7 +1018,7 @@ pub fn handleTcpRx(
         return;
     }
 
-    if (matched_conn == null and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0) {
+    if (matched_conn == null and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0 and family == .ipv4) {
         const listener_session = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
         if (listener_session) |listener_session_found| {
             if (verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {

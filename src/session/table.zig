@@ -348,13 +348,12 @@ pub const SessionTable = struct {
     pub fn findTcpConnForPacketUnified(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
         if (family == .ipv4) {
             if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
-            if (self.findTcpWildcardConnByLocalPortFamily(local_port, family)) |s| return s;
-            return self.findTcpConnByLocalPortFamily(local_port, family);
+            return self.findTcpWildcardConnByLocalPortFamily(local_port, family);
         }
         if (remote_ip6) |ip6| {
             if (self.findTcpConnByTuple6(local_port, ip6, remote_port)) |s| return s;
         }
-        return self.findTcpConnByLocalPortFamily(local_port, family);
+        return self.findTcpWildcardConnByLocalPortFamily(local_port, family);
     }
 
     pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
@@ -416,6 +415,9 @@ pub const SessionTable = struct {
     }
 
     pub fn findUdpByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+        if (family == .ipv6) {
+            return self.findUdpByTuple6(local_port, remote_port, [_]u8{0} ** 16);
+        }
         const key = types.PcbKey{ .proto = .udp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (self.udp.find(key, self.hash_seed)) |s| {
             self.recordLookupHit();
@@ -437,6 +439,15 @@ pub const SessionTable = struct {
 
     pub fn findUdpByLocalPortUnified(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         return self.findUdpByLocalPortFamily(local_port, family);
+    }
+
+    pub fn findUdpByTuple6(self: *const SessionTable, local_port: core.Port, remote_port: core.Port, remote_ip6: core.Ipv6Addr) ?*UdpSessionEntry {
+        const key = makeUdpKeyV6(.udp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port);
+        if (self.udp_v6_exact.find(self.udp.hot, self.udp.cold, key, self.hash_seed)) |s| {
+            self.recordLookupHit();
+            return s;
+        }
+        return self.findUdpByLocalPort6(local_port);
     }
 
     pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
@@ -872,6 +883,31 @@ test "session table unified IPv6 lookup miss counters" {
 
     try testing.expect(table.findTcpListenerUnified(8080, .ipv6) == null);
     try testing.expectEqual(@as(u64, 1), table.getListenerLookupMisses());
+}
+
+test "session table packet lookup does not fall back to IPv6 listener" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    _ = try table.createTcpListenerHandleV6(8080);
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
+    try testing.expect(table.findTcpConnForPacketUnified(0, 8080, 0, 443, .ipv6, null, remote_ip6) == null);
+}
+
+test "session table dual-stack listeners do not cross-match families" {
+    const testing = std.testing;
+
+    var table = try SessionTable.init(testing.allocator, .{});
+    defer table.deinit();
+
+    const listener4 = try table.createTcpListenerHandle(8080);
+    const listener6 = try table.createTcpListenerHandleV6(8080);
+
+    try testing.expectEqual(table.getByListenerHandle(listener4).?, table.findTcpListenerUnified(8080, .ipv4).?);
+    try testing.expectEqual(table.getByListenerHandle(listener6).?, table.findTcpListenerUnified(8080, .ipv6).?);
 }
 
 test "session table v6 wildcard bind and lookup via local port family" {

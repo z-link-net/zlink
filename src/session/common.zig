@@ -104,6 +104,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.count += 1;
 
             self.hot[idx].in_use = true;
+            self.hot[idx].next = INVALID_IDX;
             @memset(std.mem.asBytes(&self.cold[idx]), 0);
             return idx;
         }
@@ -196,6 +197,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         pub fn bind(self: *Self, session: *THot, h1: u32) void {
             const h2_ctrl = @as(u8, @intCast(h1 & 0x7F));
             const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
+            session.next = INVALID_IDX;
 
             const g1_idx = (h1 / 8) % self.level1_groups.len;
             if (self.insertIntoGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
@@ -203,6 +205,12 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const h2 = self.hashKeyL2(h1);
             const g2_idx = (h2 / 8) % self.level2_groups.len;
             if (self.insertIntoGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
+
+            var idx = self.buckets[h1];
+            while (idx != INVALID_IDX) {
+                if (idx == slot_idx) return;
+                idx = self.hot[idx].next;
+            }
 
             session.next = self.buckets[h1];
             self.buckets[h1] = slot_idx;
@@ -213,20 +221,28 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
 
             const g1_idx = (h1 / 8) % self.level1_groups.len;
-            if (self.removeFromGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
+            if (self.removeFromGroup(&self.level1_groups[g1_idx], h2_ctrl, slot_idx)) {
+                session.next = INVALID_IDX;
+                return;
+            }
 
             const h2 = self.hashKeyL2(h1);
             const g2_idx = (h2 / 8) % self.level2_groups.len;
-            if (self.removeFromGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
+            if (self.removeFromGroup(&self.level2_groups[g2_idx], h2_ctrl, slot_idx)) {
+                session.next = INVALID_IDX;
+                return;
+            }
 
             var cur_idx = &self.buckets[h1];
             while (cur_idx.* != INVALID_IDX) {
                 if (cur_idx.* == slot_idx) {
                     cur_idx.* = self.hot[slot_idx].next;
+                    session.next = INVALID_IDX;
                     return;
                 }
                 cur_idx = &self.hot[cur_idx.*].next;
             }
+            session.next = INVALID_IDX;
         }
 
         inline fn insertIntoGroup(self: *Self, group: *SessionGroup, h2_ctrl: u8, slot_idx: u32) bool {

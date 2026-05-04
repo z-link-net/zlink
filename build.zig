@@ -4,17 +4,23 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const batch_size = b.option(u32, "batch_size", "Override default batch processing size") orelse 64;
+    const options = b.addOptions();
+    options.addOption(u32, "batch_size", batch_size);
+
     const zlink_mod = b.addModule("zlink", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
     });
+    zlink_mod.addOptions("build_options", options);
 
     const lib_root = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
     });
+    lib_root.addOptions("build_options", options);
 
     const lib = b.addLibrary(.{
         .name = "zlink",

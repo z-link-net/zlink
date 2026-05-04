@@ -230,6 +230,77 @@ test "integration: tcp three-way handshake" {
     try testing.expectEqual(server_conn, ack_ev.conn);
 }
 
+test "integration: tcp ack+payload same packet yields connected then recv_ready on accepted conn" {
+    const testing = std.testing;
+
+    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer server.deinit();
+
+    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    defer client.deinit();
+
+    seedArp(&client, 0xC0A80101, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 });
+    seedArp(&server, 0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02 });
+
+    const listener = try server.listen(80);
+    _ = try client.connect(0xC0A80101, 80);
+
+    var client_tx: [1518]u8 = undefined;
+    const syn_frame_len = try client.writeNextTx(&client_tx);
+    try testing.expect(syn_frame_len > 0);
+    try ingestOne(&server, client_tx[0..syn_frame_len]);
+
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+
+    const server_conn = try server.accept(listener);
+
+    var server_tx: [1518]u8 = undefined;
+    const syn_ack_frame_len = try server.writeNextTx(&server_tx);
+    try testing.expect(syn_ack_frame_len > 0);
+    try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
+
+    const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
+
+    const payload = "GET / HTTP";
+    const ack_payload_frame = try makeIpv4TcpFrameEx(
+        .{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02 },
+        .{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 },
+        0xC0A80102,
+        0xC0A80101,
+        12345,
+        80,
+        1,
+        2,
+        zlink.tcp.TCP_FLAG_ACK,
+        payload,
+    );
+    try ingestOne(&server, ack_payload_frame[0 .. 14 + 20 + 20 + payload.len]);
+
+    const ev1 = server.pollEvent() orelse return error.TestUnexpectedResult;
+    const ev2 = server.pollEvent() orelse return error.TestUnexpectedResult;
+    std.debug.print("\nTEST_ACK_PAYLOAD_EVENTS: ev1={any} conn1={any} readable1={} | ev2={any} conn2={any} readable2={}\n", .{
+        ev1.typ,
+        ev1.conn,
+        ev1.readable_bytes,
+        ev2.typ,
+        ev2.conn,
+        ev2.readable_bytes,
+    });
+    try testing.expectEqual(zlink.EventType.connected, ev1.typ);
+    try testing.expectEqual(server_conn, ev1.conn);
+    try testing.expectEqual(zlink.EventType.recv_ready, ev2.typ);
+    try testing.expectEqual(server_conn, ev2.conn);
+    try testing.expectEqual(@as(u32, payload.len), ev2.readable_bytes);
+
+    var out: [64]u8 = undefined;
+    const n = try recvInto(&server, server_conn, &out);
+    try testing.expectEqual(@as(usize, payload.len), n);
+    try testing.expectEqualStrings(payload, out[0..n]);
+}
+
 test "integration: ipv6 tcp three-way handshake" {
     const testing = std.testing;
 

@@ -1051,13 +1051,18 @@ pub fn handleTcpRx(
                         const transition = acceptWithSynCookie(session);
                         session.last_rx_ns = self.last_now_ns;
                         if (family == .ipv4) {
+                            session.key.local_ip = dst_ip;
                             session.key.remote_ip = src_ip;
+                            self.sessions.bindTcpConnTuple(session, dst_ip, src_ip, tcp.hdr.src_port);
                         } else if (src_ip6) |v6| {
                             self.sessions.getTcpCtrl(session).remote_ip6 = v6;
                         }
                         session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
                         self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
+                        if (family == .ipv4) {
+                            self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
+                        }
                         if (tcp.wscale) |ws| {
                             self.sessions.getTcpCtrl(session).snd_wscale = ws;
                             self.sessions.getTcpCtrl(session).rcv_wscale = 7;
@@ -1069,16 +1074,34 @@ pub fn handleTcpRx(
                         if (!transition.notify_established) {
                             session.fast_path_mask = 0;
                         }
-                    }
 
-                    try session_api.pushEvent(self, .{
-                        .typ = .connected,
-                        .conn = conn,
-                        .listener = listener_session_found.listenerHandle(),
-                        .l3_proto = l3_proto,
-                        .l4_proto = .tcp,
-                        .readable_bytes = 0,
-                    });
+                        const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
+                        std.debug.print("\nDEBUG_ACCEPTED_PAYLOAD_OUTCOME: state={any} event={any} delivered={} free_buf={} payload_len={} local_ip={} remote_ip={} local_port={} remote_port={}\n", .{ session.tcp_state, outcome.event_type, outcome.delivered, outcome.free_buf, result.payload_len, session.key.local_ip, session.key.remote_ip, session.key.local_port, session.key.remote_port });
+                        if (outcome.free_buf) self.pool.free(buf);
+                        try session_api.pushEvent(self, .{
+                            .typ = .connected,
+                            .conn = conn,
+                            .listener = listener_session_found.listenerHandle(),
+                            .l3_proto = l3_proto,
+                            .l4_proto = .tcp,
+                            .readable_bytes = 0,
+                        });
+
+                        if (result.payload_len > 0 and outcome.delivered > 0) {
+                            try session_api.pushEvent(self, .{
+                                .typ = .recv_ready,
+                                .conn = conn,
+                                .listener = listener_session_found.listenerHandle(),
+                                .l3_proto = l3_proto,
+                                .l4_proto = .tcp,
+                                .readable_bytes = outcome.delivered,
+                            });
+                        }
+                        // The ACK+payload special branch fully owns event emission for this packet.
+                        // Do not let lower fallback logic reinterpret the parsed result and emit a
+                        // detached recv_ready event without a conn handle.
+                        return;
+                    }
                 } else |_| {}
             }
         }

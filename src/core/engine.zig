@@ -1215,6 +1215,17 @@ pub const Engine = struct {
                             self.pool.free(l2_buf);
                             return;
                         };
+
+                        // 填充至最小以太网帧长 (60字节, 不含FCS)
+                        if (reply.data_len < 60) {
+                            const padding = 60 - reply.data_len;
+                            if (buffer_mod.tailroom(reply) >= padding) {
+                                const old_len = reply.data_len;
+                                reply.data_len += padding;
+                                @memset(reply.buf_addr[reply.data_off + old_len .. reply.data_off + reply.data_len], 0);
+                            }
+                        }
+
                         _ = self.tx.tx_ring.push(reply);
                     }
                 } else if (arp_hdr.oper == arp_mod.ARP_OP_REPLY) {

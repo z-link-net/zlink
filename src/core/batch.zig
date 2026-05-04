@@ -11,12 +11,13 @@
 /// - 零拷贝避免数据复制
 /// - 缓存友好的内存布局
 const std = @import("std");
+const build_options = @import("build_options");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 
 /// 批处理大小
 /// Batch size
-pub const BATCH_SIZE: usize = 256;
+pub const BATCH_SIZE: usize = if (@hasDecl(build_options, "batch_size")) build_options.batch_size else 64;
 
 /// 批处理描述符
 /// Batch descriptor

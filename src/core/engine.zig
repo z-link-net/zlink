@@ -598,7 +598,7 @@ pub const Engine = struct {
     /// 批量输入多帧数据 (批处理语义)
     /// Ingest multiple frames in batch
     pub fn ingestBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, now_ns: u64) void {
-        self.advance(now_ns) catch {}; // 统一时钟推进
+        _ = now_ns;
 
         var valid_frames: [batch_mod.BATCH_SIZE]*buffer_mod.PacketBuf = undefined;
         var valid_count: usize = 0;

@@ -16,7 +16,7 @@ const mem = @import("../mem/buffer.zig");
 
 /// 批处理大小
 /// Batch size
-pub const BATCH_SIZE: usize = 64;
+pub const BATCH_SIZE: usize = 256;
 
 /// 批处理描述符
 /// Batch descriptor

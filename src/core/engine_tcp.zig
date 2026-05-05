@@ -747,6 +747,9 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).rcv_wscale = 7;
             self.sessions.getTcpCtrl(session).wscale_ok = true;
         }
+        if (transition.notify_established) {
+            self.sessions.promotePendingTcpConnTuple(session);
+        }
         if (!has_payload and transition.notify_established) outcome.event_type = .connected;
         // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
         updateFastPathMask(session, self.sessions.getTcpCtrl(session));

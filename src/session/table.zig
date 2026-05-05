@@ -344,25 +344,79 @@ pub const SessionTable = struct {
         return self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash);
     }
 
+    pub fn findPendingTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
+        if (family != .ipv4) return null;
+        const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
+        _ = opt_hash;
+        const h1 = self.tcp.hashKey(key, self.hash_seed);
+        const bucket_idx = h1 & (self.pending_tcp_buckets.len - 1);
+        var idx = self.pending_tcp_buckets[bucket_idx];
+        std.debug.print("\nDEBUG_PENDING_FIND: bucket={} local_ip={} local_port={} remote_ip={} remote_port={} head={}\n", .{ bucket_idx, local_ip, local_port, remote_ip, remote_port, idx });
+        while (idx != INVALID_IDX) {
+            const s = &self.tcp.hot[idx];
+            std.debug.print("DEBUG_PENDING_FIND_SLOT: idx={} in_use={} key.local_ip={} key.local_port={} key.remote_ip={} key.remote_port={} next_pending={}\n", .{ idx, s.in_use, s.key.local_ip, s.key.local_port, s.key.remote_ip, s.key.remote_port, s.next_pending });
+            if (s.in_use and std.meta.eql(s.key, key)) {
+                self.recordLookupHit();
+                return s;
+            }
+            idx = s.next_pending;
+        }
+        self.recordLookupMiss();
+        return null;
+    }
+
+    pub fn bindPendingTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv4Addr, remote_ip: core.Ipv4Addr, remote_port: core.Port) void {
+        if (session.addr_family != .ipv4) return;
+        session.key.local_ip = local_ip;
+        session.key.remote_ip = remote_ip;
+        session.key.remote_port = remote_port;
+        const h1 = self.tcp.hashKey(session.key, self.hash_seed);
+        const slot_idx = session.slot_index - 1;
+        session.next_pending = INVALID_IDX;
+
+        const bucket_idx = h1 & (self.pending_tcp_buckets.len - 1);
+        var idx = self.pending_tcp_buckets[bucket_idx];
+        while (idx != INVALID_IDX) {
+            if (idx == slot_idx) return;
+            idx = self.tcp.hot[idx].next_pending;
+        }
+
+        session.next_pending = self.pending_tcp_buckets[bucket_idx];
+        self.pending_tcp_buckets[bucket_idx] = slot_idx;
+        std.debug.print("\nDEBUG_PENDING_BIND: bucket={} slot={} local_ip={} local_port={} remote_ip={} remote_port={}\n", .{ bucket_idx, slot_idx, session.key.local_ip, session.key.local_port, session.key.remote_ip, session.key.remote_port });
+    }
+
+    pub fn unbindPendingTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry) void {
+        if (session.addr_family != .ipv4) {
+            session.next_pending = INVALID_IDX;
+            return;
+        }
+        const h1 = self.tcp.hashKey(session.key, self.hash_seed);
+        const slot_idx = session.slot_index - 1;
+        var cur_idx = &self.pending_tcp_buckets[h1 & (self.pending_tcp_buckets.len - 1)];
+        while (cur_idx.* != INVALID_IDX) {
+            if (cur_idx.* == slot_idx) {
+                cur_idx.* = self.tcp.hot[slot_idx].next_pending;
+                session.next_pending = INVALID_IDX;
+                return;
+            }
+            cur_idx = &self.tcp.hot[cur_idx.*].next_pending;
+        }
+        session.next_pending = INVALID_IDX;
+    }
+
+    pub fn promotePendingTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry) void {
+        if (session.addr_family != .ipv4) return;
+        self.unbindPendingTcpConnTuple(session);
+        const h1 = self.tcp.hashKey(session.key, self.hash_seed);
+        self.tcp.bind(session, h1);
+    }
+
     pub fn findTcpConnForPacketUnified(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
         if (family == .ipv4) {
-            // Priority 1: Exact tuple match (established or accepted conns already bound to tuple)
-            if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| {
-                std.debug.print("DEBUG: found Priority 1 match\n", .{});
-                return s;
-            }
-
-            // Priority 1.5: Exact tuple match with local_ip = 0 (accepted conns bound to remote tuple but listening on 0.0.0.0)
-            if (self.findTcpConnByTupleFamily(0, local_port, remote_ip, remote_port, family, null)) |s| {
-                std.debug.print("DEBUG: found Priority 1.5 match\n", .{});
-                return s;
-            }
-
-            // Priority 2: Wildcard match (accepted conns waiting for first packet/payload to bind tuple)
-            // MUST be checked after Priority 1 to avoid hitting the wrong session if an exact match exists.
-            const p2 = self.findTcpWildcardConnByLocalPortFamily(local_port, family);
-            std.debug.print("DEBUG: Priority 2 wildcard returned {any}\n", .{p2 != null});
-            return p2;
+            if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
+            if (self.findPendingTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
+            return self.findTcpWildcardConnByLocalPortFamily(local_port, family);
         }
         if (remote_ip6) |ip6| {
             if (self.findTcpConnByTuple6(local_port, ip6, remote_port)) |s| return s;

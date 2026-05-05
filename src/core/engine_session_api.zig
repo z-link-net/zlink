@@ -258,7 +258,7 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
         switch (session.addr_family) {
             .ipv4 => {
                 accepted.key.remote_ip = listener_ctrl.pending_remote_ip;
-                self.sessions.bindTcpConnTuple(accepted, listener_ctrl.pending_local_ip, listener_ctrl.pending_remote_ip, listener_ctrl.pending_remote_port);
+                self.sessions.bindPendingTcpConnTuple(accepted, listener_ctrl.pending_local_ip, listener_ctrl.pending_remote_ip, listener_ctrl.pending_remote_port);
             },
             .ipv6 => {
                 self.sessions.getTcpCtrl(accepted).remote_ip6 = listener_ctrl.pending_remote_ip6;

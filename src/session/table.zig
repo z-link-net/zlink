@@ -198,7 +198,6 @@ pub const SessionTable = struct {
         self.udp_v6_wildcard.remove(session.key.local_port);
     }
 
-
     pub fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
         if (id == SOCKET_ID_INVALID) return;
         var pos = id & (self.socket_index.len - 1);
@@ -347,11 +346,29 @@ pub const SessionTable = struct {
 
     pub fn findTcpConnForPacketUnified(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
         if (family == .ipv4) {
-            if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
-            return self.findTcpWildcardConnByLocalPortFamily(local_port, family);
+            // Priority 1: Exact tuple match (established or accepted conns already bound to tuple)
+            if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| {
+                std.debug.print("DEBUG: found Priority 1 match\n", .{});
+                return s;
+            }
+
+            // Priority 1.5: Exact tuple match with local_ip = 0 (accepted conns bound to remote tuple but listening on 0.0.0.0)
+            if (self.findTcpConnByTupleFamily(0, local_port, remote_ip, remote_port, family, null)) |s| {
+                std.debug.print("DEBUG: found Priority 1.5 match\n", .{});
+                return s;
+            }
+
+            // Priority 2: Wildcard match (accepted conns waiting for first packet/payload to bind tuple)
+            // MUST be checked after Priority 1 to avoid hitting the wrong session if an exact match exists.
+            const p2 = self.findTcpWildcardConnByLocalPortFamily(local_port, family);
+            std.debug.print("DEBUG: Priority 2 wildcard returned {any}\n", .{p2 != null});
+            return p2;
         }
         if (remote_ip6) |ip6| {
             if (self.findTcpConnByTuple6(local_port, ip6, remote_port)) |s| return s;
+
+            // Priority 1.5 for IPv6: local_ip = 0
+            if (self.findTcpConnByTuple6(local_port, [_]u8{0} ** 16, remote_port)) |s| return s;
         }
         return self.findTcpWildcardConnByLocalPortFamily(local_port, family);
     }

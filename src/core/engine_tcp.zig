@@ -855,23 +855,23 @@ pub fn handleTcpRx(
     var tcp: tcp_mod.TcpView = undefined;
     var fast_session: ?*session_table_mod.Session = provided_session;
 
-        if (meta) |m| {
-            // Fast path candidate from Engine
-            if (fast_session == null) {
-                if (m.flow_hash == self.perf_probe.last_flow_hash) {
-                    fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
-                } else if (family == .ipv4) {
-                    if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
-                        if (s.tcp_state == .established) {
-                            fast_session = s;
-                            self.perf_probe.last_flow_hash = m.flow_hash;
-                            self.perf_probe.last_conn_handle = s.connHandle();
-                        }
-                    } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(m.dst_port, family)) |s| {
+    if (meta) |m| {
+        // Fast path candidate from Engine
+        if (fast_session == null) {
+            if (m.flow_hash == self.perf_probe.last_flow_hash) {
+                fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
+            } else if (family == .ipv4) {
+                if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
+                    if (s.tcp_state == .established) {
                         fast_session = s;
+                        self.perf_probe.last_flow_hash = m.flow_hash;
+                        self.perf_probe.last_conn_handle = s.connHandle();
                     }
+                } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(m.dst_port, family)) |s| {
+                    fast_session = s;
                 }
             }
+        }
 
         // Engine fast-parser provides TCP offsets/fields on top of an L2 frame.
         // Materialize a TcpView from metadata and keep buf anchored at TCP header,
@@ -910,18 +910,18 @@ pub fn handleTcpRx(
 
     if (rx_fastpath_enabled and !has_control_flags) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
-            const matched_fast = if (fast_session) |s| s else blk: {
-                const flow_hash = if (meta) |m| m.flow_hash else null;
-                if (family == .ipv4) {
-                    if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
-                        self.stats.tcp_flow_cache_hits += 1;
-                        if (self.sessions.getByConnHandle(cached_conn)) |s| break :blk s;
-                    } else {
-                        self.stats.tcp_flow_cache_misses += 1;
-                    }
+        const matched_fast = if (fast_session) |s| s else blk: {
+            const flow_hash = if (meta) |m| m.flow_hash else null;
+            if (family == .ipv4) {
+                if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
+                    self.stats.tcp_flow_cache_hits += 1;
+                    if (self.sessions.getByConnHandle(cached_conn)) |s| break :blk s;
+                } else {
+                    self.stats.tcp_flow_cache_misses += 1;
                 }
-                break :blk self.sessions.findTcpConnForPacketUnified(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash, src_ip6);
-            };
+            }
+            break :blk self.sessions.findTcpConnForPacketUnified(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, flow_hash, src_ip6);
+        };
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
 
         if (matched_fast) |session| {
@@ -952,7 +952,6 @@ pub fn handleTcpRx(
     var matched_conn = result.matched_conn;
     if (family == .ipv4 and matched_conn != null and !has_control_flags) {
         if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
-
             self.stats.tcp_flow_cache_hits += 1;
             matched_conn = cached_conn;
         } else {
@@ -1039,71 +1038,36 @@ pub fn handleTcpRx(
         return;
     }
 
-    if (matched_conn == null and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0 and family == .ipv4) {
+    if (matched_conn == null and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0) {
+        std.debug.print("DEBUG: matched_conn is null for tcp src_port={} dst_port={} seq={} ack={} family={any}\n", .{ tcp.hdr.src_port, tcp.hdr.dst_port, tcp.seq_num, tcp.ack_num, family });
         const listener_session = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
         if (listener_session) |listener_session_found| {
-            if (verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {
-                if (session_api.countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) {
-                    self.stats.dropped_frames += 1;
-                    return;
-                } else if ((if (family == .ipv6) self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port) else self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port))) |conn| {
-                    if (self.sessions.getByConnHandle(conn)) |session| {
-                        const transition = acceptWithSynCookie(session);
-                        session.last_rx_ns = self.last_now_ns;
-                        if (family == .ipv4) {
-                            session.key.local_ip = dst_ip;
-                            session.key.remote_ip = src_ip;
-                            self.sessions.bindTcpConnTuple(session, dst_ip, src_ip, tcp.hdr.src_port);
-                        } else if (src_ip6) |v6| {
-                            self.sessions.getTcpCtrl(session).remote_ip6 = v6;
-                        }
-                        session.key.remote_port = tcp.hdr.src_port;
-                        self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
-                        self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
-                        if (family == .ipv4) {
-                            self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
-                        }
-                        if (tcp.wscale) |ws| {
-                            self.sessions.getTcpCtrl(session).snd_wscale = ws;
-                            self.sessions.getTcpCtrl(session).rcv_wscale = 7;
-                            self.sessions.getTcpCtrl(session).wscale_ok = true;
-                        }
-                        self.cc.init(self.cc.ctx);
-                        updateFastPathMask(session, self.sessions.getTcpCtrl(session));
-                        buildAckTemplate(self, session, l3_proto);
-                        if (!transition.notify_established) {
-                            session.fast_path_mask = 0;
-                        }
+            if (has_ack and family == .ipv4 and verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {
+                const listener_ctrl = self.sessions.getTcpCtrl(listener_session_found);
+                listener_ctrl.pending_local_ip = dst_ip;
+                listener_ctrl.pending_remote_ip = src_ip;
+                if (src_ip6) |v6| listener_ctrl.pending_remote_ip6 = v6;
+                listener_ctrl.pending_remote_port = tcp.hdr.src_port;
+                listener_ctrl.pending_rcv_nxt = tcp.seq_num;
+                listener_ctrl.pending_peer_mac = peer_mac;
+                listener_ctrl.pending_valid = true;
 
-                        const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
-                        std.debug.print("\nDEBUG_ACCEPTED_PAYLOAD_OUTCOME: state={any} event={any} delivered={} free_buf={} payload_len={} local_ip={} remote_ip={} local_port={} remote_port={}\n", .{ session.tcp_state, outcome.event_type, outcome.delivered, outcome.free_buf, result.payload_len, session.key.local_ip, session.key.remote_ip, session.key.local_port, session.key.remote_port });
-                        if (outcome.free_buf) self.pool.free(buf);
-                        try session_api.pushEvent(self, .{
-                            .typ = .connected,
-                            .conn = conn,
-                            .listener = listener_session_found.listenerHandle(),
-                            .l3_proto = l3_proto,
-                            .l4_proto = .tcp,
-                            .readable_bytes = 0,
-                        });
-
-                        if (result.payload_len > 0 and outcome.delivered > 0) {
-                            try session_api.pushEvent(self, .{
-                                .typ = .recv_ready,
-                                .conn = conn,
-                                .listener = listener_session_found.listenerHandle(),
-                                .l3_proto = l3_proto,
-                                .l4_proto = .tcp,
-                                .readable_bytes = outcome.delivered,
-                            });
-                        }
-                        // The ACK+payload special branch fully owns event emission for this packet.
-                        // Do not let lower fallback logic reinterpret the parsed result and emit a
-                        // detached recv_ready event without a conn handle.
-                        return;
-                    }
-                } else |_| {}
+                self.pool.free(buf);
+                try session_api.pushEvent(self, .{
+                    .typ = .accept_ready,
+                    .conn = null,
+                    .listener = listener_session_found.listenerHandle(),
+                    .l3_proto = l3_proto,
+                    .l4_proto = .tcp,
+                    .readable_bytes = 0,
+                });
+                return;
             }
+
+            // [REFACTOR] Converge listener flow: if port has a listener but no accepted connection
+            // has been taken via accept(), we drop the packet instead of pushing a "naked payload" event.
+            self.pool.free(buf);
+            return;
         }
     }
 

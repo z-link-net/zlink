@@ -599,14 +599,6 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
     const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
     if (!is_valid) return types.Error.NotFound;
 
-    if (conn.slot < self.rx.rx_rings.len) {
-        if (self.rx.rx_rings[conn.slot]) |ring| {
-            if (ring.pop()) |pkt| {
-                return pkt;
-            }
-        }
-    }
-
     const entry = deliver_mod.recvFromConn(self.rx.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
     return entry.pkt;
 }
@@ -616,19 +608,7 @@ pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf)
     if (!is_valid) return types.Error.NotFound;
     var count: usize = 0;
 
-    // 优先从高性能环拉取
-    if (conn.slot < self.rx.rx_rings.len) {
-        if (self.rx.rx_rings[conn.slot]) |ring| {
-            while (count < out.len) {
-                if (ring.pop()) |pkt| {
-                    out[count] = pkt;
-                    count += 1;
-                } else break;
-            }
-        }
-    }
-
-    // 其次从标准分发队列补充
+    // 从稳定的连接接收队列取应用可消费数据
     while (count < out.len) {
         const entry = deliver_mod.recvFromConn(self.rx.conn_rx_queues, conn) orelse break;
         out[count] = entry.pkt;

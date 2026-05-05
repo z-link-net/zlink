@@ -57,6 +57,7 @@ pub const route = @import("l3/route.zig");
 pub const udp = @import("l4/udp/udp.zig");
 pub const tcp = @import("l4/tcp/tcp.zig");
 pub const tcp_state = @import("l4/tcp/tcp_state.zig");
+pub const cc_newreno = @import("l4/tcp/cc_newreno.zig");
 
 pub const buffer = @import("mem/buffer.zig");
 pub const timer = @import("timer/timer.zig");

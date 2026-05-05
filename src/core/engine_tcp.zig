@@ -33,6 +33,7 @@ const session_api = @import("engine_session_api.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
 const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
+const deliver_mod = @import("../session/deliver.zig");
 const traits = @import("traits.zig");
 
 pub const EventL3Proto = event_mod.EventL3Proto;
@@ -65,6 +66,18 @@ inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) vo
     } else {
         cc.on_loss(cc.ctx);
     }
+}
+
+fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
+    const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
+    const stable = try pool.alloc(0, pkt.data_len);
+    errdefer pool.free(stable);
+    try buffer_mod.copyFrom(stable, payload);
+    stable.l2_len = pkt.l2_len;
+    stable.l3_len = pkt.l3_len;
+    stable.l4_len = pkt.l4_len;
+    stable.seq = pkt.seq;
+    return stable;
 }
 
 /// TCP 处理上下文（engine.zig 传入的最小字段集合）
@@ -617,6 +630,7 @@ fn processMatchedSession(
     persist_interval_ns: u64,
     fast_candidate: bool,
 ) types.Error!SessionRxOutcome {
+    _ = max_ooo_bytes;
     var outcome = SessionRxOutcome{};
     const state_t0 = probeNow(self.platform, debug_mode);
 
@@ -644,23 +658,28 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const ring = self.ensureRxRing(conn.slot) catch {
+        const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
             outcome.free_buf = true;
             return outcome;
         };
-
-        if (ring.push(buf)) {
-            self.sessions.getTcpCtrl(session).rcv_nxt += buf.data_len;
-            outcome.delivered = buf.data_len;
-            outcome.free_buf = false;
-            outcome.delivered +%= tcp_ooo.drainBuffered(self.sessions.getTcpCtrl(session), ring, self.getPool(), self.cfg.tcp.ooo_mode);
-
-            self.sessions.getTcpCtrl(session).rcv_wnd = ring.available();
-            noteDeliveredDataAck(self, session, l3_proto, false);
-        } else {
+        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
+            self.getPool().free(stable_buf);
             self.sessions.getTcpCtrl(session).rcv_wnd = 0;
             self.stats.dropped_frames += 1;
             outcome.free_buf = true;
+            probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+            return outcome;
+        };
+
+        {
+            self.sessions.getTcpCtrl(session).rcv_nxt += stable_buf.data_len;
+            outcome.delivered = stable_buf.data_len;
+            outcome.free_buf = true;
+
+            const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
+            self.sessions.getTcpCtrl(session).rcv_wnd = queue_len;
+            noteDeliveredDataAck(self, session, l3_proto, false);
         }
 
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
@@ -698,18 +717,19 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const ring = self.ensureRxRing(conn.slot) catch {
+        const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
             outcome.free_buf = true;
             return outcome;
         };
-        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, self.getPool(), ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
-        outcome.free_buf = false;
-        tcp_ctrl.rcv_wnd = ring.available();
-        if (outcome.delivered > 0) {
-            noteDeliveredDataAck(self, session, l3_proto, false);
-        } else {
-            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt, tcp_mod.TCP_FLAG_ACK);
-        }
+        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
+            self.getPool().free(stable_buf);
+            outcome.free_buf = true;
+            return outcome;
+        };
+        outcome.delivered = stable_buf.data_len;
+        outcome.free_buf = true;
+        tcp_ctrl.rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
+        noteDeliveredDataAck(self, session, l3_proto, false);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         if (outcome.delivered > 0) outcome.event_type = .recv_ready;
@@ -798,18 +818,19 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const ring = self.ensureRxRing(conn.slot) catch {
+        const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
             outcome.free_buf = true;
             return outcome;
         };
-        outcome.delivered = insertAndDeliverOoo(&self.sessions, session, buf, tcp, self.getPool(), ring, max_ooo_bytes, self.cfg.tcp.ooo_mode);
-        outcome.free_buf = false;
-        self.sessions.getTcpCtrl(session).rcv_wnd = ring.available();
-        if (outcome.delivered > 0) {
-            noteDeliveredDataAck(self, session, l3_proto, false);
-        } else {
-            enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
-        }
+        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
+            self.getPool().free(stable_buf);
+            outcome.free_buf = true;
+            return outcome;
+        };
+        outcome.delivered = stable_buf.data_len;
+        outcome.free_buf = true;
+        self.sessions.getTcpCtrl(session).rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
+        noteDeliveredDataAck(self, session, l3_proto, false);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {
             outcome.event_type = .recv_ready;
@@ -1042,7 +1063,6 @@ pub fn handleTcpRx(
     }
 
     if (matched_conn == null and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0) {
-        std.debug.print("DEBUG: matched_conn is null for tcp src_port={} dst_port={} seq={} ack={} family={any}\n", .{ tcp.hdr.src_port, tcp.hdr.dst_port, tcp.seq_num, tcp.ack_num, family });
         const listener_session = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
         if (listener_session) |listener_session_found| {
             if (has_ack and family == .ipv4 and verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {

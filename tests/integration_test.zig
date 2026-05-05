@@ -283,7 +283,6 @@ test "integration: tcp ack+payload same packet yields connected then recv_ready 
     ack_pkt.data_off += ip4.payload_offset;
     ack_pkt.data_len = ip4.payload_len;
     const tcp = try zlink.tcp.parse(ack_pkt);
-    std.debug.print("DEBUG: Extracted tcp src_port={} dst_port={} seq={} ack={}\n", .{ tcp.hdr.src_port, tcp.hdr.dst_port, tcp.seq_num, tcp.ack_num });
 
     const payload = "GET / HTTP";
     const ack_payload_frame = try makeIpv4TcpFrameEx(
@@ -300,20 +299,14 @@ test "integration: tcp ack+payload same packet yields connected then recv_ready 
     );
     try ingestOne(&server, ack_payload_frame[0 .. 14 + 20 + 20 + payload.len]);
 
-    const ev1 = server.pollEvent() orelse {
-        std.debug.print("ev1 is null\n", .{});
-        return error.TestUnexpectedResult;
-    };
-    std.debug.print("ev1={any} conn1={any} readable1={}\n", .{ ev1.typ, ev1.conn, ev1.readable_bytes });
+    const ev1 = server.pollEvent() orelse return error.TestUnexpectedResult;
 
     if (ev1.typ == .connected) {
-        // If engine emits connected first, then expect recv_ready next
         const ev2 = server.pollEvent() orelse return error.TestUnexpectedResult;
         try testing.expectEqual(zlink.EventType.recv_ready, ev2.typ);
         try testing.expectEqual(server_conn, ev2.conn);
         try testing.expectEqual(@as(u32, payload.len), ev2.readable_bytes);
     } else {
-        // Engine directly emitted recv_ready
         try testing.expectEqual(zlink.EventType.recv_ready, ev1.typ);
         try testing.expectEqual(server_conn, ev1.conn);
         try testing.expectEqual(@as(u32, payload.len), ev1.readable_bytes);

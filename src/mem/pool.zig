@@ -200,6 +200,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.free_head = slot.next_free;
             self.allocated_count += 1;
 
+            slot.meta.buf_addr = @ptrCast(&slot.data);
+            slot.meta.buf_len = size;
             slot.meta.owner_core = owner;
             slot.meta.data_off = size;
             slot.meta.data_len = 0;
@@ -225,9 +227,19 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.free_head = slot.next_free;
             self.allocated_count += 1;
 
+            slot.meta.buf_addr = @ptrCast(&slot.data);
+            slot.meta.buf_len = size;
             slot.meta.owner_core = self.owner_core;
+            slot.meta.data_off = size;
+            slot.meta.data_len = 0;
             slot.meta.refcnt = 1;
             slot.meta.ol_flags = 0;
+            slot.meta.next = null;
+            slot.meta.l2_len = 0;
+            slot.meta.l3_len = 0;
+            slot.meta.l4_len = 0;
+            slot.meta.seq = 0;
+            slot.meta.tx_time_ns = 0;
             slot.meta.free_cb = null;
             slot.meta.free_ctx = null;
 
@@ -243,14 +255,21 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 self.free_head = slot.next_free;
                 self.allocated_count += 1;
 
+                slot.meta.buf_addr = @ptrCast(&slot.data);
+                slot.meta.buf_len = size;
                 slot.meta.owner_core = self.owner_core;
-                slot.meta.refcnt = 1;
-                slot.meta.ol_flags = 0;
-                slot.meta.free_cb = null;
-                slot.meta.free_ctx = null;
                 slot.meta.data_off = size;
                 slot.meta.data_len = 0;
+                slot.meta.refcnt = 1;
+                slot.meta.ol_flags = 0;
                 slot.meta.next = null;
+                slot.meta.l2_len = 0;
+                slot.meta.l3_len = 0;
+                slot.meta.l4_len = 0;
+                slot.meta.seq = 0;
+                slot.meta.tx_time_ns = 0;
+                slot.meta.free_cb = null;
+                slot.meta.free_ctx = null;
                 out[i] = &slot.meta;
             }
             return i;
@@ -351,6 +370,24 @@ pub const Pool = struct {
         self.slab_2048.deinit();
         self.slab_512.deinit();
         self.slab_256.deinit();
+    }
+
+    pub fn contains(self: *const Pool, buf: *const buffer.Buffer) bool {
+        return self.slab_2048.contains(buf) or self.slab_512.contains(buf) or self.slab_256.contains(buf);
+    }
+
+    fn ownsDataInSlab(comptime size: u16, slab: *const SlabAllocator(size, 1), buf: *const buffer.Buffer) bool {
+        const data_ptr = @intFromPtr(buf.buf_addr);
+        const base_ptr = @intFromPtr(slab.buffers.ptr);
+        const end_ptr = base_ptr + slab.buffers.len * @sizeOf(SlabAllocator(size, 1).BufferSlot);
+
+        return data_ptr >= base_ptr and data_ptr < end_ptr;
+    }
+
+    pub fn ownsPacketData(self: *const Pool, buf: *const buffer.Buffer) bool {
+        return ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf) or
+            ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf) or
+            ownsDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf);
     }
 
     /// 分配一个合适大小的缓冲区

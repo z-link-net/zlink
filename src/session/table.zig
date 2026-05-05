@@ -351,10 +351,8 @@ pub const SessionTable = struct {
         const h1 = self.tcp.hashKey(key, self.hash_seed);
         const bucket_idx = h1 & (self.pending_tcp_buckets.len - 1);
         var idx = self.pending_tcp_buckets[bucket_idx];
-        std.debug.print("\nDEBUG_PENDING_FIND: bucket={} local_ip={} local_port={} remote_ip={} remote_port={} head={}\n", .{ bucket_idx, local_ip, local_port, remote_ip, remote_port, idx });
         while (idx != INVALID_IDX) {
             const s = &self.tcp.hot[idx];
-            std.debug.print("DEBUG_PENDING_FIND_SLOT: idx={} in_use={} key.local_ip={} key.local_port={} key.remote_ip={} key.remote_port={} next_pending={}\n", .{ idx, s.in_use, s.key.local_ip, s.key.local_port, s.key.remote_ip, s.key.remote_port, s.next_pending });
             if (s.in_use and std.meta.eql(s.key, key)) {
                 self.recordLookupHit();
                 return s;
@@ -383,7 +381,6 @@ pub const SessionTable = struct {
 
         session.next_pending = self.pending_tcp_buckets[bucket_idx];
         self.pending_tcp_buckets[bucket_idx] = slot_idx;
-        std.debug.print("\nDEBUG_PENDING_BIND: bucket={} slot={} local_ip={} local_port={} remote_ip={} remote_port={}\n", .{ bucket_idx, slot_idx, session.key.local_ip, session.key.local_port, session.key.remote_ip, session.key.remote_port });
     }
 
     pub fn unbindPendingTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry) void {

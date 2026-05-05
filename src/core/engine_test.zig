@@ -1149,6 +1149,25 @@ test "engine recvPacket reads from connection delivery queue" {
     try testing.expectEqualSlices(u8, "hello", pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
 }
 
+test "engine recvPacket returns payload backed by stable pool buffer" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    try enqueueOwnedPacketForTest(&engine, conn, "stable");
+
+    const pkt = try engine.recvPacket(conn);
+    defer engine.releaseRxPacket(pkt);
+
+    try testing.expect(engine.getPool().contains(pkt));
+    try testing.expectEqual(@as(u16, 6), pkt.data_len);
+    try testing.expectEqualSlices(u8, "stable", pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len]);
+}
+
 test "engine close clears connection delivery queue and emits event" {
     const testing = std.testing;
 
@@ -1820,6 +1839,44 @@ test "engine stats expose queue, pool and lookup observability" {
     try testing.expect(stats.pool_available_2048 > 0);
     try testing.expect(stats.pool_available_512 > 0);
     try testing.expect(stats.pool_available_256 > 0);
+}
+
+test "pool allocFast restores buf_addr to slab storage" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const pkt = try engine.getPool().allocFast(64);
+    const original_addr = @intFromPtr(pkt.buf_addr);
+    pkt.buf_addr = @ptrFromInt(0x1234);
+    engine.getPool().free(pkt);
+
+    const reused = try engine.getPool().allocFast(64);
+    defer engine.getPool().free(reused);
+
+    try testing.expectEqual(original_addr, @intFromPtr(reused.buf_addr));
+}
+
+test "pool allocBatch restores buf_addr to slab storage" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var bufs: [2]*buffer_mod.PacketBuf = undefined;
+    const n = engine.getPool().allocBatch(64, &bufs);
+    try testing.expectEqual(@as(usize, 2), n);
+
+    const original_addr = @intFromPtr(bufs[0].buf_addr);
+    bufs[0].buf_addr = @ptrFromInt(0x5678);
+    engine.getPool().free(bufs[0]);
+    engine.getPool().free(bufs[1]);
+
+    const reused = try engine.getPool().allocFast(64);
+    defer engine.getPool().free(reused);
+
+    try testing.expectEqual(original_addr, @intFromPtr(reused.buf_addr));
 }
 
 test "engine abort releases tcp rtx and ooo buffers" {

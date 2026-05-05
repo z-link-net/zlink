@@ -1008,13 +1008,17 @@ pub fn handleTcpRx(
         if (result.matched_listener) |listener| {
             if (self.sessions.getByListenerHandle(listener)) |listener_session| {
                 const listener_ctrl = self.sessions.getTcpCtrl(listener_session);
-                listener_ctrl.pending_local_ip = dst_ip;
-                listener_ctrl.pending_remote_ip = src_ip;
-                if (src_ip6) |v6| listener_ctrl.pending_remote_ip6 = v6;
-                listener_ctrl.pending_remote_port = tcp.hdr.src_port;
-                listener_ctrl.pending_rcv_nxt = tcp.seq_num;
-                listener_ctrl.pending_peer_mac = peer_mac;
-                listener_ctrl.pending_valid = true;
+                if (!listener_ctrl.enqueuePendingAccept(.{
+                    .local_ip = dst_ip,
+                    .remote_ip = src_ip,
+                    .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
+                    .remote_port = tcp.hdr.src_port,
+                    .rcv_nxt = tcp.seq_num,
+                    .peer_mac = peer_mac,
+                })) {
+                    self.pool.free(buf);
+                    return;
+                }
             }
         }
 
@@ -1067,13 +1071,17 @@ pub fn handleTcpRx(
         if (listener_session) |listener_session_found| {
             if (has_ack and family == .ipv4 and verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns)) {
                 const listener_ctrl = self.sessions.getTcpCtrl(listener_session_found);
-                listener_ctrl.pending_local_ip = dst_ip;
-                listener_ctrl.pending_remote_ip = src_ip;
-                if (src_ip6) |v6| listener_ctrl.pending_remote_ip6 = v6;
-                listener_ctrl.pending_remote_port = tcp.hdr.src_port;
-                listener_ctrl.pending_rcv_nxt = tcp.seq_num;
-                listener_ctrl.pending_peer_mac = peer_mac;
-                listener_ctrl.pending_valid = true;
+                if (!listener_ctrl.enqueuePendingAccept(.{
+                    .local_ip = dst_ip,
+                    .remote_ip = src_ip,
+                    .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
+                    .remote_port = tcp.hdr.src_port,
+                    .rcv_nxt = tcp.seq_num,
+                    .peer_mac = peer_mac,
+                })) {
+                    self.pool.free(buf);
+                    return;
+                }
 
                 self.pool.free(buf);
                 try session_api.pushEvent(self, .{

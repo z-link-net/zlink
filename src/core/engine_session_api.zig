@@ -243,28 +243,26 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
+    const listener_ctrl = self.sessions.getTcpCtrl(session);
+    const pending = listener_ctrl.popPendingAccept() orelse return types.Error.NotFound;
     const conn = switch (session.addr_family) {
         .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port),
         .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port),
     };
 
     const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-    const listener_ctrl = self.sessions.getTcpCtrl(session);
-    if (listener_ctrl.pending_valid) {
-        accepted.last_rx_ns = self.last_now_ns;
-        accepted.key.remote_port = listener_ctrl.pending_remote_port;
-        self.sessions.getTcpCtrl(accepted).rcv_nxt = listener_ctrl.pending_rcv_nxt +% 1;
-        self.sessions.getTcpCtrl(accepted).dst_mac = listener_ctrl.pending_peer_mac;
-        switch (session.addr_family) {
-            .ipv4 => {
-                accepted.key.remote_ip = listener_ctrl.pending_remote_ip;
-                self.sessions.bindPendingTcpConnTuple(accepted, listener_ctrl.pending_local_ip, listener_ctrl.pending_remote_ip, listener_ctrl.pending_remote_port);
-            },
-            .ipv6 => {
-                self.sessions.getTcpCtrl(accepted).remote_ip6 = listener_ctrl.pending_remote_ip6;
-            },
-        }
-        listener_ctrl.pending_valid = false;
+    accepted.last_rx_ns = self.last_now_ns;
+    accepted.key.remote_port = pending.remote_port;
+    self.sessions.getTcpCtrl(accepted).rcv_nxt = pending.rcv_nxt +% 1;
+    self.sessions.getTcpCtrl(accepted).dst_mac = pending.peer_mac;
+    switch (session.addr_family) {
+        .ipv4 => {
+            accepted.key.remote_ip = pending.remote_ip;
+            self.sessions.bindPendingTcpConnTuple(accepted, pending.local_ip, pending.remote_ip, pending.remote_port);
+        },
+        .ipv6 => {
+            self.sessions.getTcpCtrl(accepted).remote_ip6 = pending.remote_ip6;
+        },
     }
 
     return conn;

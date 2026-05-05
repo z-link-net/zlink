@@ -522,6 +522,55 @@ test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
     try testing.expectEqual(session_types_mod.TcpState.established, session.tcp_state);
 }
 
+test "engine listener preserves multiple pending accepts without overwriting peer tuple" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    const syn1 = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+    const syn2 = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x23, 0x45,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, syn1[0..]);
+    try ingestOneForTest(&engine, syn2[0..]);
+
+    const ev1 = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    const ev2 = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev1.typ);
+    try testing.expectEqual(EventType.accept_ready, ev2.typ);
+
+    const conn1 = try engine.accept(listener);
+    const conn2 = try engine.accept(listener);
+
+    const session1 = engine.sessions.getByConnHandle(conn1) orelse return error.TestUnexpectedResult;
+    const session2 = engine.sessions.getByConnHandle(conn2) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 0x1234), session1.key.remote_port);
+    try testing.expectEqual(@as(u16, 0x2345), session2.key.remote_port);
+}
+
 test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
     const testing = std.testing;
 

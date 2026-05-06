@@ -21,7 +21,7 @@ graph TB
         IcmpHandler[ICMP 处理<br/>icmpv4/icmpv6.zig]
         Advance[advance<br/>推进协议状态]
         FlushTx[flushTx<br/>获取待发送帧]
-        PollEvent[pollEvent<br/>轮询事件]
+        PollEvents[pollEvents<br/>批量轮询事件]
     end
 
     subgraph "内存管理"

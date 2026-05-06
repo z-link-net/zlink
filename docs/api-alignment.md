@@ -9,15 +9,16 @@
 | `Engine.init` | `init(allocator, cfg, cc) !Engine` | 初始化引擎实例 | zlstack runtime |
 | `Engine.deinit` | `deinit()` | 释放引擎资源 | zlstack runtime |
 | `Engine.ingestBatch` | `ingestBatch(frames, now) void` | 批量接收网络帧 | zlstack worker |
-| `Engine.advance` | `advance(now) !Deadline` | 推进协议状态机 | zlstack worker |
+| `Engine.advance` | `advance(now) !void` | 推进协议状态机 | zlstack worker |
 | `Engine.flushTx` | `flushTx(out) usize` | 获取待发送帧 | zlstack worker |
 | `Engine.peekTx` | `peekTx() ?PacketView` | 查看下一个 TX 帧 | zlstack worker |
-| `Engine.pollEvent` | `pollEvent() ?Event` | 轮询引擎事件 | zlstack worker |
+| `Engine.pollEvents` | `pollEvents(out) usize` | 批量轮询引擎事件 | zlstack worker |
 | `Engine.listen` | `listen(port) !ListenerHandle` | 监听 TCP 端口 | zlstack ABI |
 | `Engine.accept` | `accept(listener) !ConnHandle` | 接受 TCP 连接 | zlstack ABI |
 | `Engine.connect` | `connect(addr) !ConnHandle` | 发起 TCP 连接 | zlstack ABI |
 | `Engine.send` | `send(conn, data) !usize` | 发送数据 | zlstack ABI |
-| `Engine.recv` | `recv(conn, out) !usize` | 接收数据 | zlstack ABI |
+| `Engine.recvPacket` | `recvPacket(conn) !*PacketBuf` | 接收数据包（零拷贝） | zlstack ABI |
+| `Engine.recvBatch` | `recvBatch(conn, out) !usize` | 批量接收数据包 | zlstack ABI |
 | `Engine.close` | `close(conn) !void` | 关闭连接 | zlstack ABI |
 
 ### 1.2 与 Backend 的对接接口

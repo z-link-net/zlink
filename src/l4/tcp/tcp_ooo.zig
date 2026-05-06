@@ -10,6 +10,13 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
         return;
     }
 
+    // 检查是否超出接收窗口
+    // 使用模减法正确处理序列号回绕
+    if (seq -% session.rcv_nxt >= session.rcv_wnd) {
+        pool.free(pkt);
+        return;
+    }
+
     pkt.seq = seq;
     if (seq < session.rcv_nxt) {
         const overlap = session.rcv_nxt - seq;

@@ -784,6 +784,7 @@ fn processMatchedSession(
     if (prev_state == .last_ack and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
         const transition = handleFinWaitAck(session, tcp);
         if (transition.notify_closed) {
+            std.log.info("[TCP_CLOSE] path=last_ack_ack conn_slot={} prev_state={any} new_state={any} flags=0x{x}", .{ conn.slot, prev_state, session.tcp_state, tcp.flags });
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
             probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -1115,6 +1116,9 @@ pub fn handleTcpRx(
             };
             if (effective_event_type) |event_type| {
                 if (event_type == .recv_ready and outcome.delivered == 0) return;
+                if (event_type == .closed or event_type == .reset) {
+                    std.log.info("[TCP_CLOSE] path=matched_session conn_slot={} event={any} state={any} flags=0x{x} payload_len={} delivered={}", .{ conn.slot, event_type, session.tcp_state, tcp.flags, tcp.payload_len, outcome.delivered });
+                }
                 try session_api.pushEvent(self, .{
                     .typ = event_type,
                     .conn = conn,
@@ -1135,6 +1139,9 @@ pub fn handleTcpRx(
     }
 
     if (result.event_type != .connected or matched_conn == null) {
+        if (result.event_type == .closed or result.event_type == .reset) {
+            std.log.info("[TCP_CLOSE] path=rx_classify conn_slot={} event={any} flags=0x{x} payload_len={}", .{ if (matched_conn) |c| c.slot else @as(u32, 0), result.event_type, tcp.flags, tcp.payload_len });
+        }
         try session_api.pushEvent(self, .{
             .typ = result.event_type,
             .conn = matched_conn,

@@ -98,7 +98,7 @@ pub fn deinitEngine(self: anytype) void {
     self.allocator.free(self.rx.partial_rx);
     self.allocator.free(self.events.recv_ready_event_idx);
     self.allocator.free(self.events.send_ready_event_idx);
-        deliver_mod.clearAllQueues(self.getPool(), self.rx.conn_rx_queues);
+    deliver_mod.clearAllQueues(self.getPool(), self.rx.conn_rx_queues);
 
     deliver_mod.deinitAllQueues(self.rx.conn_rx_queues);
     self.allocator.free(self.rx.conn_rx_queues);

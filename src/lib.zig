@@ -104,3 +104,32 @@ pub const session_table = @import("session/table.zig");
 pub const tcp_table = @import("session/tcp_table.zig");
 /// @internal
 pub const udp_table = @import("session/udp_table.zig");
+
+test "critical close event is preserved when queue is full" {
+    const testing = @import("std").testing;
+    const session_api = @import("core/engine_session_api.zig");
+
+    var cfg = defaultConfig();
+    cfg.tables.max_events = 1;
+
+    var eng = try Engine.init(testing.allocator, cfg);
+    defer eng.deinit();
+
+    const conn = ConnHandle{ .slot = 1, .generation = 1 };
+    try session_api.pushEvent(&eng, .{
+        .typ = .recv_ready,
+        .conn = conn,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+        .readable_bytes = 32,
+    });
+    try session_api.pushEvent(&eng, .{
+        .typ = .closed,
+        .conn = conn,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+    });
+
+    const ev = eng.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.closed, ev.typ);
+}

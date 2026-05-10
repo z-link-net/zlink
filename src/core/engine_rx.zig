@@ -148,7 +148,7 @@ pub fn handleTcpParsed(
             .l4_proto = .tcp,
             .src_port = tcp.hdr.dst_port,
             .dst_port = tcp.hdr.src_port,
-            .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_FIN,
+            .tcp_flags = tcp_mod.TCP_FLAG_ACK,
         };
         return TcpMatchResult{
             .event_type = .closed,

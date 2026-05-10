@@ -729,6 +729,10 @@ test "engine ingestFrame can classify tcp fin for an existing connection" {
 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(session_types_mod.TcpState.close_wait, session.tcp_state);
+
+    const tx_meta = engine.peekTx() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(tcp_mod.TCP_FLAG_ACK, tx_meta.tcp_flags);
+    try testing.expectEqual(@as(u16, 0), tx_meta.payload_len);
 }
 
 test "engine ingestFrame can classify tcp rst for an existing connection" {

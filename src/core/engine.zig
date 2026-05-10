@@ -92,8 +92,72 @@ pub const PerfProbe = struct {
     l2_parse_ns: u64 = 0,
     l3_parse_ns: u64 = 0,
     tcp_dispatch_ns: u64 = 0,
+    tcp_dispatch_fast_path_ns: u64 = 0,
+    tcp_dispatch_fast_path_calls: u64 = 0,
+    tcp_dispatch_generic_path_ns: u64 = 0,
+    tcp_dispatch_generic_path_calls: u64 = 0,
+    tcp_dispatch_ctrl_path_ns: u64 = 0,
+    tcp_dispatch_ctrl_path_calls: u64 = 0,
     tcp_parse_ns: u64 = 0,
     session_lookup_ns: u64 = 0,
+    session_lookup_cache_hit_ns: u64 = 0,
+    session_lookup_cache_hit_calls: u64 = 0,
+    session_lookup_cache_miss_ns: u64 = 0,
+    session_lookup_cache_miss_calls: u64 = 0,
+    session_lookup_table_probe_ns: u64 = 0,
+    session_lookup_table_probe_calls: u64 = 0,
+    session_lookup_cache_key_build_ns: u64 = 0,
+    session_lookup_cache_key_build_calls: u64 = 0,
+    session_lookup_cache_hash_probe_ns: u64 = 0,
+    session_lookup_cache_hash_probe_calls: u64 = 0,
+    tcp_session_lookup_flow_cache_ns: u64 = 0,
+    tcp_session_lookup_flow_cache_calls: u64 = 0,
+    tcp_session_lookup_unified_ns: u64 = 0,
+    tcp_session_lookup_unified_calls: u64 = 0,
+    tcp_session_lookup_tuple_ns: u64 = 0,
+    tcp_session_lookup_tuple_calls: u64 = 0,
+    tcp_session_lookup_pending_ns: u64 = 0,
+    tcp_session_lookup_pending_calls: u64 = 0,
+    tcp_session_lookup_wildcard_ns: u64 = 0,
+    tcp_session_lookup_wildcard_calls: u64 = 0,
+    tcp_session_lookup_ipv6_tuple_ns: u64 = 0,
+    tcp_session_lookup_ipv6_tuple_calls: u64 = 0,
+    tcp_ctrl_syn_ns: u64 = 0,
+    tcp_ctrl_syn_calls: u64 = 0,
+    tcp_ctrl_ack_ns: u64 = 0,
+    tcp_ctrl_ack_calls: u64 = 0,
+    tcp_ctrl_fin_ns: u64 = 0,
+    tcp_ctrl_fin_calls: u64 = 0,
+    tcp_ctrl_rst_ns: u64 = 0,
+    tcp_ctrl_rst_calls: u64 = 0,
+    tcp_syn_cookie_verify_ns: u64 = 0,
+    tcp_syn_cookie_verify_calls: u64 = 0,
+    tcp_accept_enqueue_ns: u64 = 0,
+    tcp_accept_enqueue_calls: u64 = 0,
+    tcp_synack_build_ns: u64 = 0,
+    tcp_synack_build_calls: u64 = 0,
+    tcp_synack_tx_ring_push_ns: u64 = 0,
+    tcp_synack_tx_ring_push_calls: u64 = 0,
+    tcp_syn_listener_lookup_ns: u64 = 0,
+    tcp_syn_listener_lookup_calls: u64 = 0,
+    tcp_syn_rx_classify_ns: u64 = 0,
+    tcp_syn_rx_classify_calls: u64 = 0,
+    tcp_syn_rx_exact_match_ns: u64 = 0,
+    tcp_syn_rx_exact_match_calls: u64 = 0,
+    tcp_syn_rx_listener_lookup_ns: u64 = 0,
+    tcp_syn_rx_listener_lookup_calls: u64 = 0,
+    tcp_syn_rx_tx_meta_build_ns: u64 = 0,
+    tcp_syn_rx_tx_meta_build_calls: u64 = 0,
+    tcp_syn_accept_ready_total_ns: u64 = 0,
+    tcp_syn_accept_ready_total_calls: u64 = 0,
+    tcp_syn_accept_enqueue_branch_ns: u64 = 0,
+    tcp_syn_accept_enqueue_branch_calls: u64 = 0,
+    tcp_syn_synack_branch_total_ns: u64 = 0,
+    tcp_syn_synack_branch_total_calls: u64 = 0,
+    tcp_syn_listener_syn_cookie_branch_total_ns: u64 = 0,
+    tcp_syn_listener_syn_cookie_branch_total_calls: u64 = 0,
+    tcp_syn_accept_event_emit_ns: u64 = 0,
+    tcp_syn_accept_event_emit_calls: u64 = 0,
     tcp_state_path_ns: u64 = 0,
     ring_ops_ns: u64 = 0,
     packets: u64 = 0,
@@ -705,31 +769,69 @@ pub const Engine = struct {
                     if (proto == 6) { // TCP
                         const tcp_parse_t0 = self.probeNow(debug_mode);
                         if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14))) |res| {
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
+                            const dispatch_fast_t0 = self.probeNow(debug_mode);
                             metas[i] = res;
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
-                            if (self.rx.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
+                            const lookup_key_t0 = self.probeNow(debug_mode);
+                            const cached_conn_opt = self.rx.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port);
+                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_key_build_ns, lookup_key_t0);
+                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_key_build_calls += 1;
+                            const lookup_t0 = self.probeNow(debug_mode);
+                            if (cached_conn_opt) |cached_conn| {
                                 self.stats.tcp_flow_cache_hits += 1;
                                 tcp_ptrs[i] = self.sessions.getByConnHandle(cached_conn);
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hit_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                             } else {
                                 self.stats.tcp_flow_cache_misses += 1;
+                                const table_probe_t0 = self.probeNow(debug_mode);
                                 tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_miss_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                             }
-                            self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_fast_path_ns, dispatch_fast_t0);
+                            if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_fast_path_calls += 1;
                         } else if (FastParser.parseTcpIpv4Generic(data, pkt.data_len)) |res| {
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
+                            const dispatch_generic_t0 = self.probeNow(debug_mode);
                             metas[i] = res;
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
-                            if (self.rx.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port)) |cached_conn| {
+                            const lookup_key_t0 = self.probeNow(debug_mode);
+                            const cached_conn_opt = self.rx.tcp_rx_flow_cache.lookup(res.src_ip, res.dst_ip, res.meta.src_port, res.meta.dst_port);
+                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_key_build_ns, lookup_key_t0);
+                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_key_build_calls += 1;
+                            const lookup_t0 = self.probeNow(debug_mode);
+                            if (cached_conn_opt) |cached_conn| {
                                 self.stats.tcp_flow_cache_hits += 1;
                                 tcp_ptrs[i] = self.sessions.getByConnHandle(cached_conn);
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hit_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                             } else {
                                 self.stats.tcp_flow_cache_misses += 1;
+                                const table_probe_t0 = self.probeNow(debug_mode);
                                 tcp_ptrs[i] = self.sessions.findTcpConnForPacketFamily(res.dst_ip, res.meta.dst_port, res.src_ip, res.meta.src_port, .ipv4, res.meta.flow_hash);
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_miss_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                             }
-                            self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_generic_path_ns, dispatch_generic_t0);
+                            if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_generic_path_calls += 1;
                         }
                     } else if (proto == 17) { // UDP
                         const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
@@ -1021,6 +1123,7 @@ pub const Engine = struct {
                             });
 
                             const l3_t0 = self.probeNow(debug_mode);
+                            const dispatch_generic_t0 = self.probeNow(debug_mode);
                             const meta = tcp_impl.TcpParsedMeta{
                                 .src_port = src_port,
                                 .dst_port = dst_port,
@@ -1033,12 +1136,29 @@ pub const Engine = struct {
                                 .flow_hash = flow_hash,
                             };
 
-                            const fast_session = if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, src_port, dst_port)) |cached_conn| blk: {
+                            const lookup_key_t0 = self.probeNow(debug_mode);
+                            const cached_conn_opt = self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, src_port, dst_port);
+                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_key_build_ns, lookup_key_t0);
+                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_key_build_calls += 1;
+                            const lookup_t0 = self.probeNow(debug_mode);
+                            const fast_session = if (cached_conn_opt) |cached_conn| blk: {
                                 self.stats.tcp_flow_cache_hits += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hit_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                                 break :blk self.sessions.getByConnHandle(cached_conn);
                             } else blk: {
                                 self.stats.tcp_flow_cache_misses += 1;
-                                break :blk self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash);
+                                const table_probe_t0 = self.probeNow(debug_mode);
+                                const found = self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash);
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_miss_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
+                                break :blk found;
                             };
 
                             tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, fast_session, null, null) catch |err| {
@@ -1046,6 +1166,8 @@ pub const Engine = struct {
                                 return err;
                             };
                             self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
+                            self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_generic_path_ns, dispatch_generic_t0);
+                            if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_generic_path_calls += 1;
                             return;
                         }
                     }
@@ -1112,6 +1234,8 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = self.probeNow(debug_mode);
                         defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ctrl_path_ns, tcp_dispatch_t0);
+                        if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
                         self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null, null, null, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
@@ -1153,6 +1277,8 @@ pub const Engine = struct {
                         @branchHint(.likely);
                         const tcp_dispatch_t0 = self.probeNow(debug_mode);
                         defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
+                        defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ctrl_path_ns, tcp_dispatch_t0);
+                        if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
                         self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null, ip6.hdr.src, ip6.hdr.dst) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
                             self.pool.free(l2_buf);
@@ -1561,7 +1687,6 @@ pub const Engine = struct {
     }
 
     fn replayArpPending(self: *Engine, ip: types.Ipv4Addr, mac: types.MacAddr) void {
-
         const entry = self.arp_cache.get(ip) orelse return;
         var curr = entry.pending_queue;
         entry.pending_queue = null;

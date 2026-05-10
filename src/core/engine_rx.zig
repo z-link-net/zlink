@@ -18,6 +18,15 @@ pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 pub const EventType = event_mod.EventType;
 
+inline fn monotonicNowNs() u64 {
+    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+    return if (std.os.linux.errno(rc) == .SUCCESS)
+        @intCast(@as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)))
+    else
+        0;
+}
+
 pub const RxCtx = struct {
     sessions: *session_table_mod.SessionTable,
     tx_meta: *?@import("event.zig").TxFrameMeta,
@@ -67,6 +76,9 @@ pub const TcpMatchResult = struct {
     matched_conn: ?@import("../session/types.zig").ConnHandle,
     matched_listener: ?@import("../session/types.zig").ListenerHandle,
     payload_len: u16,
+    syn_rx_exact_match_ns: u64 = 0,
+    syn_rx_listener_lookup_ns: u64 = 0,
+    syn_rx_tx_meta_build_ns: u64 = 0,
 };
 
 pub const Icmpv6MatchResult = struct {
@@ -97,15 +109,24 @@ pub fn handleTcpParsed(
     dst_ip: types.Ipv4Addr,
     tcp: tcp_mod.TcpView,
 ) types.Error!TcpMatchResult {
+    const probe_enabled = builtin.mode == .Debug;
     const family: session_types.AddressFamily = switch (l3_proto) {
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
     };
 
+    var syn_rx_exact_match_ns: u64 = 0;
+    var syn_rx_listener_lookup_ns: u64 = 0;
+    var syn_rx_tx_meta_build_ns: u64 = 0;
+
+    const exact_match_t0 = if (probe_enabled) monotonicNowNs() else 0;
     const exact_match = if (family == .ipv4)
         ctx.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)
     else
         ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
+    if (probe_enabled and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
+        syn_rx_exact_match_ns = monotonicNowNs() - exact_match_t0;
+    }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
         return TcpMatchResult{
@@ -113,6 +134,9 @@ pub fn handleTcpParsed(
             .matched_conn = if (exact_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
+            .syn_rx_exact_match_ns = syn_rx_exact_match_ns,
+            .syn_rx_listener_lookup_ns = syn_rx_listener_lookup_ns,
+            .syn_rx_tx_meta_build_ns = syn_rx_tx_meta_build_ns,
         };
     }
 
@@ -131,12 +155,20 @@ pub fn handleTcpParsed(
             .matched_conn = if (exact_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
+            .syn_rx_exact_match_ns = syn_rx_exact_match_ns,
+            .syn_rx_listener_lookup_ns = syn_rx_listener_lookup_ns,
+            .syn_rx_tx_meta_build_ns = syn_rx_tx_meta_build_ns,
         };
     }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
+        const listener_lookup_t0 = if (probe_enabled) monotonicNowNs() else 0;
         const listener_session = ctx.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
+        if (probe_enabled) {
+            syn_rx_listener_lookup_ns = monotonicNowNs() - listener_lookup_t0;
+        }
         if (listener_session) |listener| {
+            const tx_meta_build_t0 = if (probe_enabled) monotonicNowNs() else 0;
             ctx.tx_meta.* = .{
                 .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
                 .payload_len = 0,
@@ -146,11 +178,17 @@ pub fn handleTcpParsed(
                 .dst_port = tcp.hdr.src_port,
                 .tcp_flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK,
             };
+            if (probe_enabled) {
+                syn_rx_tx_meta_build_ns = monotonicNowNs() - tx_meta_build_t0;
+            }
             return TcpMatchResult{
                 .event_type = .accept_ready,
                 .matched_conn = null,
                 .matched_listener = listener.listenerHandle(),
                 .payload_len = tcp.payload_len,
+                .syn_rx_exact_match_ns = syn_rx_exact_match_ns,
+                .syn_rx_listener_lookup_ns = syn_rx_listener_lookup_ns,
+                .syn_rx_tx_meta_build_ns = syn_rx_tx_meta_build_ns,
             };
         }
     }
@@ -170,6 +208,9 @@ pub fn handleTcpParsed(
             .matched_conn = if (exact_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
+            .syn_rx_exact_match_ns = syn_rx_exact_match_ns,
+            .syn_rx_listener_lookup_ns = syn_rx_listener_lookup_ns,
+            .syn_rx_tx_meta_build_ns = syn_rx_tx_meta_build_ns,
         };
     }
 
@@ -185,6 +226,9 @@ pub fn handleTcpParsed(
         .matched_conn = if (exact_match) |s| s.connHandle() else null,
         .matched_listener = null,
         .payload_len = tcp.payload_len,
+        .syn_rx_exact_match_ns = syn_rx_exact_match_ns,
+        .syn_rx_listener_lookup_ns = syn_rx_listener_lookup_ns,
+        .syn_rx_tx_meta_build_ns = syn_rx_tx_meta_build_ns,
     };
 }
 

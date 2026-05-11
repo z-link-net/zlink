@@ -216,8 +216,6 @@ pub fn handleTcpParsed(
 
     const event_type: EventType = if (tcp.payload_len > 0)
         .recv_ready
-    else if ((tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0)
-        .connected
     else
         .recv_ready;
 

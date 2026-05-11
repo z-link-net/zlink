@@ -666,7 +666,7 @@ test "engine tcp out-of-order payload triggers immediate ack" {
     try testing.expectEqual(@as(usize, 1), flushTxCountForTest(&engine));
 }
 
-test "engine ingestFrame can classify tcp ack for an existing connection" {
+test "engine ingestFrame ignores ack-only tcp packet for an existing connection" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -691,10 +691,10 @@ test "engine ingestFrame can classify tcp ack for an existing connection" {
 
     try ingestOneForTest(&engine, frame[0..]);
 
-    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(EventType.connected, ev.typ);
-    try testing.expect(ev.conn != null);
-    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(@as(?Event, null), engine.pollEvent());
+    try testing.expectEqual(@as(usize, 0), flushTxCountForTest(&engine));
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(session_types_mod.TcpState.established, session.tcp_state);
 }
 
 test "engine ingestFrame can classify tcp fin for an existing connection" {

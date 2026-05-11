@@ -161,6 +161,10 @@ pub const PerfProbe = struct {
     tcp_state_path_ns: u64 = 0,
     ring_ops_ns: u64 = 0,
     packets: u64 = 0,
+    engine_send_calls: u64 = 0,
+    queue_tx_frame_calls: u64 = 0,
+    push_event_recv_ready_calls: u64 = 0,
+    push_event_send_ready_calls: u64 = 0,
     last_flow_hash: u32 = 0,
     last_conn_handle: ConnHandle = ConnHandle.invalid(),
 };

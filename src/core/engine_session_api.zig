@@ -309,6 +309,7 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
 }
 
 pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
+    self.perf_probe.engine_send_calls += 1;
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     var data_released = false;
     errdefer if (!data_released) self.getPool().free(data_buf);
@@ -420,17 +421,10 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
             _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
         }
     }
-
-    try pushEvent(self, .{
-        .typ = .send_ready,
-        .conn = conn,
-        .l3_proto = l3_proto,
-        .l4_proto = l4_proto,
-        .writable_bytes = payload_len,
-    });
 }
 
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
+    self.perf_probe.engine_send_calls += 1;
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
@@ -462,13 +456,6 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .tx_ol_flags = 0,
             .dst_mac = tcp_ctrl.dst_mac,
         }, conn, data[0..chunk_size]);
-        try pushEvent(self, .{
-            .typ = .send_ready,
-            .conn = conn,
-            .l3_proto = l3_proto,
-            .l4_proto = .tcp,
-            .writable_bytes = payload_len,
-        });
         return chunk_size;
     } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
         const payload_len: u16 = @intCast(data.len);
@@ -491,13 +478,6 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .dst_ip = sessionRemoteIpv4(session),
             .dst_ip6 = udpSessionRemoteIpv6(self, session),
         }, conn, data[0..payload_len]);
-        try pushEvent(self, .{
-            .typ = .send_ready,
-            .conn = conn,
-            .l3_proto = l3_proto,
-            .l4_proto = l4_proto,
-            .writable_bytes = payload_len,
-        });
         return data.len;
     }
 
@@ -551,14 +531,6 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
         .dst_mac = dst_mac,
     }, conn, data[0..payload_len]);
 
-    try pushEvent(self, .{
-        .typ = .send_ready,
-        .conn = conn,
-        .l3_proto = l3_proto,
-        .l4_proto = .udp,
-        .writable_bytes = payload_len,
-    });
-
     return data.len;
 }
 
@@ -581,14 +553,6 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
         dst_ip,
         payload_len,
     ), null, data[0..payload_len]);
-
-    try pushEvent(self, .{
-        .typ = .send_ready,
-        .conn = conn,
-        .l3_proto = .ipv6,
-        .l4_proto = .udp,
-        .writable_bytes = payload_len,
-    });
 
     return data.len;
 }
@@ -858,6 +822,11 @@ fn sessionRemoteIpv4OrZero(session: anytype) types.Ipv4Addr {
 }
 
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
+    switch (ev.typ) {
+        .recv_ready => self.perf_probe.push_event_recv_ready_calls += 1,
+        .send_ready => self.perf_probe.push_event_send_ready_calls += 1,
+        else => {},
+    }
     const invalid_idx = std.math.maxInt(u32);
     const pending_len = self.events.pending_events.len;
     const pending_mask: usize = pending_len - 1;
@@ -1048,6 +1017,7 @@ fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
 }
 
 pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
+    self.perf_probe.queue_tx_frame_calls += 1;
     const buf = self.allocPacket(meta.frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;

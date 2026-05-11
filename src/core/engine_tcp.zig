@@ -151,6 +151,68 @@ pub fn generateSynAck(
     return syn_ack;
 }
 
+/// 快速生成 SYN-ACK 响应（直接写 54B 帧）
+pub fn generateSynAckFast(
+    ctx: TcpCtx,
+    src_ip: u32,
+    dst_ip: u32,
+    src_port: types.Port,
+    dst_port: types.Port,
+    peer_mac: types.MacAddr,
+    tcp_ack: u32,
+    packet_headroom: u16,
+) ?*buffer_mod.PacketBuf {
+    if (packet_headroom < 54) return null;
+
+    const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
+    const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key);
+    const slot = tcp_syn_cookie.SynCookie.getTimestampSlot(ctx.last_now_ns);
+    const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
+
+    const syn_ack = ctx.pool.allocFast(54) catch return null;
+    syn_ack.data_off = packet_headroom - 54;
+    syn_ack.data_len = 54;
+    syn_ack.next = null;
+    syn_ack.seq = 0;
+    syn_ack.tx_time_ns = 0;
+
+    const frame = syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + 54];
+
+    @memcpy(frame[0..6], peer_mac[0..6]);
+    @memcpy(frame[6..12], ctx.cfg.iface.mac[0..6]);
+    std.mem.writeInt(u16, frame[12..14], ethernet.ETHER_TYPE_IPV4, .big);
+
+    frame[14] = 0x45;
+    frame[15] = 0;
+    std.mem.writeInt(u16, frame[16..18], 40, .big);
+    std.mem.writeInt(u16, frame[18..20], 0, .big);
+    std.mem.writeInt(u16, frame[20..22], 0, .big);
+    frame[22] = 64;
+    frame[23] = @intFromEnum(types.Proto.tcp);
+    std.mem.writeInt(u16, frame[24..26], 0, .big);
+    std.mem.writeInt(u32, frame[26..30], dst_ip, .big);
+    std.mem.writeInt(u32, frame[30..34], src_ip, .big);
+    const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14..34]);
+    std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+
+    const tcp_off = 34;
+    std.mem.writeInt(u16, frame[tcp_off + 0 .. tcp_off + 2], dst_port, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 2 .. tcp_off + 4], src_port, .big);
+    std.mem.writeInt(u32, frame[tcp_off + 4 .. tcp_off + 8], isn, .big);
+    std.mem.writeInt(u32, frame[tcp_off + 8 .. tcp_off + 12], tcp_ack, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK), .big);
+    std.mem.writeInt(u16, frame[tcp_off + 14 .. tcp_off + 16], ctx.cfg.tcp.default_ctrl_window, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], 0, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 18 .. tcp_off + 20], 0, .big);
+
+    if (!ctx.cfg.offload.tx_tcp_checksum) {
+        const tcp_checksum = tcp_mod.checksumIpv4(dst_ip, src_ip, 20, frame[tcp_off..54]);
+        std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
+    }
+
+    return syn_ack;
+}
+
 /// 验证 SYN Cookie ACK
 pub fn verifySynCookieAck(
     tcp: tcp_mod.TcpView,
@@ -649,6 +711,13 @@ inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Sessio
     }
 }
 
+inline fn updateScaledSendWindow(tcp_ctrl: *session_table_mod.TcpSession, tcp: tcp_mod.TcpView) void {
+    tcp_ctrl.snd_wnd = if (tcp_ctrl.wscale_ok)
+        @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
+    else
+        @as(u32, tcp.window);
+}
+
 /// ACK-only hot path: single mask check replaces 10+ serial conditions
 inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or has_payload) return false;
@@ -699,10 +768,7 @@ fn processMatchedSession(
     maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
-        self.sessions.getTcpCtrl(session).snd_wnd = if (self.sessions.getTcpCtrl(session).wscale_ok)
-            @as(u32, tcp.window) << @as(u5, @intCast(self.sessions.getTcpCtrl(session).snd_wscale))
-        else
-            @as(u32, tcp.window);
+        updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp);
         self.pool.free(buf);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         outcome.free_buf = false;
@@ -710,20 +776,13 @@ fn processMatchedSession(
     }
 
     if (isDataOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
-        self.sessions.getTcpCtrl(session).snd_wnd = if (self.sessions.getTcpCtrl(session).wscale_ok)
-            @as(u32, tcp.window) << @as(u5, @intCast(self.sessions.getTcpCtrl(session).snd_wscale))
-        else
-            @as(u32, tcp.window);
+        const tcp_ctrl = self.sessions.getTcpCtrl(session);
+        updateScaledSendWindow(tcp_ctrl, tcp);
 
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
-            outcome.free_buf = true;
-            return outcome;
-        };
-        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
-            self.getPool().free(stable_buf);
+        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
             self.sessions.getTcpCtrl(session).rcv_wnd = 0;
             self.stats.dropped_frames += 1;
             outcome.free_buf = true;
@@ -733,9 +792,9 @@ fn processMatchedSession(
         };
 
         {
-            self.sessions.getTcpCtrl(session).rcv_nxt += stable_buf.data_len;
-            outcome.delivered = stable_buf.data_len;
-            outcome.free_buf = true;
+            self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
+            outcome.delivered = tcp.payload_len;
+            outcome.free_buf = false;
 
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
             self.sessions.getTcpCtrl(session).rcv_wnd = queue_len;
@@ -777,17 +836,12 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
             outcome.free_buf = true;
             return outcome;
         };
-        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
-            self.getPool().free(stable_buf);
-            outcome.free_buf = true;
-            return outcome;
-        };
-        outcome.delivered = stable_buf.data_len;
-        outcome.free_buf = true;
+        outcome.delivered = tcp.payload_len;
+        outcome.free_buf = false;
         tcp_ctrl.rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
         noteDeliveredDataAck(self, session, l3_proto, false);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
@@ -992,6 +1046,7 @@ pub fn handleTcpRx(
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
     const has_payload = tcp.payload_len > 0;
     const has_ack = (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0;
+    const ack_only_candidate = has_ack and !has_payload and !has_control_flags;
     const ctrl_t0 = probeNow(self.platform, debug_mode);
     var ctrl_ns_ptr: ?*u64 = null;
     var ctrl_calls_ptr: ?*u64 = null;
@@ -1062,12 +1117,17 @@ pub fn handleTcpRx(
             }
             return;
         }
+
+        if (ack_only_candidate) {
+            self.pool.free(buf);
+            return;
+        }
     }
 
     const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
-    const syn_rx_classify_t0 = probeNow(self.platform, debug_mode);
-    const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
+        const syn_rx_classify_t0 = probeNow(self.platform, debug_mode);
+        const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_rx_classify_ns, syn_rx_classify_t0);
         if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_rx_classify_calls += 1;
         if (probeEnabled() and debug_mode) {
@@ -1078,17 +1138,118 @@ pub fn handleTcpRx(
             self.perf_probe.tcp_syn_rx_tx_meta_build_ns += result.syn_rx_tx_meta_build_ns;
             self.perf_probe.tcp_syn_rx_tx_meta_build_calls += 1;
         }
+
+        if (result.event_type == .accept_ready) {
+            const accept_ready_total_t0 = probeNow(self.platform, debug_mode);
+            defer {
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_ready_total_ns, accept_ready_total_t0);
+                if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_ready_total_calls += 1;
+            }
+            if (result.matched_listener) |listener| {
+                const accept_enqueue_branch_t0 = probeNow(self.platform, debug_mode);
+                defer {
+                    probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_enqueue_branch_ns, accept_enqueue_branch_t0);
+                    if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_enqueue_branch_calls += 1;
+                }
+                if (self.sessions.getByListenerHandle(listener)) |listener_session| {
+                    const listener_ctrl = self.sessions.getTcpCtrl(listener_session);
+                    const accept_enqueue_t0 = probeNow(self.platform, debug_mode);
+                    const enqueue_ok = listener_ctrl.enqueuePendingAccept(.{
+                        .local_ip = dst_ip,
+                        .remote_ip = src_ip,
+                        .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
+                        .remote_port = tcp.hdr.src_port,
+                        .rcv_nxt = tcp.seq_num,
+                        .peer_mac = peer_mac,
+                    });
+                    probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
+                    if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
+                    if (!enqueue_ok) {
+                        self.pool.free(buf);
+                        return;
+                    }
+                }
+            }
+
+            const tcp_ctx = TcpCtx{
+                .allocator = self.allocator,
+                .pool = self.getPool(),
+                .tx_ring = &self.tx.tx_ring,
+                .timer = &self.timer,
+                .sessions = &self.sessions,
+                .cfg = self.cfg,
+                .stats = &self.stats,
+                .cc = self.cc,
+                .platform = self.platform,
+                .syn_cookie_key = self.syn_cookie_key,
+                .last_now_ns = self.last_now_ns,
+                .pending_tx = &self.tx.pending_tx,
+            };
+
+            const synack_branch_t0 = probeNow(self.platform, debug_mode);
+            defer {
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_synack_branch_total_ns, synack_branch_t0);
+                if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_synack_branch_total_calls += 1;
+            }
+            const synack_build_t0 = probeNow(self.platform, debug_mode);
+            if (generateSynAckFast(
+                tcp_ctx,
+                src_ip,
+                dst_ip,
+                tcp.hdr.src_port,
+                tcp.hdr.dst_port,
+                peer_mac,
+                tcp.seq_num + 1,
+                packet_headroom,
+            )) |syn_ack| {
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
+                if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
+                const synack_push_t0 = probeNow(self.platform, debug_mode);
+                if (!self.tx.tx_ring.push(syn_ack)) {
+                    self.pool.free(syn_ack);
+                } else {
+                    self.stats.tx_frames += 1;
+                }
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_tx_ring_push_ns, synack_push_t0);
+                if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_tx_ring_push_calls += 1;
+            } else {
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
+                if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
+            }
+
+            self.pool.free(buf);
+            const accept_event_emit_t0 = probeNow(self.platform, debug_mode);
+            try session_api.pushEvent(self, .{
+                .typ = .accept_ready,
+                .conn = null,
+                .listener = result.matched_listener,
+                .l3_proto = l3_proto,
+                .l4_proto = .tcp,
+                .readable_bytes = tcp.payload_len,
+            });
+            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_event_emit_ns, accept_event_emit_t0);
+            if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_event_emit_calls += 1;
+            return;
+        }
+
+        self.pool.free(buf);
+        if (result.event_type != .connected or result.matched_conn == null) {
+            try session_api.pushEvent(self, .{
+                .typ = result.event_type,
+                .conn = result.matched_conn,
+                .listener = result.matched_listener,
+                .l3_proto = l3_proto,
+                .l4_proto = .tcp,
+                .readable_bytes = result.payload_len,
+            });
+        }
+        return;
     }
 
+    const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
     var matched_conn = result.matched_conn;
     if (family == .ipv4 and matched_conn != null and !has_control_flags) {
-        if (self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port)) |cached_conn| {
-            self.stats.tcp_flow_cache_hits += 1;
-            matched_conn = cached_conn;
-        } else {
-            self.stats.tcp_flow_cache_misses += 1;
-            self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, matched_conn.?);
-        }
+        self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, matched_conn.?);
     }
     if (matched_conn == null and result.event_type != .accept_ready) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
@@ -1123,95 +1284,7 @@ pub fn handleTcpRx(
     }
 
     if (result.event_type == .accept_ready) {
-        const accept_ready_total_t0 = probeNow(self.platform, debug_mode);
-        defer {
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_ready_total_ns, accept_ready_total_t0);
-            if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_ready_total_calls += 1;
-        }
-        if (result.matched_listener) |listener| {
-            const accept_enqueue_branch_t0 = probeNow(self.platform, debug_mode);
-            defer {
-                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_enqueue_branch_ns, accept_enqueue_branch_t0);
-                if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_enqueue_branch_calls += 1;
-            }
-            if (self.sessions.getByListenerHandle(listener)) |listener_session| {
-                const listener_ctrl = self.sessions.getTcpCtrl(listener_session);
-                const accept_enqueue_t0 = probeNow(self.platform, debug_mode);
-                const enqueue_ok = listener_ctrl.enqueuePendingAccept(.{
-                    .local_ip = dst_ip,
-                    .remote_ip = src_ip,
-                    .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
-                    .remote_port = tcp.hdr.src_port,
-                    .rcv_nxt = tcp.seq_num,
-                    .peer_mac = peer_mac,
-                });
-                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
-                if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
-                if (!enqueue_ok) {
-                    self.pool.free(buf);
-                    return;
-                }
-            }
-        }
-
-        const tcp_ctx = TcpCtx{
-            .allocator = self.allocator,
-            .pool = self.getPool(),
-            .tx_ring = &self.tx.tx_ring,
-            .timer = &self.timer,
-            .sessions = &self.sessions,
-            .cfg = self.cfg,
-            .stats = &self.stats,
-            .cc = self.cc,
-            .platform = self.platform,
-            .syn_cookie_key = self.syn_cookie_key,
-            .last_now_ns = self.last_now_ns,
-            .pending_tx = &self.tx.pending_tx,
-        };
-
-        const synack_branch_t0 = probeNow(self.platform, debug_mode);
-        defer {
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_synack_branch_total_ns, synack_branch_t0);
-            if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_synack_branch_total_calls += 1;
-        }
-        const synack_build_t0 = probeNow(self.platform, debug_mode);
-        if (generateSynAck(
-            tcp_ctx,
-            src_ip,
-            dst_ip,
-            tcp.hdr.src_port,
-            tcp.hdr.dst_port,
-            peer_mac,
-            tcp.seq_num + 1,
-            packet_headroom,
-        )) |syn_ack| {
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
-            if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
-            const synack_push_t0 = probeNow(self.platform, debug_mode);
-            if (!self.tx.tx_ring.push(syn_ack)) {
-                self.pool.free(syn_ack);
-            } else {
-                self.stats.tx_frames += 1;
-            }
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_tx_ring_push_ns, synack_push_t0);
-            if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_tx_ring_push_calls += 1;
-        } else {
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
-            if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
-        }
-
         self.pool.free(buf);
-        const accept_event_emit_t0 = probeNow(self.platform, debug_mode);
-        try session_api.pushEvent(self, .{
-            .typ = .accept_ready,
-            .conn = null,
-            .listener = result.matched_listener,
-            .l3_proto = l3_proto,
-            .l4_proto = .tcp,
-            .readable_bytes = tcp.payload_len,
-        });
-        probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_event_emit_ns, accept_event_emit_t0);
-        if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_event_emit_calls += 1;
         return;
     }
 

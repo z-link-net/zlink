@@ -911,14 +911,19 @@ pub const Engine = struct {
                         }
                         pkt.data_off += l3_offs[j] + 8;
                         pkt.data_len = udp_payload_len;
-                        if (self.ensureRxRing(s.connHandle().slot)) |ring| {
-                            if (!ring.push(pkt)) {
-                                self.stats.dropped_frames += 1;
-                                self.pool.free(pkt);
-                            }
-                        } else |_| {
+                        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch {
+                            self.stats.dropped_frames += 1;
                             self.pool.free(pkt);
-                        }
+                            continue;
+                        };
+                        try session_api.pushEvent(self, .{
+                            .typ = .recv_ready,
+                            .conn = s.connHandle(),
+                            .listener = null,
+                            .l3_proto = .ipv4,
+                            .l4_proto = .udp,
+                            .readable_bytes = udp_payload_len,
+                        });
                     } else {
                         // 未匹配到会话，由于是 UDP 且没有协议状态机逻辑，发送 ICMP Port Unreachable 并丢弃
                         if (self.cfg.offload.rx_checksum or true) {
@@ -1789,11 +1794,10 @@ pub const Engine = struct {
         if (result.matched_conn) |conn| {
             buf.data_off += udp_mod.UDP_HDR_SIZE;
             buf.data_len = result.payload_len;
-            const ring = try self.ensureRxRing(conn.slot);
-            if (!ring.push(buf)) {
-                self.stats.dropped_frames += 1;
-            } else {
+            if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf)) |_| {
                 free_buf = false;
+            } else |_| {
+                self.stats.dropped_frames += 1;
             }
         }
 

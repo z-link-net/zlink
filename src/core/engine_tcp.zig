@@ -1202,17 +1202,50 @@ pub fn handleTcpRx(
                 tcp.seq_num + 1,
                 packet_headroom,
             )) |syn_ack| {
+                if (debug_mode and probeEnabled()) {
+                    std.log.info("ZLINK synack built src_port={} dst_port={} peer_mac={x}:{x}:{x}:{x}:{x}:{x} ack={} packet_headroom={}", .{
+                        tcp.hdr.dst_port,
+                        tcp.hdr.src_port,
+                        peer_mac[0],
+                        peer_mac[1],
+                        peer_mac[2],
+                        peer_mac[3],
+                        peer_mac[4],
+                        peer_mac[5],
+                        tcp.seq_num + 1,
+                        packet_headroom,
+                    });
+                }
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
                 const synack_push_t0 = probeNow(self.platform, debug_mode);
                 if (!self.tx.tx_ring.push(syn_ack)) {
+                    if (debug_mode and probeEnabled()) {
+                        std.log.warn("ZLINK synack tx_ring.push failed src_port={} dst_port={}", .{ tcp.hdr.dst_port, tcp.hdr.src_port });
+                    }
                     self.pool.free(syn_ack);
                 } else {
+                    if (debug_mode and probeEnabled()) {
+                        std.log.info("ZLINK synack queued src_port={} dst_port={} tx_frames={}", .{ tcp.hdr.dst_port, tcp.hdr.src_port, self.stats.tx_frames + 1 });
+                    }
                     self.stats.tx_frames += 1;
                 }
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_tx_ring_push_ns, synack_push_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_tx_ring_push_calls += 1;
             } else {
+                if (debug_mode and probeEnabled()) {
+                    std.log.warn("ZLINK synack build returned null src_port={} dst_port={} peer_mac={x}:{x}:{x}:{x}:{x}:{x} ack={}", .{
+                        tcp.hdr.dst_port,
+                        tcp.hdr.src_port,
+                        peer_mac[0],
+                        peer_mac[1],
+                        peer_mac[2],
+                        peer_mac[3],
+                        peer_mac[4],
+                        peer_mac[5],
+                        tcp.seq_num + 1,
+                    });
+                }
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
             }
@@ -1341,6 +1374,14 @@ pub fn handleTcpRx(
 
             // [REFACTOR] Converge listener flow: if port has a listener but no accepted connection
             // has been taken via accept(), we drop the packet instead of pushing a "naked payload" event.
+            if (debug_mode and probeEnabled()) {
+                std.log.warn("ZLINK listener packet dropped before conn match tcp_state? flags=0x{x} has_ack={} payload_len={} listener_port={}", .{
+                    tcp.flags,
+                    has_ack,
+                    tcp.payload_len,
+                    tcp.hdr.dst_port,
+                });
+            }
             self.pool.free(buf);
             return;
         }
@@ -1359,6 +1400,15 @@ pub fn handleTcpRx(
             };
             if (effective_event_type) |event_type| {
                 if (event_type == .recv_ready and outcome.delivered == 0) return;
+                if (debug_mode and probeEnabled() and event_type == .connected) {
+                    std.log.info("ZLINK matched-session connected conn_slot={} tcp_state={any} flags=0x{x} has_ack={} payload_len={}", .{
+                        conn.slot,
+                        session.tcp_state,
+                        tcp.flags,
+                        has_ack,
+                        tcp.payload_len,
+                    });
+                }
                 if (event_type == .closed or event_type == .reset) {
                     if (debug_mode) std.log.info("[TCP_CLOSE] path=matched_session conn_slot={} event={any} state={any} flags=0x{x} payload_len={} delivered={}", .{ conn.slot, event_type, session.tcp_state, tcp.flags, tcp.payload_len, outcome.delivered });
                 }

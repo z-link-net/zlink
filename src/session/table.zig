@@ -338,6 +338,7 @@ pub const SessionTable = struct {
         }
         self.recordLookupMiss();
         return null;
+
     }
 
     pub fn findTcpConnForPacketFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {

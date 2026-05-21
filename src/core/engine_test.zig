@@ -571,6 +571,43 @@ test "engine listener preserves multiple pending accepts without overwriting pee
     try testing.expectEqual(@as(u16, 0x2345), session2.key.remote_port);
 }
 
+test "engine listen reuses listener for same port" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener1 = try engine.listen(8080);
+    const listener2 = try engine.listen(8080);
+
+    try testing.expectEqual(listener1.slot, listener2.slot);
+    try testing.expectEqual(listener1.generation, listener2.generation);
+
+    const frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev.typ);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(listener1.slot, ev.listener.?.slot);
+    try testing.expectEqual(listener1.generation, ev.listener.?.generation);
+
+    const conn = try engine.accept(listener2);
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 0x1234), session.key.remote_port);
+}
+
 test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
     const testing = std.testing;
 
@@ -1101,6 +1138,13 @@ test "engine sendTo supports medium udp payload serialization" {
 
     const sent = try engine.sendTo(conn, 0xC0A80102, 53, payload[0..]);
     try testing.expectEqual(@as(usize, 512), sent);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(EventL4Proto.udp, ev.l4_proto.?);
+    try testing.expectEqual(@as(u32, 512), ev.writable_bytes);
 
     var out: [2048]u8 = undefined;
     const frame_len = try engine.writeNextTx(out[0..]);

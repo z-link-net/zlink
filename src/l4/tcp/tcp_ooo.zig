@@ -1,6 +1,6 @@
 const buffer_mod = @import("../../mem/buffer.zig");
 const table_mod = @import("../../session/table.zig");
-const spsc_ring_mod = @import("../../mem/spsc_ring.zig");
+const deliver_mod = @import("../../session/deliver.zig");
 const pool_mod = @import("../../mem/pool.zig");
 const config_mod = @import("../../core/config.zig");
 
@@ -10,9 +10,9 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
         return;
     }
 
-    // 检查是否超出接收窗口
-    // 使用模减法正确处理序列号回绕
-    if (seq -% session.rcv_nxt >= session.rcv_wnd) {
+    // 仅在接收窗口为正时执行窗口外丢弃。
+    // 当前引擎会在部分路径把 rcv_wnd 复用为队列占用状态，0 不能解释为“无可接收窗口”。
+    if (session.rcv_wnd != 0 and seq -% session.rcv_nxt >= session.rcv_wnd) {
         pool.free(pkt);
         return;
     }
@@ -46,7 +46,7 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
     session.ooo_bytes += pkt.data_len;
 }
 
-pub fn deliverOoo(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing, pool: *pool_mod.Pool) u32 {
+pub fn deliverOoo(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool) u32 {
     var delivered: u32 = 0;
     while (session.ooo_list) |head| {
         if (head.seq > session.rcv_nxt) break;
@@ -69,19 +69,19 @@ pub fn deliverOoo(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing,
         head.next = null;
         session.ooo_bytes -= head.data_len;
         session.rcv_nxt += head.data_len;
-        if (!ring.push(head)) {
+        queue.pushOwned(.{ .pkt = head, .src_ip = 0, .src_port = 0 }) catch {
             head.next = session.ooo_list;
             session.ooo_list = head;
             session.ooo_bytes += head.data_len;
             session.rcv_nxt -= head.data_len;
             break;
-        }
+        };
         delivered += head.data_len;
     }
     return delivered;
 }
 
-fn deliverFastSlots(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing) u32 {
+fn deliverFastSlots(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue) u32 {
     var delivered: u32 = 0;
     while (true) {
         var matched_idx: ?usize = null;
@@ -97,7 +97,7 @@ fn deliverFastSlots(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRin
             }
         }
         const idx = matched_idx orelse break;
-        if (!ring.push(matched_pkt)) break;
+        queue.pushOwned(.{ .pkt = matched_pkt, .src_ip = 0, .src_port = 0 }) catch break;
         session.ooo_slots[idx] = null;
         session.ooo_bytes -= matched_pkt.data_len;
         session.rcv_nxt +%= matched_pkt.data_len;
@@ -106,7 +106,7 @@ fn deliverFastSlots(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRin
     return delivered;
 }
 
-fn deliverBitmap(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing) u32 {
+fn deliverBitmap(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue) u32 {
     var delivered: u32 = 0;
     while (session.ooo_bitmap & 1 != 0) {
         const phys_idx = @as(usize, session.ooo_bitmap_base);
@@ -114,7 +114,7 @@ fn deliverBitmap(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing) 
             session.ooo_bitmap &= ~@as(u64, 1);
             continue;
         };
-        if (!ring.push(next_pkt)) break;
+        queue.pushOwned(.{ .pkt = next_pkt, .src_ip = 0, .src_port = 0 }) catch break;
         session.rcv_nxt +%= next_pkt.data_len;
         delivered +%= next_pkt.data_len;
         session.ooo_bytes -= next_pkt.data_len;
@@ -125,26 +125,24 @@ fn deliverBitmap(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing) 
     return delivered;
 }
 
-pub fn drainBuffered(session: *table_mod.TcpSession, ring: *spsc_ring_mod.SpscRing, pool: *pool_mod.Pool, mode: config_mod.OooMode) u32 {
+pub fn drainBuffered(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool, mode: config_mod.OooMode) u32 {
     return switch (mode) {
-        .list => deliverOoo(session, ring, pool),
-        .fast_slots => deliverFastSlots(session, ring) +% deliverOoo(session, ring, pool),
-        .bitmap_segmented => deliverBitmap(session, ring) +% deliverOoo(session, ring, pool),
+        .list => deliverOoo(session, queue, pool),
+        .fast_slots => deliverFastSlots(session, queue) +% deliverOoo(session, queue, pool),
+        .bitmap_segmented => deliverBitmap(session, queue) +% deliverOoo(session, queue, pool),
     };
 }
 
-/// 方案 1: 快速插槽实现 (Hybrid Slot Array)
-fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, ring: *spsc_ring_mod.SpscRing, pool: *pool_mod.Pool, max_ooo_bytes: u32) u32 {
+fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool, max_ooo_bytes: u32) u32 {
     const diff = seq -% session.rcv_nxt;
-    // 如果是顺序包，直接尝试交付
     if (diff == 0) {
-        if (ring.push(pkt)) {
-            session.rcv_nxt +%= pkt.data_len;
-            return pkt.data_len +% drainBuffered(session, ring, pool, .fast_slots);
-        }
+        queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
+            return 0;
+        };
+        session.rcv_nxt +%= pkt.data_len;
+        return pkt.data_len +% drainBuffered(session, queue, pool, .fast_slots);
     }
 
-    // 乱序包：检查是否落在快速插槽范围内 (8个MSS)
     const seg = @as(u32, pkt.data_len);
     if (seg > 0 and diff > 0 and diff < 8 * seg and (diff % seg == 0)) {
         const idx = diff / seg;
@@ -160,24 +158,21 @@ fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, 
         }
     }
 
-    // 兜底：进入传统链表
     insertOoo(session, pkt, seq, pool, max_ooo_bytes);
-    return deliverOoo(session, ring, pool);
+    return deliverOoo(session, queue, pool);
 }
 
-/// 方案 3: 分段位图实现 (Segmented Bitmap)
-fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, ring: *spsc_ring_mod.SpscRing, pool: *pool_mod.Pool, max_ooo_bytes: u32) u32 {
+fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool, max_ooo_bytes: u32) u32 {
     const diff = seq -% session.rcv_nxt;
 
-    // 顺序包路径
     if (diff == 0) {
-        if (ring.push(pkt)) {
-            session.rcv_nxt +%= pkt.data_len;
-            return pkt.data_len +% drainBuffered(session, ring, pool, .bitmap_segmented);
-        }
+        queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
+            return 0;
+        };
+        session.rcv_nxt +%= pkt.data_len;
+        return pkt.data_len +% drainBuffered(session, queue, pool, .bitmap_segmented);
     }
 
-    // 乱序包：检查位图范围 (64个段)
     const seg = @as(u32, pkt.data_len);
     if (seg > 0 and diff > 0 and diff < 64 * seg and (diff % seg == 0)) {
         const idx = diff / seg;
@@ -196,16 +191,15 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
         }
     }
 
-    // 兜底
     insertOoo(session, pkt, seq, pool, max_ooo_bytes);
-    return deliverOoo(session, ring, pool);
+    return deliverOoo(session, queue, pool);
 }
 
 pub fn processRxData(
     session: *table_mod.TcpSession,
     pkt: *buffer_mod.PacketBuf,
     seq: u32,
-    ring: *spsc_ring_mod.SpscRing,
+    queue: *deliver_mod.RxQueue,
     pool: *pool_mod.Pool,
     max_ooo_bytes: u32,
     mode: config_mod.OooMode,
@@ -213,15 +207,16 @@ pub fn processRxData(
     return switch (mode) {
         .list => {
             if (session.ooo_list == null and seq == session.rcv_nxt) {
-                if (ring.push(pkt)) {
-                    session.rcv_nxt +%= pkt.data_len;
-                    return pkt.data_len;
-                }
+                queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
+                    return 0;
+                };
+                session.rcv_nxt +%= pkt.data_len;
+                return pkt.data_len;
             }
             insertOoo(session, pkt, seq, pool, max_ooo_bytes);
-            return deliverOoo(session, ring, pool);
+            return deliverOoo(session, queue, pool);
         },
-        .fast_slots => processFastSlots(session, pkt, seq, ring, pool, max_ooo_bytes),
-        .bitmap_segmented => processBitmap(session, pkt, seq, ring, pool, max_ooo_bytes),
+        .fast_slots => processFastSlots(session, pkt, seq, queue, pool, max_ooo_bytes),
+        .bitmap_segmented => processBitmap(session, pkt, seq, queue, pool, max_ooo_bytes),
     };
 }

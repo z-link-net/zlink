@@ -51,11 +51,19 @@ pub fn openUdp6(self: anytype, local_port: types.Port) types.Error!ConnHandle {
 }
 
 pub fn listen(self: anytype, local_port: types.Port) types.Error!ListenerHandle {
+    // 如果同端口已有 IPv4 listener，复用而不是新建（防止同一端口重复绑定导致 accept 归属错乱）
+    if (self.sessions.findTcpListenerByLocalPortFamily(local_port, .ipv4)) |existing| {
+        if (existing.state == .listening) return existing.listenerHandle();
+    }
     if (countActiveListeners(self) >= self.cfg.tables.max_listeners) return types.Error.NoMem;
     return self.sessions.createTcpListenerHandle(local_port);
 }
 
 pub fn listen6(self: anytype, local_port: types.Port) types.Error!ListenerHandle {
+    // 如果同端口已有 IPv6 listener，复用而不是新建
+    if (self.sessions.findTcpListenerByLocalPortFamily(local_port, .ipv6)) |existing| {
+        if (existing.state == .listening) return existing.listenerHandle();
+    }
     if (countActiveListeners(self) >= self.cfg.tables.max_listeners) return types.Error.NoMem;
     return self.sessions.createTcpListenerHandleV6(local_port);
 }
@@ -556,7 +564,6 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 
     return data.len;
 }
-
 pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
     const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
     if (!is_valid) return types.Error.NotFound;
@@ -945,6 +952,16 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
     }
 
     self.tx.pending_tx = meta;
+
+    if (conn) |conn_handle| {
+        try pushEvent(self, .{
+            .typ = .send_ready,
+            .conn = conn_handle,
+            .l3_proto = meta.l3_proto,
+            .l4_proto = meta.l4_proto,
+            .writable_bytes = meta.payload_len,
+        });
+    }
 }
 
 fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta, payload: []const u8, buf: *buffer_mod.PacketBuf) bool {
@@ -1196,6 +1213,40 @@ test "pushEvent ignores invalid cached recv_ready index" {
     try testing.expectEqual(event_mod.EventType.recv_ready, ev.typ);
     try testing.expectEqual(@as(u16, conn.slot), ev.conn.?.slot);
     try testing.expect(@as(usize, engine.events.recv_ready_event_idx[conn.slot]) < engine.events.pending_events.len);
+}
+
+test "pushEvent coalesces recv_ready readable_bytes for same conn" {
+    const testing = std.testing;
+    const engine_mod = @import("engine.zig");
+    const config_mod = @import("config.zig");
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_events = 8;
+
+    var engine = try engine_mod.Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const conn = ConnHandle{ .slot = 1, .generation = 1 };
+    try pushEvent(&engine, .{
+        .typ = .recv_ready,
+        .conn = conn,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+        .readable_bytes = 4,
+    });
+    try pushEvent(&engine, .{
+        .typ = .recv_ready,
+        .conn = conn,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+        .readable_bytes = 1000,
+    });
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(event_mod.EventType.recv_ready, ev.typ);
+    try testing.expect(ev.conn != null);
+    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expectEqual(@as(u32, 1004), ev.readable_bytes);
 }
 
 pub fn drainRing(self: anytype, ring: anytype) void {

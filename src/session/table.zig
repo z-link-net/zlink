@@ -243,10 +243,26 @@ pub const SessionTable = struct {
     }
 
     pub fn initWithPlatform(allocator: std.mem.Allocator, cfg: anytype, platform: traits.Platform) core.Error!SessionTable {
-        var self: SessionTable = undefined;
-        self.allocator = allocator;
-        self.platform = platform;
-        self.hash_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x09, 0x87, 0x65, 0x43, 0x21 };
+        var self = SessionTable{
+            .allocator = allocator,
+            .platform = platform,
+            .hash_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x09, 0x87, 0x65, 0x43, 0x21 },
+            .tcp_slot_count = undefined,
+            .udp_slot_count = undefined,
+            .tcp = undefined,
+            .udp = undefined,
+            .listener_buckets = undefined,
+            .listener_groups = undefined,
+            .pending_tcp_buckets = undefined,
+            .socket_index = undefined,
+            .pcb_index = undefined,
+            .tcp_v6_exact = undefined,
+            .tcp_v6_listeners = undefined,
+            .tcp_v6_wildcard = undefined,
+            .udp_v6_exact = undefined,
+            .udp_v6_wildcard = undefined,
+            .sock_opts = undefined,
+        };
 
         const tcp_slots = nextPow2AtLeast(cfg.tables.max_tcp_conn, 1);
         const udp_slots = nextPow2AtLeast(cfg.tables.max_udp_sessions, 1);
@@ -589,6 +605,7 @@ pub const SessionTable = struct {
         s.slot_index = @as(u32, @intCast(idx + 1 + self.udpSlotBase()));
         s.key = .{ .proto = .udp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
+        s.last_rx_ns = self.platform.get_time_ns(self.platform.ctx);
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
         self.indexSocketId(s.socket_id, idx);

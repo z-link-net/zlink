@@ -319,12 +319,12 @@ pub fn insertAndDeliverOoo(
     session: *session_table_mod.Session,
     buf: *buffer_mod.PacketBuf,
     tcp: tcp_mod.TcpView,
+    queue: *deliver_mod.RxQueue,
     pool: *pool_mod.Pool,
-    ring: *@import("../mem/spsc_ring.zig").SpscRing,
     max_ooo_bytes: u32,
     mode: @import("config.zig").OooMode,
 ) u32 {
-    return tcp_ooo.processRxData(session_table.getTcpCtrl(session), buf, tcp.seq_num, ring, pool, max_ooo_bytes, mode);
+    return tcp_ooo.processRxData(session_table.getTcpCtrl(session), buf, tcp.seq_num, queue, pool, max_ooo_bytes, mode);
 }
 
 /// 构造 TCP 控制包
@@ -692,6 +692,19 @@ fn findTcpConnForPacketUnifiedWithProbe(
     return wildcard;
 }
 
+fn queueReadableBytes(self: anytype, conn: session_types.ConnHandle) u32 {
+    if (!conn.isValid()) return 0;
+    const queue = &self.rx.conn_rx_queues[@intCast(conn.slot)];
+    var total: u32 = 0;
+    var idx = queue.head;
+    var remaining = queue.count;
+    while (remaining > 0) : (remaining -= 1) {
+        total +%= queue.entries[idx].pkt.data_len;
+        idx = (idx + 1) % queue.capacity;
+    }
+    return total;
+}
+
 const SessionRxOutcome = struct {
     free_buf: bool = true,
     delivered: u32 = 0,
@@ -732,12 +745,11 @@ inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_tab
 /// Data hot path: single mask check + seq validation
 inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or !has_payload) return false;
-    // single u32 compare
     if (session.fast_path_mask != FP_MASK_STABLE) return false;
-    // per-packet volatile fields
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
     if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
     const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
+    if (tcp_ctrl.ooo_bytes != 0) return false;
     return tcp.ack_num == tcp_ctrl.snd_una and tcp.seq_num == tcp_ctrl.rcv_nxt;
 }
 
@@ -759,7 +771,6 @@ fn processMatchedSession(
     persist_interval_ns: u64,
     fast_candidate: bool,
 ) types.Error!SessionRxOutcome {
-    _ = max_ooo_bytes;
     var outcome = SessionRxOutcome{};
     const state_t0 = probeNow(self.platform, debug_mode);
 
@@ -824,6 +835,7 @@ fn processMatchedSession(
         !tcp.sack_permitted and
         tcp.sack_blocks_len == 0 and
         tcp_ctrl.rtx_list == null and
+        tcp_ctrl.ooo_bytes == 0 and
         tcp_ctrl.snd_una == 0 and
         tcp_ctrl.snd_nxt == 0 and
         session.tcp_state == .established)
@@ -931,24 +943,30 @@ fn processMatchedSession(
 
     if (has_payload) {
         const ring_t0 = probeNow(self.platform, debug_mode);
+        const expected_seq = self.sessions.getTcpCtrl(session).rcv_nxt;
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
         const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
             outcome.free_buf = true;
             return outcome;
         };
-        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
-            self.getPool().free(stable_buf);
-            outcome.free_buf = true;
-            return outcome;
-        };
-        outcome.delivered = stable_buf.data_len;
+        outcome.delivered = insertAndDeliverOoo(
+            &self.sessions,
+            session,
+            stable_buf,
+            tcp,
+            &self.rx.conn_rx_queues[@intCast(conn.slot)],
+            self.getPool(),
+            max_ooo_bytes,
+            self.cfg.tcp.ooo_mode,
+        );
         outcome.free_buf = true;
         self.sessions.getTcpCtrl(session).rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
-        noteDeliveredDataAck(self, session, l3_proto, false);
+        noteDeliveredDataAck(self, session, l3_proto, tcp.seq_num != expected_seq);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {
             outcome.event_type = .recv_ready;
+            outcome.delivered = queueReadableBytes(self, conn);
         }
     }
 
@@ -1145,6 +1163,9 @@ pub fn handleTcpRx(
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_ready_total_ns, accept_ready_total_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_ready_total_calls += 1;
             }
+            // 尝试将 pending 入队；如果队满则跳过入队但仍发 SYN-ACK（SYN cookie 模式）。
+            // accept_ready 在入队成功时立即通知；队满时推迟到 cookie ACK 验证路径再通知。
+            var pending_enqueued = false;
             if (result.matched_listener) |listener| {
                 const accept_enqueue_branch_t0 = probeNow(self.platform, debug_mode);
                 defer {
@@ -1154,7 +1175,7 @@ pub fn handleTcpRx(
                 if (self.sessions.getByListenerHandle(listener)) |listener_session| {
                     const listener_ctrl = self.sessions.getTcpCtrl(listener_session);
                     const accept_enqueue_t0 = probeNow(self.platform, debug_mode);
-                    const enqueue_ok = listener_ctrl.enqueuePendingAccept(.{
+                    pending_enqueued = listener_ctrl.enqueuePendingAccept(.{
                         .local_ip = dst_ip,
                         .remote_ip = src_ip,
                         .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
@@ -1164,10 +1185,8 @@ pub fn handleTcpRx(
                     });
                     probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
                     if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
-                    if (!enqueue_ok) {
-                        self.pool.free(buf);
-                        return;
-                    }
+                    // 队满时不提前 return：继续发 SYN-ACK（cookie 编码在 seq），
+                    // 待 cookie ACK 到来时由验证路径重新 enqueue 并触发 accept_ready。
                 }
             }
 
@@ -1251,31 +1270,55 @@ pub fn handleTcpRx(
             }
 
             self.pool.free(buf);
-            const accept_event_emit_t0 = probeNow(self.platform, debug_mode);
-            try session_api.pushEvent(self, .{
-                .typ = .accept_ready,
-                .conn = null,
-                .listener = result.matched_listener,
-                .l3_proto = l3_proto,
-                .l4_proto = .tcp,
-                .readable_bytes = tcp.payload_len,
-            });
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_event_emit_ns, accept_event_emit_t0);
-            if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_event_emit_calls += 1;
+            // 仅在 pending 成功入队时触发 accept_ready；
+            // 队满时应用层不会收到提前的通知，待 cookie ACK 验证路径再通知。
+            if (pending_enqueued) {
+                const accept_event_emit_t0 = probeNow(self.platform, debug_mode);
+                try session_api.pushEvent(self, .{
+                    .typ = .accept_ready,
+                    .conn = null,
+                    .listener = result.matched_listener,
+                    .l3_proto = l3_proto,
+                    .l4_proto = .tcp,
+                    .readable_bytes = tcp.payload_len,
+                });
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_event_emit_ns, accept_event_emit_t0);
+                if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_event_emit_calls += 1;
+            }
             return;
         }
 
-        self.pool.free(buf);
-        if (result.event_type != .connected or result.matched_conn == null) {
-            try session_api.pushEvent(self, .{
-                .typ = result.event_type,
-                .conn = result.matched_conn,
-                .listener = result.matched_listener,
-                .l3_proto = l3_proto,
-                .l4_proto = .tcp,
-                .readable_bytes = result.payload_len,
-            });
+        if (result.matched_conn) |conn| {
+            if (self.sessions.getByConnHandle(conn)) |session| {
+                if (family == .ipv4) {
+                    self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
+                }
+                const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
+                if (outcome.free_buf) self.pool.free(buf);
+                if (outcome.event_type) |event_type| {
+                    if (event_type == .recv_ready and outcome.delivered == 0) return;
+                    try session_api.pushEvent(self, .{
+                        .typ = event_type,
+                        .conn = conn,
+                        .listener = result.matched_listener,
+                        .l3_proto = l3_proto,
+                        .l4_proto = .tcp,
+                        .readable_bytes = if (outcome.delivered > 0) outcome.delivered else result.payload_len,
+                    });
+                }
+                return;
+            }
         }
+
+        self.pool.free(buf);
+        try session_api.pushEvent(self, .{
+            .typ = result.event_type,
+            .conn = result.matched_conn,
+            .listener = result.matched_listener,
+            .l3_proto = l3_proto,
+            .l4_proto = .tcp,
+            .readable_bytes = result.payload_len,
+        });
         return;
     }
 

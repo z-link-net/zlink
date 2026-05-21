@@ -22,7 +22,7 @@ pub fn main() !void {
 
     const warmup_iters: u64 = 10_000;
     const iterations: u64 = 5_000_000;
-    const batch_size = 64;
+    const batch_size = zlink.batch.BATCH_SIZE;
 
     std.debug.print("Starting Pure ZLink UDP Performance Benchmark (BATCH={d}): {d} warmup + {d} iterations\n", .{ batch_size, warmup_iters, iterations });
 

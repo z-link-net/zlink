@@ -909,7 +909,8 @@ pub const Engine = struct {
                         if (self.rx.udp_rx_flow_cache.lookup(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port) == null) {
                             self.rx.udp_rx_flow_cache.insert(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port, s.connHandle());
                         }
-                        pkt.data_off += l3_offs[j] + 8;
+                        const ip_header_len = (@as(u16, (pkt.buf_addr + pkt.data_off + l3_offs[j])[0]) & 0x0F) * 4;
+                        pkt.data_off += l3_offs[j] + ip_header_len + 8;
                         pkt.data_len = udp_payload_len;
                         deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch {
                             self.stats.dropped_frames += 1;

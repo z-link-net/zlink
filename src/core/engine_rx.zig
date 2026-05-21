@@ -194,6 +194,12 @@ pub fn handleTcpParsed(
     }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0) {
+        const syn_ack_match = if (exact_match) |s|
+            s
+        else if (family == .ipv4)
+            ctx.sessions.findTcpConnForPacketUnified(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null, null)
+        else
+            ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
         ctx.tx_meta.* = .{
             .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
             .payload_len = 0,
@@ -205,7 +211,7 @@ pub fn handleTcpParsed(
         };
         return TcpMatchResult{
             .event_type = .connected,
-            .matched_conn = if (exact_match) |s| s.connHandle() else null,
+            .matched_conn = if (syn_ack_match) |s| s.connHandle() else null,
             .matched_listener = null,
             .payload_len = tcp.payload_len,
             .syn_rx_exact_match_ns = syn_rx_exact_match_ns,

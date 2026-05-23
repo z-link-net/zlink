@@ -391,7 +391,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         if (data_buf.data_off >= header_len) {
             hdr_buf = data_buf;
             hdr_buf.data_off -= header_len;
-            const written = try tx_impl.serializeTx(hdr_buf.buf_addr[hdr_buf.data_off..], meta, null, self.cfg, &self.arp_cache);
+            const written = try tx_impl.serializeTx(hdr_buf.buf_addr[hdr_buf.data_off .. hdr_buf.data_off + hdr_buf.buf_len - hdr_buf.data_off], meta, null, self.cfg, &self.arp_cache);
             hdr_buf.data_len = @intCast(written);
         } else {
             hdr_buf = self.getPool().allocFast(frame_len) catch {
@@ -714,7 +714,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     return types.Error.NotFound;
 }
 
-pub fn getSockOpt(self: anytype, conn: ConnHandle) types.Error!types.SockOpt {
+pub fn getSockOpt(self: anytype, conn: ConnHandle) types.Error!session_types.SockOpt {
     if (self.sessions.getByConnHandle(conn)) |session| {
         return self.sessions.getSockOptConst(session);
     }
@@ -724,7 +724,7 @@ pub fn getSockOpt(self: anytype, conn: ConnHandle) types.Error!types.SockOpt {
     return types.Error.NotFound;
 }
 
-pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: types.SockOpt) types.Error!void {
+pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: session_types.SockOpt) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         self.sessions.setSockOpt(session, opt);
         return;
@@ -736,15 +736,15 @@ pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: types.SockOpt) types.Err
     return types.Error.NotFound;
 }
 
-pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
+pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!session_types.SockAddr {
     if (self.sessions.getByConnHandle(conn)) |session| {
-        return types.SockAddr{
+        return session_types.SockAddr{
             .ip = sessionLocalIpv4(session),
             .port = sessionLocalPort(session),
         };
     }
     if (self.sessions.getByUdpConnHandle(conn)) |session| {
-        return types.SockAddr{
+        return session_types.SockAddr{
             .ip = sessionLocalIpv4(session),
             .port = sessionLocalPort(session),
         };
@@ -752,15 +752,15 @@ pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
     return types.Error.NotFound;
 }
 
-pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!types.SockAddr {
+pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!session_types.SockAddr {
     if (self.sessions.getByConnHandle(conn)) |session| {
-        return types.SockAddr{
+        return session_types.SockAddr{
             .ip = sessionRemoteIpv4OrZero(session),
             .port = sessionRemotePort(session),
         };
     }
     if (self.sessions.getByUdpConnHandle(conn)) |session| {
-        return types.SockAddr{
+        return session_types.SockAddr{
             .ip = sessionRemoteIpv4OrZero(session),
             .port = sessionRemotePort(session),
         };

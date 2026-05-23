@@ -19,6 +19,7 @@ const tcp_mod = @import("../l4/tcp/tcp.zig");
 const deliver_mod = @import("../session/deliver.zig");
 const session_types_mod = @import("../session/types.zig");
 const traits_mod = @import("traits.zig");
+const session_api = @import("engine_session_api.zig");
 
 pub const Engine = engine_mod.Engine;
 pub const Config = config_mod.Config;
@@ -909,12 +910,12 @@ test "engine abort clears state and emits reset event" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    engine.setPendingTx(.{
+    session_api.setPendingTx(&engine, .{
         .frame_len = 32,
         .payload_len = 0,
         .l3_proto = .ipv4,
         .l4_proto = .tcp,
-    });
+    }, null);
 
     try engine.abort(conn);
     try testing.expect(engine.peekTx() == null);
@@ -1344,8 +1345,8 @@ test "engine pollEvents drains queued events" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    try engine.pushEvent(.{ .typ = .connected });
-    try engine.pushEvent(.{ .typ = .recv_ready, .readable_bytes = 32 });
+    try session_api.pushEvent(&engine, .{ .typ = .connected });
+    try session_api.pushEvent(&engine, .{ .typ = .recv_ready, .readable_bytes = 32 });
 
     var out: [4]Event = undefined;
     const n = engine.pollEvents(out[0..]);
@@ -1362,9 +1363,9 @@ test "engine pollEvents drains at most output buffer length" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    try engine.pushEvent(.{ .typ = .connected });
-    try engine.pushEvent(.{ .typ = .recv_ready, .readable_bytes = 16 });
-    try engine.pushEvent(.{ .typ = .closed });
+    try session_api.pushEvent(&engine, .{ .typ = .connected });
+    try session_api.pushEvent(&engine, .{ .typ = .recv_ready, .readable_bytes = 16 });
+    try session_api.pushEvent(&engine, .{ .typ = .closed });
 
     var out: [2]Event = undefined;
     const n = engine.pollEvents(out[0..]);
@@ -1400,9 +1401,9 @@ test "engine event queue honors configured max_events" {
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
 
-    try engine.pushEvent(.{ .typ = .connected });
-    try engine.pushEvent(.{ .typ = .recv_ready, .readable_bytes = 1 });
-    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .closed }));
+    try session_api.pushEvent(&engine, .{ .typ = .connected });
+    try session_api.pushEvent(&engine, .{ .typ = .recv_ready, .readable_bytes = 1 });
+    try testing.expectError(types.Error.NoMem, session_api.pushEvent(&engine, .{ .typ = .closed }));
 
     var out: [4]Event = undefined;
     const n = engine.pollEvents(out[0..]);
@@ -1420,9 +1421,9 @@ test "engine event queue capacity is clamped by internal max pending events" {
 
     var i: usize = 0;
     while (i < 8192) : (i += 1) {
-        try engine.pushEvent(.{ .typ = .connected });
+        try session_api.pushEvent(&engine, .{ .typ = .connected });
     }
-    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .closed }));
+    try testing.expectError(types.Error.NoMem, session_api.pushEvent(&engine, .{ .typ = .closed }));
 }
 
 test "engine flushTx returns zero when queue is empty" {
@@ -1458,9 +1459,9 @@ test "engine peekTx and writeNextTx use caller buffer" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, 0);
 
-    engine.setPendingTx(.{
+    session_api.setPendingTx(&engine, .{
         .frame_len = 42,
         .payload_len = 0,
         .l3_proto = .ipv4,
@@ -1502,9 +1503,9 @@ test "engine writeNextTx serializes ipv4 tcp skeleton" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff });
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff }, 0);
 
-    engine.setPendingTx(.{
+    session_api.setPendingTx(&engine, .{
         .frame_len = 54,
         .payload_len = 0,
         .l3_proto = .ipv4,
@@ -1544,7 +1545,7 @@ test "engine writeNextTx serializes ipv6 tcp skeleton" {
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
 
-    engine.setPendingTx(.{
+    session_api.setPendingTx(&engine, .{
         .frame_len = 74,
         .payload_len = 0,
         .l3_proto = .ipv6,
@@ -1582,7 +1583,7 @@ test "engine writeNextTx serializes ipv6 udp skeleton" {
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
 
-    engine.setPendingTx(.{
+    session_api.setPendingTx(&engine, .{
         .frame_len = 62,
         .payload_len = 0,
         .l3_proto = .ipv6,
@@ -1702,8 +1703,8 @@ test "engine enforces configured event queue capacity" {
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
 
-    try engine.pushEvent(.{ .typ = .connected });
-    try testing.expectError(types.Error.NoMem, engine.pushEvent(.{ .typ = .recv_ready }));
+    try session_api.pushEvent(&engine, .{ .typ = .connected });
+    try testing.expectError(types.Error.NoMem, session_api.pushEvent(&engine, .{ .typ = .recv_ready }));
 }
 
 test "engine sendBuf queues tcp payload and preserves caller payload bytes" {
@@ -1980,16 +1981,17 @@ test "engine abort releases tcp rtx and ooo buffers" {
     drainTxForTest(&engine);
 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const tcp_ctrl = engine.sessions.getTcpCtrl(session);
     const rtx_pkt = try engine.getPool().alloc(0, 0);
     rtx_pkt.data_len = 32;
     rtx_pkt.next = null;
-    session.tcp_ctrl.rtx_list = rtx_pkt;
+    tcp_ctrl.rtx_list = rtx_pkt;
 
     const ooo_pkt = try engine.getPool().alloc(0, 0);
     ooo_pkt.data_len = 48;
     ooo_pkt.next = null;
-    session.tcp_ctrl.ooo_list = ooo_pkt;
-    session.tcp_ctrl.ooo_bytes = 48;
+    tcp_ctrl.ooo_list = ooo_pkt;
+    tcp_ctrl.ooo_bytes = 48;
 
     try engine.abort(conn);
     _ = engine.pollEvent();

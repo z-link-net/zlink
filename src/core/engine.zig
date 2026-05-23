@@ -1662,19 +1662,19 @@ pub const Engine = struct {
         return session_api.abort(self, conn);
     }
 
-    pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!types.SockOpt {
+    pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!session_types.SockOpt {
         return session_api.getSockOpt(self, conn);
     }
 
-    pub fn setSockOpt(self: *Engine, conn: ConnHandle, opt: types.SockOpt) types.Error!void {
+    pub fn setSockOpt(self: *Engine, conn: ConnHandle, opt: session_types.SockOpt) types.Error!void {
         return session_api.setSockOpt(self, conn, opt);
     }
 
-    pub fn getSockName(self: *Engine, conn: ConnHandle) types.Error!types.SockAddr {
+    pub fn getSockName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
         return session_api.getSockName(self, conn);
     }
 
-    pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!types.SockAddr {
+    pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
         return session_api.getPeerName(self, conn);
     }
 

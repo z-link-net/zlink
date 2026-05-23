@@ -4,6 +4,7 @@ const traits = @import("../core/traits.zig");
 const types = @import("types.zig");
 
 const common = @import("common.zig");
+const config_mod = @import("../core/config.zig");
 const tcp_table_mod = @import("tcp_table.zig");
 const udp_table_mod = @import("udp_table.zig");
 
@@ -354,7 +355,6 @@ pub const SessionTable = struct {
         }
         self.recordLookupMiss();
         return null;
-
     }
 
     pub fn findTcpConnForPacketFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
@@ -904,7 +904,8 @@ pub const SessionTable = struct {
 test "session table indexes tcp pcb ids for timer lookup" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const conn = try table.connectTcpHandle(0x0A00_0001, 443);
@@ -917,7 +918,8 @@ test "session table indexes tcp pcb ids for timer lookup" {
 test "session table removes tcp pcb index on close" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const conn = try table.connectTcpHandle(0x0A00_0001, 443);
@@ -931,7 +933,8 @@ test "session table removes tcp pcb index on close" {
 test "session table unified IPv6 listener lookup" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const listener = try table.createTcpListenerHandleV6(8080);
@@ -945,7 +948,8 @@ test "session table unified IPv6 listener lookup" {
 test "session table unified IPv6 exact tuple lookup" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -960,7 +964,8 @@ test "session table unified IPv6 exact tuple lookup" {
 test "session table unified IPv6 lookup miss counters" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -974,7 +979,8 @@ test "session table unified IPv6 lookup miss counters" {
 test "session table packet lookup does not fall back to IPv6 listener" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     _ = try table.createTcpListenerHandleV6(8080);
@@ -986,7 +992,8 @@ test "session table packet lookup does not fall back to IPv6 listener" {
 test "session table dual-stack listeners do not cross-match families" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const listener4 = try table.createTcpListenerHandle(8080);
@@ -999,7 +1006,8 @@ test "session table dual-stack listeners do not cross-match families" {
 test "session table v6 wildcard bind and lookup via local port family" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const conn = try table.createAcceptedTcpHandleV6(8080);
@@ -1011,7 +1019,8 @@ test "session table v6 wildcard bind and lookup via local port family" {
 test "session table v6 local udp wildcard bind and lookup" {
     const testing = std.testing;
 
-    var table = try SessionTable.init(testing.allocator, .{});
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
     const conn = try table.createUdpHandleV6(5353);

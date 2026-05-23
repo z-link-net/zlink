@@ -41,7 +41,7 @@ pub const TcpSession = struct {
         rcv_nxt: u32 = 0,
         peer_mac: [6]u8 = [_]u8{0} ** 6,
     };
-    pub const MAX_PENDING_ACCEPTS: u16 = 256;
+    pub const MAX_PENDING_ACCEPTS: u16 = 512;
 
     snd_una: u32 = 0,
     snd_nxt: u32 = 0,

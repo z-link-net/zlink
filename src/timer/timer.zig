@@ -219,6 +219,7 @@ pub const Timer = struct {
                 self.active_count -= 1;
                 _ = self.id_to_idx.remove(id);
                 self.releaseEntry(idx);
+                self.wheel.remove(&self.wheel_nodes[idx]);
                 if (self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
                     self.wheel_next_deadline_dirty = true;
                 }

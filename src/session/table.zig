@@ -709,6 +709,7 @@ pub const SessionTable = struct {
         self.next_conn_generation += 1;
         self.next_pcb_id += 1;
         tcp_table_mod.indexTcpPcb(self.pcb_index, s);
+        self.indexSocketId(s.socket_id, idx);
 
         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
         self.tcp.bind(s, h1);

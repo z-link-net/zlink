@@ -76,7 +76,7 @@ pub fn updateRto(session: *table_mod.TcpSession, rtt_ns: u64) void {
     if (rtt_ns == 0) return;
 
     // RTT 采样以毫秒为单位进行平滑处理，内部存储纳秒
-    const rtt_val = rtt_ns;
+    const rtt_val = @min(rtt_ns, std.math.maxInt(u32));
 
     if (session.srtt == 0) {
         // 第一次采样

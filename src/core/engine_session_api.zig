@@ -862,14 +862,14 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
                 if (cached_idx != invalid_idx) {
                     if (cached_idx >= pending_len) {
                         self.events.recv_ready_event_idx[conn.slot] = invalid_idx;
-                        return;
+                    } else {
+                        const pending = &self.events.pending_events[cached_idx];
+                        if (pending.typ == .recv_ready and pending.conn != null and pending.conn.?.slot == conn.slot and pending.conn.?.generation == conn.generation) {
+                            pending.readable_bytes +|= ev.readable_bytes;
+                            return;
+                        }
+                        self.events.recv_ready_event_idx[conn.slot] = invalid_idx;
                     }
-                    const pending = &self.events.pending_events[cached_idx];
-                    if (pending.typ == .recv_ready and pending.conn != null and pending.conn.?.slot == conn.slot and pending.conn.?.generation == conn.generation) {
-                        pending.readable_bytes +|= ev.readable_bytes;
-                        return;
-                    }
-                    self.events.recv_ready_event_idx[conn.slot] = invalid_idx;
                 }
             }
         }

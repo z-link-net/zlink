@@ -8,7 +8,8 @@ pub const TimerNode = struct {
     expires: u64, // 绝对到期时间 (逻辑 tick)
     action: *const fn (*anyopaque) void, // 回调函数
     ctx: *anyopaque, // 闭包上下文
-    next: ?*TimerNode,
+    next: ?*TimerNode = null,
+    prev: ?*?*TimerNode = null,
 };
 
 pub const TimerWheel = struct {
@@ -46,7 +47,23 @@ pub const TimerWheel = struct {
 
     fn insertNode(self: *TimerWheel, node: *TimerNode, level: usize, index: u64) void {
         node.next = self.wheels[level][index];
+        if (node.next) |next| {
+            next.prev = &node.next;
+        }
         self.wheels[level][index] = node;
+        node.prev = &self.wheels[level][index];
+    }
+
+    pub fn remove(self: *TimerWheel, node: *TimerNode) void {
+        _ = self;
+        if (node.prev) |prev| {
+            prev.* = node.next;
+            if (node.next) |next| {
+                next.prev = prev;
+            }
+            node.next = null;
+            node.prev = null;
+        }
     }
 
     /// 推进时间并触发定时器
@@ -58,8 +75,14 @@ pub const TimerWheel = struct {
             // 触发 L0 层当前槽位的所有定时器
             var node = self.wheels[0][index0];
             self.wheels[0][index0] = null;
+            var curr = node;
+            while (curr) |n| {
+                n.prev = null;
+                curr = n.next;
+            }
             while (node) |n| {
                 const next = n.next;
+                n.next = null;
                 n.action(n.ctx);
                 node = next;
             }
@@ -76,8 +99,14 @@ pub const TimerWheel = struct {
     fn cascade(self: *TimerWheel, level: usize, index: u64) void {
         var node = self.wheels[level][index];
         self.wheels[level][index] = null;
+        var curr = node;
+        while (curr) |n| {
+            n.prev = null;
+            curr = n.next;
+        }
         while (node) |n| {
             const next = n.next;
+            n.next = null;
             // 重新插入
             self.add(n);
             node = next;

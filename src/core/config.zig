@@ -38,11 +38,13 @@ pub const MemoryConfig = struct {
 /// Table sizing configuration
 pub const TableConfig = struct {
     /// 最大 TCP 连接数
-    max_tcp_conn: u32 = session_table_mod.MAX_SESSIONS,
+    max_tcp_conn: u32 = if (@import("builtin").is_test) 1024 else session_table_mod.MAX_SESSIONS,
     /// 最大 UDP 会话数
-    max_udp_sessions: u32 = session_table_mod.MAX_SESSIONS,
+    max_udp_sessions: u32 = if (@import("builtin").is_test) 1024 else session_table_mod.MAX_SESSIONS,
     /// 最大监听器数量
     max_listeners: u32 = 1024,
+    /// 最大 Accept 队列挂起长度
+    max_pending_accepts: u32 = 256,
     /// 最大挂起发送项数量（真实驱动 TX ring 容量与发送路径背压上限，必须为 2 的幂）
     /// 当前 `engine_helpers.ringCapacity()` 直接返回该值。
     max_pending_tx: u32 = 4096,
@@ -203,6 +205,8 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.tables.max_udp_sessions > 1048576) return types.Error.Invalid;
     if (cfg.tables.max_listeners == 0) return types.Error.Invalid;
     if (cfg.tables.max_listeners > 65536) return types.Error.Invalid;
+    if (cfg.tables.max_pending_accepts == 0) return types.Error.Invalid;
+    if (cfg.tables.max_pending_accepts > 256) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
     if (cfg.tables.max_events > 1048576) return types.Error.Invalid;
     if ((cfg.tables.max_events & (cfg.tables.max_events - 1)) != 0) return types.Error.Invalid;

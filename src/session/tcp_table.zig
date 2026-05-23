@@ -41,7 +41,7 @@ pub const TcpSession = struct {
         rcv_nxt: u32 = 0,
         peer_mac: [6]u8 = [_]u8{0} ** 6,
     };
-    pub const MAX_PENDING_ACCEPTS: u8 = 16;
+    pub const MAX_PENDING_ACCEPTS: u16 = 256;
 
     snd_una: u32 = 0,
     snd_nxt: u32 = 0,
@@ -78,8 +78,8 @@ pub const TcpSession = struct {
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
     pending_accepts: [MAX_PENDING_ACCEPTS]PendingAccept = [_]PendingAccept{.{}} ** MAX_PENDING_ACCEPTS,
-    pending_accept_head: u8 = 0,
-    pending_accept_len: u8 = 0,
+    pending_accept_head: u16 = 0,
+    pending_accept_len: u16 = 0,
     pending_local_ip: u32 = 0,
     pending_remote_ip: u32 = 0,
     pending_remote_ip6: [16]u8 = [_]u8{0} ** 16,
@@ -91,8 +91,9 @@ pub const TcpSession = struct {
     ack_template_valid: bool = false,
     ack_template_headroom: u16 = 0,
 
-    pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept) bool {
-        if (self.pending_accept_len >= MAX_PENDING_ACCEPTS) return false;
+    pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
+        const limit = @min(max_limit, MAX_PENDING_ACCEPTS);
+        if (self.pending_accept_len >= limit) return false;
         const idx = (self.pending_accept_head + self.pending_accept_len) % MAX_PENDING_ACCEPTS;
         self.pending_accepts[idx] = pending;
         self.pending_accept_len += 1;

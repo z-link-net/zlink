@@ -114,6 +114,8 @@ pub const Config = struct {
     single_threaded: bool = true,
     /// 硬件卸载配置
     offload: OffloadConfig = .{},
+    /// 零拷贝模式 (为 true 时接收使用 UMEM 零拷贝，否则拷贝到匿名内存以完全切断生命周期)
+    zero_copy: bool = false,
 };
 
 /// 硬件卸载配置

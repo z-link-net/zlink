@@ -521,6 +521,18 @@ pub const Engine = struct {
         prefaultSlice(std.mem.sliceAsBytes(state.send_ready_event_idx));
     }
 
+    fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
+        const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
+        const stable = try pool.alloc(0, pkt.data_len);
+        errdefer pool.free(stable);
+        try buffer_mod.copyFrom(stable, payload);
+        stable.l2_len = pkt.l2_len;
+        stable.l3_len = pkt.l3_len;
+        stable.l4_len = pkt.l4_len;
+        stable.seq = pkt.seq;
+        return stable;
+    }
+
     fn populateEngine(
         out: *Engine,
         allocator: std.mem.Allocator,
@@ -912,11 +924,28 @@ pub const Engine = struct {
                         const ip_header_len = (@as(u16, (pkt.buf_addr + pkt.data_off + l3_offs[j])[0]) & 0x0F) * 4;
                         pkt.data_off += l3_offs[j] + ip_header_len + 8;
                         pkt.data_len = udp_payload_len;
-                        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch {
-                            self.stats.dropped_frames += 1;
+
+                        if (self.cfg.zero_copy) {
+                            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch {
+                                self.stats.dropped_frames += 1;
+                                self.pool.free(pkt);
+                                continue;
+                            };
+                        } else {
+                            const stable_pkt = clonePayloadToStableBuffer(self.getPool(), pkt) catch {
+                                self.stats.dropped_frames += 1;
+                                self.pool.free(pkt);
+                                continue;
+                            };
+                            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), stable_pkt) catch {
+                                self.stats.dropped_frames += 1;
+                                self.pool.free(stable_pkt);
+                                self.pool.free(pkt);
+                                continue;
+                            };
                             self.pool.free(pkt);
-                            continue;
-                        };
+                        }
+
                         try session_api.pushEvent(self, .{
                             .typ = .recv_ready,
                             .conn = s.connHandle(),
@@ -1795,10 +1824,24 @@ pub const Engine = struct {
         if (result.matched_conn) |conn| {
             buf.data_off += udp_mod.UDP_HDR_SIZE;
             buf.data_len = result.payload_len;
-            if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf)) |_| {
-                free_buf = false;
-            } else |_| {
-                self.stats.dropped_frames += 1;
+
+            if (self.cfg.zero_copy) {
+                if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf)) |_| {
+                    free_buf = false;
+                } else |_| {
+                    self.stats.dropped_frames += 1;
+                }
+            } else {
+                const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+                    self.stats.dropped_frames += 1;
+                    return;
+                };
+                if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf)) |_| {
+                    free_buf = true;
+                } else |_| {
+                    self.pool.free(stable_buf);
+                    self.stats.dropped_frames += 1;
+                }
             }
         }
 

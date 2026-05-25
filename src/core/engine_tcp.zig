@@ -793,20 +793,43 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
-            self.sessions.getTcpCtrl(session).rcv_wnd = 0;
-            self.stats.dropped_frames += 1;
-            outcome.free_buf = true;
-            probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
-            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
-            return outcome;
-        };
 
-        {
+        if (self.cfg.zero_copy) {
+            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
+                self.sessions.getTcpCtrl(session).rcv_wnd = 0;
+                self.stats.dropped_frames += 1;
+                outcome.free_buf = true;
+                probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                return outcome;
+            };
             self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = false;
+        } else {
+            const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+                self.sessions.getTcpCtrl(session).rcv_wnd = 0;
+                self.stats.dropped_frames += 1;
+                outcome.free_buf = true;
+                probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                return outcome;
+            };
+            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
+                self.pool.free(stable_buf);
+                self.sessions.getTcpCtrl(session).rcv_wnd = 0;
+                self.stats.dropped_frames += 1;
+                outcome.free_buf = true;
+                probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                return outcome;
+            };
+            self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
+            outcome.delivered = tcp.payload_len;
+            outcome.free_buf = true;
+        }
 
+        {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
             self.sessions.getTcpCtrl(session).rcv_wnd = queue_len;
             noteDeliveredDataAck(self, session, l3_proto, false);
@@ -848,12 +871,28 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
+
+        if (self.cfg.zero_copy) {
+            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
+                outcome.free_buf = true;
+                return outcome;
+            };
+            outcome.delivered = tcp.payload_len;
+            outcome.free_buf = false;
+        } else {
+            const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+                outcome.free_buf = true;
+                return outcome;
+            };
+            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
+                self.pool.free(stable_buf);
+                outcome.free_buf = true;
+                return outcome;
+            };
+            outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
-            return outcome;
-        };
-        outcome.delivered = tcp.payload_len;
-        outcome.free_buf = false;
+        }
+
         tcp_ctrl.rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
         noteDeliveredDataAck(self, session, l3_proto, false);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);

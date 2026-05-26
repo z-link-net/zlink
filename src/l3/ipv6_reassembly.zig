@@ -68,7 +68,7 @@ test "ipv6 reassembly handles out-of-order fragments" {
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
 
-    var reassembly = ReassemblyBuffer.init(testing.allocator);
+    var reassembly = ReassemblyBuffer.init(testing.allocator, 1024, 30 * std.time.ns_per_s);
     defer reassembly.deinit(&pool);
 
     const src: core.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -127,10 +127,12 @@ pub const ReassemblyBuffer = struct {
     max_entries: usize = 1024,
     timeout_ns: u64 = 30 * std.time.ns_per_s,
 
-    pub fn init(allocator: std.mem.Allocator) ReassemblyBuffer {
+    pub fn init(allocator: std.mem.Allocator, max_entries: usize, timeout_ns: u64) ReassemblyBuffer {
         return .{
             .allocator = allocator,
             .entries = std.AutoHashMap(ReassemblyKey, *ReassemblyEntry).init(allocator),
+            .max_entries = max_entries,
+            .timeout_ns = timeout_ns,
         };
     }
 

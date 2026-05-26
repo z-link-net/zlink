@@ -62,10 +62,12 @@ pub const ReassemblyBuffer = struct {
     timeout_ns: u64 = 30 * std.time.ns_per_s, // 30 seconds default
     dropped: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator) ReassemblyBuffer {
+    pub fn init(allocator: std.mem.Allocator, max_entries: usize, timeout_ns: u64) ReassemblyBuffer {
         return .{
             .allocator = allocator,
             .entries = std.AutoHashMap(ReassemblyKey, *ReassemblyEntry).init(allocator),
+            .max_entries = max_entries,
+            .timeout_ns = timeout_ns,
         };
     }
 
@@ -344,7 +346,7 @@ test "ipv4 reassembly handles out-of-order fragments" {
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
 
-    var reassembly = ReassemblyBuffer.init(testing.allocator);
+    var reassembly = ReassemblyBuffer.init(testing.allocator, 1024, 30 * std.time.ns_per_s);
     defer reassembly.deinit(&pool);
 
     const frag2 = try makeIpv4Fragment(&pool, 0xC0A80101, 0xC0A80102, 0x1234, 17, 8, false, "IJKL");
@@ -365,7 +367,7 @@ test "ipv4 reassembly drops overlap and allows clean retry" {
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
 
-    var reassembly = ReassemblyBuffer.init(testing.allocator);
+    var reassembly = ReassemblyBuffer.init(testing.allocator, 1024, 30 * std.time.ns_per_s);
     defer reassembly.deinit(&pool);
 
     const a = try makeIpv4Fragment(&pool, 0xC0A80101, 0xC0A80102, 0x2233, 6, 0, true, "ABCDEFGH");

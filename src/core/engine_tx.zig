@@ -215,7 +215,8 @@ test "serializeTx udp computes software checksum without TX_CSUM flag" {
     var cfg = config_mod.defaultConfig();
     cfg.iface.ip = 0x0a000001;
     cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
-    var arp_cache = arp_mod.ArpCache.init();
+    var arp_cache = try arp_mod.ArpCache.init(testing.allocator, 1024);
+    defer arp_cache.deinit();
     arp_cache.insert(0x0a000002, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
 
     const payload = "abc";
@@ -285,7 +286,8 @@ test "serializeTx udp skips software checksum with TX_CSUM flag" {
     var cfg = config_mod.defaultConfig();
     cfg.iface.ip = 0x0a000001;
     cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
-    var arp_cache = arp_mod.ArpCache.init();
+    var arp_cache = try arp_mod.ArpCache.init(testing.allocator, 1024);
+    defer arp_cache.deinit();
     arp_cache.insert(0x0a000002, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
 
     const payload = "abc";
@@ -356,7 +358,8 @@ test "serializeTx returns NotFound when arp entry is missing" {
     var cfg = config_mod.defaultConfig();
     cfg.iface.ip = 0x0a000001;
     cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
-    var arp_cache = arp_mod.ArpCache.init();
+    var arp_cache = try arp_mod.ArpCache.init(testing.allocator, 1024);
+    defer arp_cache.deinit();
 
     const payload = "abc";
     const meta = TxFrameMeta{

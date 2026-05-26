@@ -89,6 +89,18 @@ pub const TimerConfig = struct {
     tcp_persist_interval_ms: u32 = 1000,
 };
 
+/// IP 分片重组配置
+pub const ReassemblyConfig = struct {
+    /// IPv4 最大重组条目数
+    ipv4_max_entries: usize = 1024,
+    /// IPv4 重组超时时间（纳秒）
+    ipv4_timeout_ns: u64 = 30 * 1000 * 1000 * 1000,
+    /// IPv6 最大重组条目数
+    ipv6_max_entries: usize = 1024,
+    /// IPv6 重组超时时间（纳秒）
+    ipv6_timeout_ns: u64 = 30 * 1000 * 1000 * 1000,
+};
+
 /// 主配置结构
 /// Main engine configuration
 pub const Config = struct {
@@ -104,6 +116,8 @@ pub const Config = struct {
     timers: TimerConfig = .{},
     /// 拥塞控制与 TCP 选项
     tcp: TcpConfig = .{},
+    /// IP 分片重组配置
+    reassembly: ReassemblyConfig = .{},
     /// 可选哈希种子 (如果为 null 则由平台随机生成)
     hash_seed: ?[16]u8 = null,
     /// 启用统计信息收集
@@ -167,6 +181,10 @@ pub const TcpConfig = struct {
     icmp_rate_window_frames: u32 = 1024,
     /// ICMPv4 Echo 回复预算（0=禁用预算限制）
     icmp_rate_budget_frames: u32 = 512,
+    /// SYN Cookie 时间槽大小 (秒)
+    syn_cookie_slot_seconds: u64 = 64,
+    /// 可被接受的 SYN Cookie 时间槽数量深度
+    syn_cookie_accepted_slots: u32 = 2,
 };
 
 /// 默认配置
@@ -185,6 +203,7 @@ pub fn defaultConfig() Config {
         .tables = .{},
         .timers = .{},
         .tcp = .{},
+        .reassembly = .{},
         .enable_stats = true,
         .debug_mode = false,
     };
@@ -239,6 +258,14 @@ pub fn validate(cfg: *const Config) types.Error!void {
     // 定时器容量必须是 2 的幂
     if (cfg.tables.timer_capacity == 0) return types.Error.Invalid;
     if ((cfg.tables.timer_capacity & (cfg.tables.timer_capacity - 1)) != 0) return types.Error.Invalid;
+
+    // 重组与 SYN Cookie 验证
+    if (cfg.reassembly.ipv4_max_entries == 0 or cfg.reassembly.ipv4_max_entries > 65536) return types.Error.Invalid;
+    if (cfg.reassembly.ipv4_timeout_ns == 0) return types.Error.Invalid;
+    if (cfg.reassembly.ipv6_max_entries == 0 or cfg.reassembly.ipv6_max_entries > 65536) return types.Error.Invalid;
+    if (cfg.reassembly.ipv6_timeout_ns == 0) return types.Error.Invalid;
+    if (cfg.tcp.syn_cookie_slot_seconds == 0) return types.Error.Invalid;
+    if (cfg.tcp.syn_cookie_accepted_slots == 0) return types.Error.Invalid;
 
     // 网络接口验证
     if (cfg.iface.mtu < 64 or cfg.iface.mtu > 9000) return types.Error.Invalid;

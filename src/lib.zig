@@ -133,3 +133,7 @@ test "critical close event is preserved when queue is full" {
     const ev = eng.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.closed, ev.typ);
 }
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

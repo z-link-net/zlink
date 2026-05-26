@@ -13,7 +13,7 @@
 const config_mod = @import("config.zig");
 
 pub const Config = config_mod.Config;
-pub const MAX_PENDING_EVENTS: usize = 8192;
+pub const MAX_PENDING_EVENTS: usize = 1048576;
 /// 计算事件队列容量
 /// Calculate event queue capacity
 pub fn eventCapacity(cfg: Config) usize {
@@ -36,7 +36,7 @@ pub fn packetHeadroom(cfg: Config) u16 {
 /// 获取 TX 内联负载上限
 /// Get TX inline payload capacity
 pub fn txInlinePayloadCap(cfg: Config) u16 {
-    return @min(cfg.tcp.tx_inline_payload_cap, @as(u16, 1500));
+    return @min(cfg.tcp.tx_inline_payload_cap, cfg.iface.mtu);
 }
 
 /// 计算 TCP Persist 间隔（纳秒）

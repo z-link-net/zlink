@@ -83,54 +83,86 @@ pub const ArpHdr = extern struct {
 /// ARP缓存
 /// ARP cache
 pub const ArpCache = struct {
+    allocator: std.mem.Allocator,
+    capacity: u32,
     /// 缓存条目
-    entries: [ARP_CACHE_SIZE]ArpEntry,
+    entries: []ArpEntry,
     /// 链表头指针，用于哈希桶冲突解决
-    buckets: [ARP_CACHE_SIZE]?u32,
+    buckets: []?u32,
     /// LRU 链表，维护访问顺序，头为最新访问，尾为最久未访问
     lru_head: ?u32,
     lru_tail: ?u32,
     /// LRU 链表前向/后向指针数组
-    lru_prev: [ARP_CACHE_SIZE]?u32,
-    lru_next: [ARP_CACHE_SIZE]?u32,
+    lru_prev: []?u32,
+    lru_next: []?u32,
     /// 哈希冲突链表指针数组
-    next: [ARP_CACHE_SIZE]?u32,
+    next: []?u32,
     /// 空闲槽位头指针
     free_head: ?u32,
     /// 空闲槽位链表
-    free_next: [ARP_CACHE_SIZE]?u32,
+    free_next: []?u32,
     /// 条目数量
     count: u32,
 
     /// 初始化ARP缓存
-    pub fn init() ArpCache {
-        var cache: ArpCache = undefined;
-        @memset(&cache.buckets, null);
-        @memset(&cache.lru_prev, null);
-        @memset(&cache.lru_next, null);
-        @memset(&cache.next, null);
+    pub fn init(allocator: std.mem.Allocator, capacity: u32) core.Error!ArpCache {
+        const entries = allocator.alloc(ArpEntry, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(entries);
+        const buckets = allocator.alloc(?u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(buckets);
+        const lru_prev = allocator.alloc(?u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(lru_prev);
+        const lru_next = allocator.alloc(?u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(lru_next);
+        const next = allocator.alloc(?u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(next);
+        const free_next = allocator.alloc(?u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(free_next);
 
-        cache.lru_head = null;
-        cache.lru_tail = null;
+        @memset(buckets, null);
+        @memset(lru_prev, null);
+        @memset(lru_next, null);
+        @memset(next, null);
 
-        for (&cache.entries, 0..) |*entry, i| {
+        for (entries, 0..) |*entry, i| {
             entry.valid = false;
-            cache.free_next[i] = if (i + 1 < ARP_CACHE_SIZE) @intCast(i + 1) else null;
+            free_next[i] = if (i + 1 < capacity) @intCast(i + 1) else null;
         }
-        cache.free_head = 0;
-        cache.count = 0;
-        return cache;
+
+        return ArpCache{
+            .allocator = allocator,
+            .capacity = capacity,
+            .entries = entries,
+            .buckets = buckets,
+            .lru_head = null,
+            .lru_tail = null,
+            .lru_prev = lru_prev,
+            .lru_next = lru_next,
+            .next = next,
+            .free_head = 0,
+            .free_next = free_next,
+            .count = 0,
+        };
+    }
+
+    pub fn deinit(self: *ArpCache) void {
+        self.allocator.free(self.entries);
+        self.allocator.free(self.buckets);
+        self.allocator.free(self.lru_prev);
+        self.allocator.free(self.lru_next);
+        self.allocator.free(self.next);
+        self.allocator.free(self.free_next);
     }
 
     /// 哈希函数
-    fn hash(ip: core.Ipv4Addr) u32 {
+    fn hash(self: *const ArpCache, ip: core.Ipv4Addr) u32 {
         var h = ip;
         h ^= h >> 16;
         h *%= 0x85ebca6b;
         h ^= h >> 13;
         h *%= 0xc2b2ae35;
         h ^= h >> 16;
-        return h % ARP_CACHE_SIZE;
+        return h % self.capacity;
     }
 
     /// 更新 LRU 链表（将节点移动到头部）
@@ -177,7 +209,7 @@ pub const ArpCache = struct {
 
     /// 根据 IP 查找槽位索引及前驱（用于链表操作）
     fn findSlot(self: *ArpCache, ip: core.Ipv4Addr) ?struct { idx: u32, prev: ?u32 } {
-        const h = hash(ip);
+        const h = self.hash(ip);
         var curr = self.buckets[h];
         var prev: ?u32 = null;
 
@@ -203,7 +235,7 @@ pub const ArpCache = struct {
     /// 只读查找（不更新 LRU），TX 热路径使用
     /// Read-only lookup without LRU promotion, for use in hot TX path.
     pub fn getNoLru(self: *const ArpCache, ip: core.Ipv4Addr) ?*const ArpEntry {
-        const h = ArpCache.hash(ip);
+        const h = self.hash(ip);
         var curr = self.buckets[h];
         while (curr) |idx| {
             if (self.entries[idx].valid and self.entries[idx].ip == ip) {
@@ -248,7 +280,7 @@ pub const ArpCache = struct {
             // 过期
             entry.valid = false;
             entry.state = .stale;
-            self.removeNode(res.idx, res.prev, hash(ip));
+            self.removeNode(res.idx, res.prev, self.hash(ip));
             self.count -= 1;
         }
         return null;
@@ -272,7 +304,7 @@ pub const ArpCache = struct {
         entry.pending_queue = null;
         entry.retries = 0;
 
-        self.insertNode(idx, hash(ip));
+        self.insertNode(idx, self.hash(ip));
         self.count += 1;
         return entry;
     }
@@ -311,7 +343,7 @@ pub const ArpCache = struct {
         entry.pending_queue = null;
         entry.retries = 0;
 
-        self.insertNode(idx, hash(ip));
+        self.insertNode(idx, self.hash(ip));
         self.count += 1;
     }
 
@@ -319,7 +351,7 @@ pub const ArpCache = struct {
     pub fn remove(self: *ArpCache, ip: core.Ipv4Addr) void {
         if (self.findSlot(ip)) |res| {
             self.entries[res.idx].valid = false;
-            self.removeNode(res.idx, res.prev, hash(ip));
+            self.removeNode(res.idx, res.prev, self.hash(ip));
             self.count -= 1;
         }
     }
@@ -334,7 +366,7 @@ pub const ArpCache = struct {
         // 满载，淘汰 LRU tail
         const evict_idx = self.lru_tail orelse unreachable;
         const entry = &self.entries[evict_idx];
-        const h = hash(entry.ip);
+        const h = self.hash(entry.ip);
 
         var curr = self.buckets[h];
         var prev: ?u32 = null;
@@ -379,7 +411,7 @@ pub const ArpCache = struct {
             if (entry.valid and now_ns > entry.expires_at_ns) {
                 const prev_lru = self.lru_prev[i];
                 entry.valid = false;
-                const h = hash(entry.ip);
+                const h = self.hash(entry.ip);
                 var curr = self.buckets[h];
                 var prev: ?u32 = null;
                 while (curr) |c| {
@@ -509,17 +541,18 @@ test "arp header parse" {
 
 test "arp cache operations" {
     const testing = std.testing;
-
-    var cache = ArpCache.init();
+ 
+    var cache = try ArpCache.init(testing.allocator, 1024);
+    defer cache.deinit();
     const mac = core.MacAddr{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
     const ip: core.Ipv4Addr = 0xC0A80101;
-
+ 
     cache.insert(ip, mac, 0);
-
+ 
     const result = cache.lookup(ip, 1000);
     try testing.expect(result != null);
     try testing.expectEqualSlices(u8, &mac, &result.?);
-
+ 
     cache.remove(ip);
     const result2 = cache.lookup(ip, 1000);
     try testing.expect(result2 == null);

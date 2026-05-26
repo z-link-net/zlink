@@ -373,7 +373,7 @@ pub const Engine = struct {
     };
 
     const EventRuntime = struct {
-        pending_events: [helpers.MAX_PENDING_EVENTS]Event = undefined,
+        pending_events: []Event,
         pending_event_head: usize = 0,
         pending_event_count: usize = 0,
         recv_ready_event_idx: []u32,
@@ -465,6 +465,7 @@ pub const Engine = struct {
         send_ready_event_idx: []u32,
         tcp_rx_flow_cache: TcpRxFlowCache,
         udp_rx_flow_cache: UdpRxFlowCache,
+        pending_events: []Event,
     };
 
     fn allocRuntimeState(allocator: std.mem.Allocator, cfg: Config, sessions: *session_table_mod.SessionTable) types.Error!InitRuntimeState {
@@ -496,6 +497,9 @@ pub const Engine = struct {
         errdefer allocator.free(send_ready_event_idx);
         @memset(send_ready_event_idx, SEND_READY_EVENT_IDX_INVALID);
 
+        const pending_events = allocator.alloc(Event, helpers.eventCapacity(cfg)) catch return types.Error.NoMem;
+        errdefer allocator.free(pending_events);
+
         var tcp_rx_flow_cache = try TcpRxFlowCache.init(allocator, if (cfg.tables.enable_rx_flow_cache) cfg.tables.max_tcp_conn else 0, handle_slots);
         errdefer tcp_rx_flow_cache.deinit();
         var udp_rx_flow_cache = try UdpRxFlowCache.init(allocator, if (cfg.tables.enable_rx_flow_cache) cfg.tables.max_udp_sessions else 0, handle_slots);
@@ -510,6 +514,7 @@ pub const Engine = struct {
             .send_ready_event_idx = send_ready_event_idx,
             .tcp_rx_flow_cache = tcp_rx_flow_cache,
             .udp_rx_flow_cache = udp_rx_flow_cache,
+            .pending_events = pending_events,
         };
     }
 
@@ -519,6 +524,7 @@ pub const Engine = struct {
         prefaultSlice(std.mem.sliceAsBytes(state.rx_ring_storage));
         prefaultSlice(std.mem.sliceAsBytes(state.recv_ready_event_idx));
         prefaultSlice(std.mem.sliceAsBytes(state.send_ready_event_idx));
+        prefaultSlice(std.mem.sliceAsBytes(state.pending_events));
     }
 
     fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
@@ -564,13 +570,13 @@ pub const Engine = struct {
             .partial_rx = runtime_state.partial_rx,
             .tcp_rx_flow_cache = runtime_state.tcp_rx_flow_cache,
             .udp_rx_flow_cache = runtime_state.udp_rx_flow_cache,
-            .reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator),
+            .reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator, cfg.reassembly.ipv4_max_entries, cfg.reassembly.ipv4_timeout_ns),
             .rx_ring_storage = runtime_state.rx_ring_storage,
         };
         out.stats = .{};
         out.perf_probe = .{};
         out.events = .{
-            .pending_events = undefined,
+            .pending_events = runtime_state.pending_events,
             .pending_event_head = 0,
             .pending_event_count = 0,
             .recv_ready_event_idx = runtime_state.recv_ready_event_idx,
@@ -622,8 +628,11 @@ pub const Engine = struct {
         var routes = route_mod.RouteTable.init(allocator) catch return types.Error.NoMem;
         errdefer routes.deinit();
 
-        const arp_cache = arp_mod.ArpCache.init();
-        const ndp_cache = icmpv6_mod.NeighborCache.init();
+        var arp_cache = try arp_mod.ArpCache.init(allocator, cfg.tables.max_arp_entries);
+        errdefer arp_cache.deinit();
+        var ndp_cache = try icmpv6_mod.NeighborCache.init(allocator, cfg.tables.max_ndp_entries);
+        errdefer ndp_cache.deinit();
+
         var syn_cookie_key: [16]u8 = undefined;
         if (builtin.is_test) {
             @memcpy(&syn_cookie_key, "ZLinkSecretKey12");
@@ -638,6 +647,8 @@ pub const Engine = struct {
     /// Deinitialize protocol engine
     pub fn deinit(self: *Engine) void {
         self.rx.reassembly.deinit(&self.pool);
+        self.arp_cache.deinit();
+        self.ndp_cache.deinit();
         session_api.deinitEngine(self);
         deinitCachesAndPool(self);
     }

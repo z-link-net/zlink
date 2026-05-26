@@ -147,22 +147,29 @@ pub const NeighborEntry = struct {
 /// 邻居缓存
 /// Neighbor cache
 pub const NeighborCache = struct {
+    allocator: std.mem.Allocator,
+    capacity: u32,
     /// 条目数组
-    entries: [NEIGHBOR_CACHE_SIZE]NeighborEntry,
+    entries: []NeighborEntry,
     /// 条目数量
     count: u32,
 
-    /// 缓存大小
-    pub const NEIGHBOR_CACHE_SIZE: u32 = 256;
     /// 默认有效期(30秒)
     pub const DEFAULT_REACHABLE_TIME_NS: u64 = 30_000_000_000;
 
     /// 初始化邻居缓存
-    pub fn init() NeighborCache {
+    pub fn init(allocator: std.mem.Allocator, capacity: u32) core.Error!NeighborCache {
+        const entries = allocator.alloc(NeighborEntry, capacity) catch return core.Error.NoMem;
         return NeighborCache{
-            .entries = undefined,
+            .allocator = allocator,
+            .capacity = capacity,
+            .entries = entries,
             .count = 0,
         };
+    }
+
+    pub fn deinit(self: *NeighborCache) void {
+        self.allocator.free(self.entries);
     }
 
     /// 查找邻居
@@ -190,7 +197,7 @@ pub const NeighborCache = struct {
             }
         }
 
-        if (self.count < NEIGHBOR_CACHE_SIZE) {
+        if (self.count < self.capacity) {
             self.entries[self.count] = NeighborEntry{
                 .ip = ip,
                 .mac = mac,
@@ -469,8 +476,9 @@ pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr,
 
 test "icmpv6 neighbor cache" {
     const testing = std.testing;
-
-    var cache = NeighborCache.init();
+ 
+    var cache = try NeighborCache.init(testing.allocator, 256);
+    defer cache.deinit();
     try testing.expectEqual(@as(u32, 0), cache.count);
 
     const ip = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -592,8 +600,9 @@ test "icmpv6 router advert build and parse" {
 
 test "icmpv6 handleMsg processes router advert" {
     const testing = std.testing;
-
-    var cache = NeighborCache.init();
+ 
+    var cache = try NeighborCache.init(testing.allocator, 256);
+    defer cache.deinit();
 
     var data: [256]u8 = undefined;
     var buf = mem.Buffer{

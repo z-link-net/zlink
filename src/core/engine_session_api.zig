@@ -106,6 +106,7 @@ pub fn deinitEngine(self: anytype) void {
     self.allocator.free(self.rx.partial_rx);
     self.allocator.free(self.events.recv_ready_event_idx);
     self.allocator.free(self.events.send_ready_event_idx);
+    self.allocator.free(self.events.pending_events);
     deliver_mod.clearAllQueues(self.getPool(), self.rx.conn_rx_queues);
 
     deliver_mod.deinitAllQueues(self.rx.conn_rx_queues);
@@ -876,7 +877,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     }
 
     var ctx = event_q.EventQueueCtx{
-        .events = &self.events.pending_events,
+        .events = self.events.pending_events,
         .head = &self.events.pending_event_head,
         .count = &self.events.pending_event_count,
         .max_capacity = event_q.capacityFromConfig(self.cfg),

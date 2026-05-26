@@ -116,8 +116,8 @@ pub fn generateSynAck(
     packet_headroom: u16,
 ) ?*buffer_mod.PacketBuf {
     const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
-    const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key);
-    const slot = tcp_syn_cookie.SynCookie.getTimestampSlot(ctx.last_now_ns);
+    const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
+    const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
 
     var syn_ack = ctx.pool.alloc(0, 0) catch return null;
@@ -165,8 +165,8 @@ pub fn generateSynAckFast(
     if (packet_headroom < 54) return null;
 
     const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
-    const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key);
-    const slot = tcp_syn_cookie.SynCookie.getTimestampSlot(ctx.last_now_ns);
+    const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
+    const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
 
     const syn_ack = ctx.pool.allocFast(54) catch return null;
@@ -219,10 +219,12 @@ pub fn verifySynCookieAck(
     src_ip: u32,
     dst_ip: u32,
     syn_cookie_key: [16]u8,
+    slot_seconds: u64,
+    accepted_slots: u32,
     now_ns: u64,
 ) bool {
     const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
-    const cookie = tcp_syn_cookie.SynCookie.init(syn_cookie_key);
+    const cookie = tcp_syn_cookie.SynCookie.init(syn_cookie_key, slot_seconds, accepted_slots);
     return cookie.verify(tcp.ack_num, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, now_ns);
 }
 
@@ -1417,7 +1419,7 @@ pub fn handleTcpRx(
             var syn_cookie_ok = false;
             if (has_ack and family == .ipv4) {
                 const syn_cookie_t0 = probeNow(self.platform, debug_mode);
-                syn_cookie_ok = verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.last_now_ns);
+                syn_cookie_ok = verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }

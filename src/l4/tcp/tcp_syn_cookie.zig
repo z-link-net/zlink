@@ -3,19 +3,23 @@ const builtin = @import("builtin");
 
 /// 简易 SipHash 实现
 const SipHash = std.crypto.auth.siphash.SipHash128(1, 3);
-const SYN_COOKIE_SLOT_SECONDS: u64 = 64;
-const SYN_COOKIE_ACCEPTED_SLOTS: u32 = 2;
 
 pub const SynCookie = struct {
     secret_key: [16]u8,
+    slot_seconds: u64,
+    accepted_slots: u32,
 
-    pub fn init(key: [16]u8) SynCookie {
-        return .{ .secret_key = key };
+    pub fn init(key: [16]u8, slot_seconds: u64, accepted_slots: u32) SynCookie {
+        return .{
+            .secret_key = key,
+            .slot_seconds = slot_seconds,
+            .accepted_slots = accepted_slots,
+        };
     }
 
     /// 计算当前时间槽（例如每 64 秒一个槽）
-    pub fn getTimestampSlot(now_ns: u64) u32 {
-        return @intCast(now_ns / (SYN_COOKIE_SLOT_SECONDS * std.time.ns_per_s));
+    pub fn getTimestampSlot(self: *const SynCookie, now_ns: u64) u32 {
+        return @intCast(now_ns / (self.slot_seconds * std.time.ns_per_s));
     }
 
     /// 生成 SYN Cookie ISN
@@ -36,10 +40,10 @@ pub const SynCookie = struct {
     /// 当前仅接受当前时间槽和前一个时间槽，避免过宽的重放窗口。
     pub fn verify(self: *const SynCookie, ack_num: u32, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, now_ns: u64) bool {
         const isn = ack_num -% 1;
-        const current_slot = getTimestampSlot(now_ns);
+        const current_slot = self.getTimestampSlot(now_ns);
 
         var slot_offset: u32 = 0;
-        while (slot_offset < SYN_COOKIE_ACCEPTED_SLOTS) : (slot_offset += 1) {
+        while (slot_offset < self.accepted_slots) : (slot_offset += 1) {
             if (current_slot >= slot_offset and self.generate(src_ip, dst_ip, src_port, dst_port, current_slot - slot_offset) == isn) {
                 return true;
             }
@@ -51,7 +55,7 @@ pub const SynCookie = struct {
 
 test "syn cookie generate and verify" {
     const testing = std.testing;
-    const cookie = SynCookie.init([_]u8{0} ** 16);
+    const cookie = SynCookie.init([_]u8{0} ** 16, 64, 2);
 
     const now_ns = 100 * std.time.ns_per_s; // 100s
     const src_ip: u32 = 0xC0A80101;
@@ -59,7 +63,7 @@ test "syn cookie generate and verify" {
     const src_port: u16 = 12345;
     const dst_port: u16 = 80;
 
-    const slot = SynCookie.getTimestampSlot(now_ns);
+    const slot = cookie.getTimestampSlot(now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
 
     // 验证正确的 ACK

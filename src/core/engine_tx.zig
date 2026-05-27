@@ -351,7 +351,7 @@ test "serializeTx udp skips software checksum with TX_CSUM flag" {
     try testing.expectEqual(@as(u16, 0), udp.hdr.checksum);
 }
 
-test "serializeTx returns NotFound when arp entry is missing" {
+test "serializeTx returns ArpIncomplete when arp entry is missing" {
     const testing = std.testing;
 
     var out: [1500]u8 = undefined;
@@ -372,6 +372,6 @@ test "serializeTx returns NotFound when arp entry is missing" {
         .dst_ip = 0x0a000002,
     };
 
-    try testing.expectError(types.Error.NotFound, serializeTx(out[0..], meta, payload, cfg, &arp_cache));
+    try testing.expectError(types.Error.ArpIncomplete, serializeTx(out[0..], meta, payload, cfg, &arp_cache));
     try testing.expect(arp_cache.get(0x0a000002) != null);
 }

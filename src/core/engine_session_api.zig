@@ -914,10 +914,10 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 
     event_q.push(&ctx, ev) catch {
         self.stats.event_queue_dropped += 1;
-        return;
+        return types.Error.NoMem;
     };
 
-    const tail = (self.events.pending_event_head + self.events.pending_event_count -% 1) & (helpers.MAX_PENDING_EVENTS - 1);
+    const tail = (self.events.pending_event_head + self.events.pending_event_count -% 1) & pending_mask;
     if (ev.conn) |conn| {
         if (conn.slot < self.events.recv_ready_event_idx.len) {
             if (ev.typ == .recv_ready) {

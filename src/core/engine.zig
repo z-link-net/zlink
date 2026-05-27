@@ -1965,14 +1965,15 @@ pub const Engine = struct {
 
     /// 轮询一个事件
     /// Poll one event
+    /// 注意：使用动态版本以正确处理 pending_events 的实际运行时长度（而非编译期常量 MAX_PENDING_EVENTS）
     pub fn pollEvent(self: *Engine) ?Event {
-        return event_api.pollEvent(self, helpers.MAX_PENDING_EVENTS);
+        return event_api.pollEventDynamic(self);
     }
 
     /// 批量轮询事件
     /// Poll multiple events
     pub fn pollEvents(self: *Engine, out: []Event) usize {
-        return event_api.pollEvents(self, helpers.MAX_PENDING_EVENTS, out);
+        return event_api.pollEventsDynamic(self, out);
     }
 
     pub fn scheduleCustomDeadline(self: *Engine, deadline_ns: u64, value: u64) types.Error!void {

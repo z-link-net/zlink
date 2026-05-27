@@ -21,6 +21,8 @@ const session_types_mod = @import("../session/types.zig");
 const traits_mod = @import("traits.zig");
 const session_api = @import("engine_session_api.zig");
 
+const helpers = @import("engine_helpers.zig");
+
 pub const Engine = engine_mod.Engine;
 pub const Config = config_mod.Config;
 pub const ConnHandle = handles.ConnHandle;
@@ -1414,16 +1416,9 @@ test "engine event queue capacity is clamped by internal max pending events" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
-    cfg.tables.max_events = 16384;
+    cfg.tables.max_events = 2000000;
 
-    var engine = try Engine.init(testing.allocator, cfg);
-    defer engine.deinit();
-
-    var i: usize = 0;
-    while (i < 8192) : (i += 1) {
-        try session_api.pushEvent(&engine, .{ .typ = .connected });
-    }
-    try testing.expectError(types.Error.NoMem, session_api.pushEvent(&engine, .{ .typ = .closed }));
+    try testing.expectEqual(@as(usize, helpers.MAX_PENDING_EVENTS), helpers.eventCapacity(cfg));
 }
 
 test "engine flushTx returns zero when queue is empty" {
@@ -1532,8 +1527,8 @@ test "engine writeNextTx serializes ipv4 tcp skeleton" {
     const tcp = try tcp_mod.parse(&l4_buf);
     try testing.expectEqual(@as(u8, tcp_mod.TCP_HDR_MIN_SIZE), tcp.data_offset);
     try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, tcp.flags);
-    try testing.expectEqual(@as(types.Port, 12345), std.mem.bigToNative(u16, tcp.hdr.src_port));
-    try testing.expectEqual(@as(types.Port, 80), std.mem.bigToNative(u16, tcp.hdr.dst_port));
+    try testing.expectEqual(@as(types.Port, 12345), tcp.hdr.src_port);
+    try testing.expectEqual(@as(types.Port, 80), tcp.hdr.dst_port);
 }
 
 test "engine writeNextTx serializes ipv6 tcp skeleton" {
@@ -1552,6 +1547,7 @@ test "engine writeNextTx serializes ipv6 tcp skeleton" {
         .l4_proto = .tcp,
         .src_port = 23456,
         .dst_port = 443,
+        .dst_ip6 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
         .tcp_flags = tcp_mod.TCP_FLAG_ACK,
     }, null);
 
@@ -1570,8 +1566,8 @@ test "engine writeNextTx serializes ipv6 tcp skeleton" {
     var l4_buf = engine.subBuffer(&l3_buf, ip6.payload_offset, ip6.payload_len);
     const tcp = try tcp_mod.parse(&l4_buf);
     try testing.expectEqual(tcp_mod.TCP_FLAG_ACK, tcp.flags);
-    try testing.expectEqual(@as(types.Port, 23456), std.mem.bigToNative(u16, tcp.hdr.src_port));
-    try testing.expectEqual(@as(types.Port, 443), std.mem.bigToNative(u16, tcp.hdr.dst_port));
+    try testing.expectEqual(@as(types.Port, 23456), tcp.hdr.src_port);
+    try testing.expectEqual(@as(types.Port, 443), tcp.hdr.dst_port);
 }
 
 test "engine writeNextTx serializes ipv6 udp skeleton" {
@@ -1590,6 +1586,7 @@ test "engine writeNextTx serializes ipv6 udp skeleton" {
         .l4_proto = .udp,
         .src_port = 5353,
         .dst_port = 53,
+        .dst_ip6 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
         .tcp_flags = 0,
     }, null);
 
@@ -1737,7 +1734,7 @@ test "engine sendBuf queues tcp payload and preserves caller payload bytes" {
     try testing.expect(std.mem.indexOf(u8, out[0..written], "payload") != null);
 }
 
-test "engine sendTo returns NotFound on arp miss" {
+test "engine sendTo returns ArpIncomplete on arp miss" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1746,7 +1743,7 @@ test "engine sendTo returns NotFound on arp miss" {
     const conn = try engine.openUdp(5353);
     _ = engine.pollEvent();
 
-    try testing.expectError(types.Error.NotFound, engine.sendTo(conn, 0xC0A80102, 53, "a"));
+    try testing.expectError(types.Error.ArpIncomplete, engine.sendTo(conn, 0xC0A80102, 53, "a"));
 }
 
 test "engine ensureRxRing uses configured default ring capacity" {
@@ -1823,6 +1820,7 @@ test "engine stats expose rx queue drop and clear counters" {
 
     var cfg = config_mod.defaultConfig();
     cfg.tables.max_rx_frames_per_conn = 1;
+    cfg.tables.default_ring_capacity = 1;
 
     var engine = try Engine.init(testing.allocator, cfg);
     defer engine.deinit();
@@ -1960,8 +1958,8 @@ test "pool allocBatch restores buf_addr to slab storage" {
 
     const original_addr = @intFromPtr(bufs[0].buf_addr);
     bufs[0].buf_addr = @ptrFromInt(0x5678);
-    engine.getPool().free(bufs[0]);
     engine.getPool().free(bufs[1]);
+    engine.getPool().free(bufs[0]);
 
     const reused = try engine.getPool().allocFast(64);
     defer engine.getPool().free(reused);

@@ -811,11 +811,11 @@ pub const SessionTable = struct {
                         self.unbindTcpV6Exact(s);
                     }
                 } else {
-                    if (s.key.remote_port == 0) {
-                        self.ipv4_wildcard_conn_count -%= 1;
-                    } else {
+                    if (s.state == .listening or s.key.remote_port != 0) {
                         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
                         self.tcp.unbind(s, h1);
+                    } else {
+                        self.ipv4_wildcard_conn_count -%= 1;
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
@@ -846,7 +846,7 @@ pub const SessionTable = struct {
         if (session.key.local_ip == local_ip and session.key.remote_ip == remote_ip and session.key.remote_port == remote_port) {
             return;
         }
-        if (session.key.remote_port == 0) {
+        if (session.key.remote_port == 0 and session.state != .listening) {
             self.ipv4_wildcard_conn_count -%= 1;
         }
         session.key.local_ip = local_ip;
@@ -869,11 +869,11 @@ pub const SessionTable = struct {
                         self.unbindTcpV6Exact(s);
                     }
                 } else {
-                    if (s.key.remote_port == 0) {
-                        self.ipv4_wildcard_conn_count -%= 1;
-                    } else {
+                    if (s.state == .listening or s.key.remote_port != 0) {
                         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
                         self.tcp.unbind(s, h1);
+                    } else {
+                        self.ipv4_wildcard_conn_count -%= 1;
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);

@@ -537,7 +537,7 @@ test "perf: tcp rx ooo stress" {
     var server = try zlink.Engine.init(testing.allocator, cfg);
     defer server.deinit();
 
-    _ = try server.listen(8080);
+    // 直接构造已接受连接，避免在 perf harness 中因为未完成握手而触发 NotFound。
     const conn = try server.createAcceptedTcp(8080);
     try server.setTcpRecvNext(conn, 1000);
 

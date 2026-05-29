@@ -206,10 +206,9 @@ fn runTcpRxBenchmarkWithEngine(engine: *engine_mod.Engine) !f64 {
 
     std.debug.print("\n--- ZLink TCP RX Stress Test ({d} iterations, BATCH={d}) ---\n", .{ iterations, batch_size });
 
-    const listener = try engine.listen(8080);
-    _ = engine.pollEvent();
-    const conn = try engine.accept(listener);
-    _ = engine.pollEvent();
+    // 该基准只测量 TCP RX 处理路径，不依赖真实 listen->accept 握手。
+    // 直接创建已接受连接可避免 accept() 因没有 pending accept 而返回 NotFound。
+    const conn = try engine.createAcceptedTcp(8080);
     try engine.setTcpRecvNext(conn, 1000);
     drainTx(engine);
     drainEvents(engine);

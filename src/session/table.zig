@@ -63,6 +63,7 @@ pub const SessionTable = struct {
     next_conn_generation: u32 = 1,
     next_listener_generation: u32 = 1,
     next_ephemeral_port: u16 = 49152,
+    ipv4_wildcard_conn_count: u32 = 0,
 
     fn nextPow2AtLeast(value: u32, min_value: u32) u32 {
         const result = @max(value, min_value);
@@ -263,6 +264,7 @@ pub const SessionTable = struct {
             .udp_v6_exact = undefined,
             .udp_v6_wildcard = undefined,
             .sock_opts = undefined,
+            .ipv4_wildcard_conn_count = 0,
         };
 
         const tcp_slots = nextPow2AtLeast(cfg.tables.max_tcp_conn, 1);
@@ -466,6 +468,10 @@ pub const SessionTable = struct {
     }
 
     pub fn findTcpWildcardConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+        if (family == .ipv4 and self.ipv4_wildcard_conn_count == 0) {
+            self.recordLookupMiss();
+            return null;
+        }
         for (self.tcp.hot) |*session| {
             if (!session.in_use) continue;
             if (session.state == .listening) continue;
@@ -589,7 +595,10 @@ pub const SessionTable = struct {
     }
 
     pub fn getBySocket(self: *SessionTable, socket_id: types.SocketId) ?*TcpSessionEntry {
-        for (self.tcp.hot) |*s| {
+        const slot = self.getSlotBySocketId(socket_id);
+        if (slot == INVALID_IDX) return null;
+        if (slot < self.tcp.hot.len) {
+            const s = &self.tcp.hot[slot];
             if (s.in_use and s.socket_id == socket_id) return s;
         }
         return null;
@@ -677,6 +686,7 @@ pub const SessionTable = struct {
         const tcp_ctrl = &self.tcp.cold[idx];
         tcp_ctrl.snd_wnd = 65535;
         tcp_ctrl.rcv_wnd = 65535;
+        self.ipv4_wildcard_conn_count += 1;
         return s.connHandle();
     }
 
@@ -686,6 +696,7 @@ pub const SessionTable = struct {
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
             self.bindTcpV6Wildcard(s);
+            self.ipv4_wildcard_conn_count -%= 1;
         }
         return conn;
     }
@@ -800,8 +811,12 @@ pub const SessionTable = struct {
                         self.unbindTcpV6Exact(s);
                     }
                 } else {
-                    const h1 = self.tcp.hashKey(s.key, self.hash_seed);
-                    self.tcp.unbind(s, h1);
+                    if (s.key.remote_port == 0) {
+                        self.ipv4_wildcard_conn_count -%= 1;
+                    } else {
+                        const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+                        self.tcp.unbind(s, h1);
+                    }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
                 self.unindexSocketId(socket_id);
@@ -828,6 +843,12 @@ pub const SessionTable = struct {
 
     pub fn bindTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv4Addr, remote_ip: core.Ipv4Addr, remote_port: core.Port) void {
         if (session.addr_family == .ipv6) return;
+        if (session.key.local_ip == local_ip and session.key.remote_ip == remote_ip and session.key.remote_port == remote_port) {
+            return;
+        }
+        if (session.key.remote_port == 0) {
+            self.ipv4_wildcard_conn_count -%= 1;
+        }
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
         session.key.remote_port = remote_port;
@@ -848,8 +869,12 @@ pub const SessionTable = struct {
                         self.unbindTcpV6Exact(s);
                     }
                 } else {
-                    const h1 = self.tcp.hashKey(s.key, self.hash_seed);
-                    self.tcp.unbind(s, h1);
+                    if (s.key.remote_port == 0) {
+                        self.ipv4_wildcard_conn_count -%= 1;
+                    } else {
+                        const h1 = self.tcp.hashKey(s.key, self.hash_seed);
+                        self.tcp.unbind(s, h1);
+                    }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);
             }

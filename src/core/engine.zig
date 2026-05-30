@@ -185,146 +185,239 @@ const UdpRxFlowCacheEntry = struct {
     conn: ConnHandle = ConnHandle.invalid(),
 };
 
+const FLOW_CACHE_WAYS = 4;
+
+const TcpRxFlowCacheSet = struct {
+    entries: [FLOW_CACHE_WAYS]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** FLOW_CACHE_WAYS,
+};
+
 const TcpRxFlowCache = struct {
     allocator: std.mem.Allocator,
-    entries: []TcpRxFlowCacheEntry,
+    sets: []TcpRxFlowCacheSet,
     conn_to_index: []usize,
     invalid_index: usize,
+    mask: usize,
 
     pub fn init(allocator: std.mem.Allocator, entry_count: usize, handle_slots: usize) !TcpRxFlowCache {
-        const actual_entry_count = if (entry_count == 0) 1 else entry_count;
-        const entries = allocator.alloc(TcpRxFlowCacheEntry, actual_entry_count) catch return types.Error.NoMem;
-        errdefer allocator.free(entries);
-        @memset(entries, .{});
+        var set_count: usize = 1;
+        if (entry_count >= 4) {
+            set_count = entry_count / 4;
+            if ((set_count & (set_count - 1)) != 0) {
+                var p: usize = 1;
+                while (p < set_count) : (p <<= 1) {}
+                set_count = p;
+            }
+        }
+        const sets = allocator.alloc(TcpRxFlowCacheSet, set_count) catch return types.Error.NoMem;
+        errdefer allocator.free(sets);
+        for (sets) |*set| {
+            set.* = .{};
+        }
         const conn_to_index = allocator.alloc(usize, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_to_index);
-        @memset(conn_to_index, actual_entry_count);
+        const invalid_index = set_count * FLOW_CACHE_WAYS;
+        @memset(conn_to_index, invalid_index);
         return .{
             .allocator = allocator,
-            .entries = entries,
+            .sets = sets,
             .conn_to_index = conn_to_index,
-            .invalid_index = actual_entry_count,
+            .invalid_index = invalid_index,
+            .mask = set_count - 1,
         };
     }
 
     pub fn deinit(self: *TcpRxFlowCache) void {
-        self.allocator.free(self.entries);
+        self.allocator.free(self.sets);
         self.allocator.free(self.conn_to_index);
     }
 
     /// 计算流哈希（内联优化）
     /// Calculate flow hash (inline optimization)
-    inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, entries_len: usize) usize {
+    inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, mask: usize) usize {
         var h: usize = @as(usize, src_ip) *% 2654435761;
         h ^= @as(usize, dst_ip) *% 2246822519;
         h ^= @as(usize, src_port) *% 3266489917;
         h ^= @as(usize, dst_port) *% 668265263;
-        return h % entries_len;
+        return h & mask;
     }
 
     /// 查找流缓存条目
     /// Lookup flow cache entry
     pub fn lookup(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port) ?ConnHandle {
-        if (self.entries.len == 0) return null;
-        const idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.entries.len);
-        const entry = &self.entries[idx];
-        if (entry.src_ip == src_ip and entry.dst_ip == dst_ip and entry.src_port == src_port and entry.dst_port == dst_port) {
-            return entry.conn;
+        if (self.sets.len == 0) return null;
+        const set_idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.mask);
+        const set = &self.sets[set_idx];
+        inline for (0..FLOW_CACHE_WAYS) |way| {
+            const entry = &set.entries[way];
+            if (entry.src_ip == src_ip and entry.dst_ip == dst_ip and entry.src_port == src_port and entry.dst_port == dst_port) {
+                return entry.conn;
+            }
         }
         return null;
     }
 
     pub fn insert(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, conn: ConnHandle) void {
-        if (self.entries.len == 0) return;
-        const idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.entries.len);
-        // 清除旧的反向映射（如果存在）
-        if (self.entries[idx].conn.slot != ConnHandle.invalid().slot) {
-            const old_slot = self.entries[idx].conn.slot;
-            if (old_slot < self.conn_to_index.len) {
-                self.conn_to_index[old_slot] = self.invalid_index;
+        if (self.sets.len == 0) return;
+        const set_idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.mask);
+        const set = &self.sets[set_idx];
+
+        inline for (0..FLOW_CACHE_WAYS) |way| {
+            const entry = &set.entries[way];
+            if (entry.src_ip == src_ip and entry.dst_ip == dst_ip and entry.src_port == src_port and entry.dst_port == dst_port) {
+                entry.conn = conn;
+                if (conn.slot < self.conn_to_index.len) {
+                    self.conn_to_index[conn.slot] = set_idx * FLOW_CACHE_WAYS + way;
+                }
+                return;
             }
         }
-        self.entries[idx] = .{
+
+        var target_way: ?usize = null;
+        inline for (0..FLOW_CACHE_WAYS) |way| {
+            if (!set.entries[way].conn.isValid()) {
+                target_way = way;
+            }
+        }
+
+        const final_way = target_way orelse blk: {
+            const evict_way = (src_ip ^ dst_ip ^ src_port ^ dst_port) % FLOW_CACHE_WAYS;
+            const evicted_entry = &set.entries[evict_way];
+            if (evicted_entry.conn.slot < self.conn_to_index.len) {
+                self.conn_to_index[evicted_entry.conn.slot] = self.invalid_index;
+            }
+            break :blk evict_way;
+        };
+
+        const entry = &set.entries[final_way];
+        entry.* = .{
             .src_ip = src_ip,
             .dst_ip = dst_ip,
             .src_port = src_port,
             .dst_port = dst_port,
             .conn = conn,
         };
-        // 更新反向映射
         if (conn.slot < self.conn_to_index.len) {
-            self.conn_to_index[conn.slot] = idx;
+            self.conn_to_index[conn.slot] = set_idx * FLOW_CACHE_WAYS + final_way;
         }
     }
 
     /// 使指定连接的缓存条目失效（O(1) 时间复杂度）
     /// Invalidate cache entries for a given connection in O(1) time
     pub fn invalidate(self: *TcpRxFlowCache, conn: ConnHandle) void {
-        if (self.entries.len == 0) return;
+        if (self.sets.len == 0) return;
         if (conn.slot >= self.conn_to_index.len) return;
         const idx = self.conn_to_index[conn.slot];
-        if (idx < self.invalid_index and self.entries[idx].conn.slot == conn.slot) {
-            self.entries[idx] = .{};
-            self.conn_to_index[conn.slot] = self.invalid_index;
+        if (idx < self.invalid_index) {
+            const set_idx = idx / FLOW_CACHE_WAYS;
+            const way_idx = idx % FLOW_CACHE_WAYS;
+            const entry = &self.sets[set_idx].entries[way_idx];
+            if (entry.conn.slot == conn.slot) {
+                entry.* = .{};
+                self.conn_to_index[conn.slot] = self.invalid_index;
+            }
         }
     }
 };
 
+const UdpRxFlowCacheSet = struct {
+    entries: [FLOW_CACHE_WAYS]UdpRxFlowCacheEntry = [_]UdpRxFlowCacheEntry{.{}} ** FLOW_CACHE_WAYS,
+};
+
 const UdpRxFlowCache = struct {
     allocator: std.mem.Allocator,
-    entries: []UdpRxFlowCacheEntry,
+    sets: []UdpRxFlowCacheSet,
     conn_to_index: []usize,
     invalid_index: usize,
+    mask: usize,
 
     pub fn init(allocator: std.mem.Allocator, entry_count: usize, handle_slots: usize) !UdpRxFlowCache {
-        const actual_entry_count = if (entry_count == 0) 1 else entry_count;
-        const entries = allocator.alloc(UdpRxFlowCacheEntry, actual_entry_count) catch return types.Error.NoMem;
-        errdefer allocator.free(entries);
-        @memset(entries, .{});
+        var set_count: usize = 1;
+        if (entry_count >= 4) {
+            set_count = entry_count / 4;
+            if ((set_count & (set_count - 1)) != 0) {
+                var p: usize = 1;
+                while (p < set_count) : (p <<= 1) {}
+                set_count = p;
+            }
+        }
+        const sets = allocator.alloc(UdpRxFlowCacheSet, set_count) catch return types.Error.NoMem;
+        errdefer allocator.free(sets);
+        for (sets) |*set| {
+            set.* = .{};
+        }
         const conn_to_index = allocator.alloc(usize, handle_slots) catch return types.Error.NoMem;
         errdefer allocator.free(conn_to_index);
-        @memset(conn_to_index, actual_entry_count);
+        const invalid_index = set_count * FLOW_CACHE_WAYS;
+        @memset(conn_to_index, invalid_index);
         return .{
             .allocator = allocator,
-            .entries = entries,
+            .sets = sets,
             .conn_to_index = conn_to_index,
-            .invalid_index = actual_entry_count,
+            .invalid_index = invalid_index,
+            .mask = set_count - 1,
         };
     }
 
     pub fn deinit(self: *UdpRxFlowCache) void {
-        self.allocator.free(self.entries);
+        self.allocator.free(self.sets);
         self.allocator.free(self.conn_to_index);
     }
 
-    inline fn flowHash(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) usize {
+    inline fn flowHash(dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, mask: usize) usize {
         var h: usize = @as(usize, dst_ip) *% 2654435761;
         h ^= @as(usize, dst_port) *% 2246822519;
         h ^= @as(usize, src_ip) *% 3266489917;
         h ^= @as(usize, src_port) *% 668265263;
-        return h % self.entries.len;
+        return h & mask;
     }
 
     pub fn lookup(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) ?ConnHandle {
-        if (self.entries.len == 0) return null;
-        const idx = self.flowHash(dst_ip, dst_port, src_ip, src_port);
-        const entry = &self.entries[idx];
-        if (entry.dst_ip == dst_ip and entry.dst_port == dst_port and entry.src_ip == src_ip and entry.src_port == src_port) {
-            return entry.conn;
+        if (self.sets.len == 0) return null;
+        const set_idx = flowHash(dst_ip, dst_port, src_ip, src_port, self.mask);
+        const set = &self.sets[set_idx];
+        inline for (0..FLOW_CACHE_WAYS) |way| {
+            const entry = &set.entries[way];
+            if (entry.dst_ip == dst_ip and entry.dst_port == dst_port and entry.src_ip == src_ip and entry.src_port == src_port) {
+                return entry.conn;
+            }
         }
         return null;
     }
 
     pub fn insert(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, conn: ConnHandle) void {
-        if (self.entries.len == 0) return;
-        const idx = self.flowHash(dst_ip, dst_port, src_ip, src_port);
-        if (self.entries[idx].conn.slot != ConnHandle.invalid().slot) {
-            const old_slot = self.entries[idx].conn.slot;
-            if (old_slot < self.conn_to_index.len) {
-                self.conn_to_index[old_slot] = self.invalid_index;
+        if (self.sets.len == 0) return;
+        const set_idx = flowHash(dst_ip, dst_port, src_ip, src_port, self.mask);
+        const set = &self.sets[set_idx];
+
+        inline for (0..FLOW_CACHE_WAYS) |way| {
+            const entry = &set.entries[way];
+            if (entry.dst_ip == dst_ip and entry.dst_port == dst_port and entry.src_ip == src_ip and entry.src_port == src_port) {
+                entry.conn = conn;
+                if (conn.slot < self.conn_to_index.len) {
+                    self.conn_to_index[conn.slot] = set_idx * FLOW_CACHE_WAYS + way;
+                }
+                return;
             }
         }
-        self.entries[idx] = .{
+
+        var target_way: ?usize = null;
+        inline for (0..FLOW_CACHE_WAYS) |way| {
+            if (!set.entries[way].conn.isValid()) {
+                target_way = way;
+            }
+        }
+
+        const final_way = target_way orelse blk: {
+            const evict_way = (dst_ip ^ dst_port ^ src_ip ^ src_port) % FLOW_CACHE_WAYS;
+            const evicted_entry = &set.entries[evict_way];
+            if (evicted_entry.conn.slot < self.conn_to_index.len) {
+                self.conn_to_index[evicted_entry.conn.slot] = self.invalid_index;
+            }
+            break :blk evict_way;
+        };
+
+        const entry = &set.entries[final_way];
+        entry.* = .{
             .dst_ip = dst_ip,
             .dst_port = dst_port,
             .src_ip = src_ip,
@@ -332,17 +425,22 @@ const UdpRxFlowCache = struct {
             .conn = conn,
         };
         if (conn.slot < self.conn_to_index.len) {
-            self.conn_to_index[conn.slot] = idx;
+            self.conn_to_index[conn.slot] = set_idx * FLOW_CACHE_WAYS + final_way;
         }
     }
 
     pub fn invalidate(self: *UdpRxFlowCache, conn: ConnHandle) void {
-        if (self.entries.len == 0) return;
+        if (self.sets.len == 0) return;
         if (conn.slot >= self.conn_to_index.len) return;
         const idx = self.conn_to_index[conn.slot];
-        if (idx < self.invalid_index and self.entries[idx].conn.slot == conn.slot) {
-            self.entries[idx] = .{};
-            self.conn_to_index[conn.slot] = self.invalid_index;
+        if (idx < self.invalid_index) {
+            const set_idx = idx / FLOW_CACHE_WAYS;
+            const way_idx = idx % FLOW_CACHE_WAYS;
+            const entry = &self.sets[set_idx].entries[way_idx];
+            if (entry.conn.slot == conn.slot) {
+                entry.* = .{};
+                self.conn_to_index[conn.slot] = self.invalid_index;
+            }
         }
     }
 };
@@ -795,7 +893,7 @@ pub const Engine = struct {
 
                     if (proto == 6) { // TCP
                         const tcp_parse_t0 = self.probeNow(debug_mode);
-                        if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14))) |res| {
+                        if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14), self.sessions.hash_seed)) |res| {
                             self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
                             const dispatch_fast_t0 = self.probeNow(debug_mode);
                             metas[i] = res;
@@ -827,7 +925,7 @@ pub const Engine = struct {
                             }
                             self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_fast_path_ns, dispatch_fast_t0);
                             if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_fast_path_calls += 1;
-                        } else if (FastParser.parseTcpIpv4Generic(data, pkt.data_len)) |res| {
+                        } else if (FastParser.parseTcpIpv4Generic(data, pkt.data_len, self.sessions.hash_seed)) |res| {
                             self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
                             const dispatch_generic_t0 = self.probeNow(debug_mode);
                             metas[i] = res;
@@ -1008,7 +1106,7 @@ pub const Engine = struct {
             peer_mac: types.MacAddr,
         };
 
-        inline fn parseTcpIpv4Generic(data: [*]const u8, data_len: usize) ?TcpParseResult {
+        inline fn parseTcpIpv4Generic(data: [*]const u8, data_len: usize, seed: [16]u8) ?TcpParseResult {
             if (data_len < 54) return null;
             const eth_type = std.mem.readInt(u16, data[12..14], .big);
             if (eth_type != 0x0800) return null;
@@ -1041,19 +1139,19 @@ pub const Engine = struct {
                     .flags = tcp_flags,
                     .hlen = 20,
                     .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
-                    .flow_hash = @import("../session/types.zig").hashKey(.{
+                    .flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
                         .proto = .tcp,
                         .local_ip = dst_ip,
                         .local_port = std.mem.readInt(u16, data[tcp_off + 2 .. tcp_off + 4], .big),
                         .remote_ip = src_ip,
                         .remote_port = std.mem.readInt(u16, data[tcp_off .. tcp_off + 2], .big),
-                    }),
+                    }, seed),
                 },
             };
         }
 
         /// 使用 AVX-512 指令集的一键式报文解析
-        inline fn parseTcpIpv4AVX512(data: [*]const u8) ?TcpParseResult {
+        inline fn parseTcpIpv4AVX512(data: [*]const u8, seed: [16]u8) ?TcpParseResult {
 
             // 编译时/运行时检查 CPU 特性
             if (!builtin.cpu.arch.isX86() or !std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) return null;
@@ -1103,13 +1201,13 @@ pub const Engine = struct {
                     .flags = tcp_flags,
                     .hlen = 20,
                     .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
-                    .flow_hash = @import("../session/types.zig").hashKey(.{
+                    .flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
                         .proto = .tcp,
                         .local_ip = dst_ip,
                         .local_port = dst_port,
                         .remote_ip = src_ip,
                         .remote_port = src_port,
-                    }),
+                    }, seed),
                 },
             };
         }
@@ -1127,7 +1225,7 @@ pub const Engine = struct {
 
         // Stage 0: AVX-512 Hardware Fast Path (Optional)
         if (l2_buf.data_len >= 64) {
-            if (FastParser.parseTcpIpv4AVX512(data_ptr)) |res| {
+            if (FastParser.parseTcpIpv4AVX512(data_ptr, self.sessions.hash_seed)) |res| {
                 const l3_t0 = self.probeNow(debug_mode);
                 tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null, null, null) catch |err| {
                     self.pool.free(l2_buf);
@@ -1164,13 +1262,13 @@ pub const Engine = struct {
                             var peer_mac: types.MacAddr = undefined;
                             @memcpy(&peer_mac, data_ptr[6..12]);
 
-                            const flow_hash = @import("../session/types.zig").hashKey(.{
+                            const flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
                                 .proto = .tcp,
                                 .local_ip = dst_ip,
                                 .local_port = dst_port,
                                 .remote_ip = src_ip,
                                 .remote_port = src_port,
-                            });
+                            }, self.sessions.hash_seed);
 
                             const l3_t0 = self.probeNow(debug_mode);
                             const dispatch_generic_t0 = self.probeNow(debug_mode);

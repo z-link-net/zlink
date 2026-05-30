@@ -360,6 +360,33 @@ pub fn hashKey(key: PcbKey) u32 {
     return h;
 }
 
+pub inline fn hashKeyWithSeed(key: PcbKey, seed: [16]u8) u32 {
+    const family_bits: u64 = switch (key.family) {
+        .ipv4 => 0,
+        .ipv6 => 1,
+    };
+    const proto_bits: u64 = switch (key.proto) {
+        .tcp => 1,
+        .udp => 2,
+        .icmp => 3,
+        else => 0,
+    };
+    const lo: u64 = (@as(u64, key.local_ip) << 32) | key.remote_ip;
+    const hi: u64 = (@as(u64, key.local_port) << 48) | (@as(u64, key.remote_port) << 32) | (family_bits << 8) | proto_bits;
+    const s: u64 = @as(u64, seed[0]) | (@as(u64, seed[1]) << 8) |
+        (@as(u64, seed[2]) << 16) | (@as(u64, seed[3]) << 24) |
+        (@as(u64, seed[4]) << 32) | (@as(u64, seed[5]) << 40) |
+        (@as(u64, seed[6]) << 48) | (@as(u64, seed[7]) << 56);
+    var a = (lo ^ s) *% 0x517cc1b727220a95;
+    const b = (hi ^ s) *% 0x6c62272e07bb0142;
+    a ^= b;
+    a ^= a >> 31;
+    a *%= 0x9e3779b97f4a7c15;
+    a ^= a >> 27;
+    return @as(u32, @intCast(a & 0xFFFFFFFF));
+}
+
+
 /// 比较两个会话键是否相等
 /// Compare two session keys for equality
 pub fn keyEqual(a: PcbKey, b: PcbKey) bool {

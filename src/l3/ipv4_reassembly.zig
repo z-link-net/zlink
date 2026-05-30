@@ -31,17 +31,24 @@ pub const ReassemblyKey = struct {
     id: u16,
     proto: u8,
 
-    pub fn hash(self: ReassemblyKey) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&self.src));
-        h.update(std.mem.asBytes(&self.dst));
-        h.update(std.mem.asBytes(&self.id));
-        h.update(std.mem.asBytes(&self.proto));
-        return h.final();
-    }
-
     pub fn eql(self: ReassemblyKey, other: ReassemblyKey) bool {
         return self.src == other.src and self.dst == other.dst and self.id == other.id and self.proto == other.proto;
+    }
+};
+
+pub const ReassemblyHashContext = struct {
+    seed: u64,
+    pub fn hash(self: ReassemblyHashContext, key: ReassemblyKey) u64 {
+        var h = std.hash.Wyhash.init(self.seed);
+        h.update(std.mem.asBytes(&key.src));
+        h.update(std.mem.asBytes(&key.dst));
+        h.update(std.mem.asBytes(&key.id));
+        h.update(std.mem.asBytes(&key.proto));
+        return h.final();
+    }
+    pub fn eql(self: ReassemblyHashContext, a: ReassemblyKey, b: ReassemblyKey) bool {
+        _ = self;
+        return a.eql(b);
     }
 };
 
@@ -57,15 +64,17 @@ pub const ReassemblyDropReason = enum {
 /// IP reassembly manager
 pub const ReassemblyBuffer = struct {
     allocator: std.mem.Allocator,
-    entries: std.AutoHashMap(ReassemblyKey, *ReassemblyEntry),
+    entries: std.HashMap(ReassemblyKey, *ReassemblyEntry, ReassemblyHashContext, 80),
     max_entries: usize = 1024,
     timeout_ns: u64 = 30 * std.time.ns_per_s, // 30 seconds default
     dropped: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_entries: usize, timeout_ns: u64) ReassemblyBuffer {
+        var seed: u64 = 0;
+        _ = std.os.linux.getrandom(std.mem.asBytes(&seed).ptr, @sizeOf(u64), 0);
         return .{
             .allocator = allocator,
-            .entries = std.AutoHashMap(ReassemblyKey, *ReassemblyEntry).init(allocator),
+            .entries = std.HashMap(ReassemblyKey, *ReassemblyEntry, ReassemblyHashContext, 80).initContext(allocator, .{ .seed = seed }),
             .max_entries = max_entries,
             .timeout_ns = timeout_ns,
         };
@@ -165,7 +174,7 @@ pub const ReassemblyBuffer = struct {
             .overlap => {
                 self.noteDrop(.overlap);
                 pool.free(pkt);
-                self.dropEntry(key, entry, pool);
+                // DO NOT drop the entire entry to prevent DoS vector
                 return null;
             },
         }

@@ -37,6 +37,9 @@ pub const Stats = event.Stats;
 pub const Deadline = deadline.Deadline;
 pub const CongestionControl = traits.CongestionControl;
 
+pub const flow_ctrl = @import("core/flow_ctrl.zig");
+pub const FlowCtrlState = flow_ctrl.FlowCtrlState;
+
 /// ═══════════════════════════════════════════════════════════
 /// 配置边界 (STABLE)
 /// 配置相关 API 保持稳定
@@ -136,4 +139,8 @@ test "critical close event is preserved when queue is full" {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test {
+    @import("std").testing.refAllDecls(flow_ctrl);
 }

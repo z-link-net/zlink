@@ -11,6 +11,8 @@ pub const FlowCtrlState = struct {
     }
 };
 
+pub const default_state: FlowCtrlState = .{ .global_scale = 1.0 };
+
 test "scaleCtrl returns remaining capacity when scale is 1.0" {
     const ctrl = FlowCtrlState{ .global_scale = 1.0 };
     const result = ctrl.scaleCtrl(128, 30);

@@ -61,6 +61,7 @@ const route_mod = @import("../l3/route.zig");
 const arp_mod = @import("../l2/arp.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const ipv4_reassembly = @import("../l3/ipv4_reassembly.zig");
+const flow_ctrl_mod = @import("flow_ctrl.zig");
 
 // ─── 内部子模块（私有，不通过 lib.zig 暴露） ──────────────────────────────────
 const rx_impl = @import("engine_rx.zig");
@@ -526,6 +527,11 @@ pub const Engine = struct {
     last_now_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
     gc_udp_index: u32 = 0,
+    flow_ctrl: *const flow_ctrl_mod.FlowCtrlState = &flow_ctrl_mod.default_state,
+
+    pub fn setFlowCtrl(self: *Engine, ctrl: *const flow_ctrl_mod.FlowCtrlState) void {
+        self.flow_ctrl = ctrl;
+    }
 
     /// 预触内存页：强制内核在初始化时分配物理页，消除热路径中的 page fault
     /// 每 4096 字节（一页）读写一次，触发 page fault 提前发生
@@ -853,14 +859,12 @@ pub const Engine = struct {
         var l3_offs: [64]u8 = undefined;
 
         // 2a. 批量解析阶段 (Stage 2a: Batch Parse)
-        // 仅解析报文，提取 5 元组和 flow_hash，不进行会话查找
         for (frames[0..count], 0..) |pkt, i| {
             const data = pkt.buf_addr + pkt.data_off;
             if (pkt.data_len >= 34) {
                 var eth_type = std.mem.readInt(u16, data[12..14], .big);
                 var l3_off: usize = 14;
 
-                // VLAN 802.1Q support
                 if (eth_type == 0x8100) {
                     if (pkt.data_len >= 38) {
                         eth_type = std.mem.readInt(u16, data[16..18], .big);
@@ -868,11 +872,10 @@ pub const Engine = struct {
                     }
                 }
 
-                if (eth_type == 0x0800) { // IPv4
+                if (eth_type == 0x0800) {
                     const ip_data = data[l3_off..];
                     const proto = ip_data[9];
 
-                    // IPv4 校验和验证
                     if (!self.cfg.offload.rx_checksum or (pkt.ol_flags & buffer_mod.OL_RX_CSUM_OK) == 0) {
                         const saved_off = pkt.data_off;
                         pkt.data_off = @intCast(l3_off);
@@ -900,7 +903,7 @@ pub const Engine = struct {
                         }
                     }
 
-                    if (proto == 6) { // TCP
+                    if (proto == 6) {
                         const tcp_parse_t0 = self.probeNow(debug_mode);
                         if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14), self.sessions.hash_seed)) |res| {
                             self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
@@ -908,36 +911,14 @@ pub const Engine = struct {
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
-                            {
-                                const pf_hash = res.meta.flow_hash;
-                                if (pf_hash != 0) {
-                                    const pf_shard = self.sessions.tcp.getShard(pf_hash);
-                                    @prefetch(pf_shard, .{ .cache = .data, .rw = .read, .locality = 2 });
-                                    const pf_h1 = pf_hash & pf_shard.mask;
-                                    @prefetch(&pf_shard.buckets[pf_h1 & ~@as(u32, 3)], .{ .cache = .data, .rw = .read, .locality = 2 });
-                                    const pf_g1_idx = (pf_h1 / 8) % pf_shard.level1_groups.len;
-                                    @prefetch(&pf_shard.level1_groups[pf_g1_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
-                                }
-                            }
                         } else if (FastParser.parseTcpIpv4Generic(data, pkt.data_len, self.sessions.hash_seed)) |res| {
                             self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
                             metas[i] = res;
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
-                            {
-                                const pf_hash = res.meta.flow_hash;
-                                if (pf_hash != 0) {
-                                    const pf_shard = self.sessions.tcp.getShard(pf_hash);
-                                    @prefetch(pf_shard, .{ .cache = .data, .rw = .read, .locality = 2 });
-                                    const pf_h1 = pf_hash & pf_shard.mask;
-                                    @prefetch(&pf_shard.buckets[pf_h1 & ~@as(u32, 3)], .{ .cache = .data, .rw = .read, .locality = 2 });
-                                    const pf_g1_idx = (pf_h1 / 8) % pf_shard.level1_groups.len;
-                                    @prefetch(&pf_shard.level1_groups[pf_g1_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
-                                }
-                            }
                         }
-                    } else if (proto == 17) { // UDP
+                    } else if (proto == 17) {
                         const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
                         const dst_ip = std.mem.readInt(u32, ip_data[16..20], .big);
                         const src_port = std.mem.readInt(u16, ip_data[20..22], .big);
@@ -966,8 +947,26 @@ pub const Engine = struct {
             }
         }
 
+        // 2b. 会话表预取阶段 (Stage 2b: Hash Table Prefetch)
+        {
+            var pf_mask = valid_mask;
+            while (pf_mask != 0) {
+                const idx = @ctz(pf_mask);
+                pf_mask &= pf_mask - 1;
+                if (is_udp[idx]) continue;
+                const pf_hash = metas[idx].meta.flow_hash;
+                if (pf_hash != 0) {
+                    const pf_shard = self.sessions.tcp.getShard(pf_hash);
+                    @prefetch(pf_shard, .{ .cache = .data, .rw = .read, .locality = 2 });
+                    const pf_h1 = pf_hash & pf_shard.mask;
+                    @prefetch(&pf_shard.buckets[pf_h1 & ~@as(u32, 3)], .{ .cache = .data, .rw = .read, .locality = 2 });
+                    const pf_g1_idx = (pf_h1 / 8) % pf_shard.level1_groups.len;
+                    @prefetch(&pf_shard.level1_groups[pf_g1_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
+                }
+            }
+        }
+
         // 2c. 会话查找阶段 (Stage 2c: Session Lookup)
-        // 与原 Stage 2 查找逻辑一致：last_flow → flow_cache → hash table
         {
             var lk_mask = valid_mask;
             while (lk_mask != 0) {
@@ -1029,7 +1028,7 @@ pub const Engine = struct {
             }
         }
 
-        // 3. 批量会话查找与 TcpSession 预取阶段 (Stage 3: Session Lookup & Prefetch)
+        // 3. TcpSession 预取阶段 (Stage 3: Session Prefetch)
         var j: usize = 0;
         while (j < count) : (j += 1) {
             if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
@@ -1057,7 +1056,6 @@ pub const Engine = struct {
                 if (is_udp[j]) {
                     const data = pkt.buf_addr + pkt.data_off;
                     const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
-                    // 20 (IP) + 8 (UDP) = 28
                     const udp_payload_len = if (ip_total_len >= 28) ip_total_len - 28 else 0;
 
                     if (udp_ptrs[j]) |s| {
@@ -1099,14 +1097,11 @@ pub const Engine = struct {
                             .readable_bytes = udp_payload_len,
                         });
                     } else {
-                        // 未匹配到会话，由于是 UDP 且没有协议状态机逻辑，发送 ICMP Port Unreachable 并丢弃
                         if (self.cfg.offload.rx_checksum or true) {
                             const pkt_data = pkt.buf_addr + pkt.data_off;
                             const src_ip = std.mem.readInt(u32, pkt_data[l3_offs[j] + 12 .. l3_offs[j] + 16][0..4], .big);
                             const dst_ip = std.mem.readInt(u32, pkt_data[l3_offs[j] + 16 .. l3_offs[j] + 20][0..4], .big);
                             const src_mac = @as(*const [6]u8, @ptrCast(pkt_data + 6)).*;
-
-                            // 实际发送 ICMP 反馈
                             self.sendIcmpUnreachable(src_ip, dst_ip, src_mac, pkt);
                         }
                         self.pool.free(pkt);

@@ -837,7 +837,7 @@ fn processMatchedSession(
 
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
-            self.sessions.getTcpCtrl(session).rcv_wnd = queue_len;
+            self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len);
             noteDeliveredDataAck(self, session, l3_proto, false);
         }
 
@@ -899,7 +899,7 @@ fn processMatchedSession(
             outcome.free_buf = true;
         }
 
-        tcp_ctrl.rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
+        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn));
         noteDeliveredDataAck(self, session, l3_proto, false);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -970,7 +970,7 @@ fn processMatchedSession(
         // FIN consumes one sequence number; advance rcv_nxt before sending the ACK
         // so that ack_num == peer_seq + 1 (the next expected byte).
         self.sessions.getTcpCtrl(session).rcv_nxt +%= 1;
-        enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
+        enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
     }
 
     if (has_ack) {
@@ -1009,7 +1009,7 @@ fn processMatchedSession(
             self.cfg.tcp.ooo_mode,
         );
         outcome.free_buf = true;
-        self.sessions.getTcpCtrl(session).rcv_wnd = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
+        self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn));
         noteDeliveredDataAck(self, session, l3_proto, tcp.seq_num != expected_seq);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {

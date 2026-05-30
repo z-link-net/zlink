@@ -282,6 +282,13 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
     const conn = try self.sessions.connectTcpHandle(remote_ip, remote_port);
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
+    // Unbind the old wildcard local IP (0.0.0.0) key
+    const h_old = self.sessions.tcp.hashKey(session.key, self.sessions.hash_seed);
+    self.sessions.tcp.unbind(session, h_old);
+
+    // Bind with the correct interface IP
+    self.sessions.bindTcpConnTuple(session, self.cfg.iface.ip, remote_ip, remote_port);
+
     setPendingTx(self, send_impl.buildTcpSynMeta(
         .ipv4,
         session.key.local_port,
@@ -613,6 +620,9 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             self.sessions.getTcpCtrl(session).rcv_nxt,
             tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
         );
+        // FIN consumes one sequence number; advance snd_nxt so the client's
+        // ACK (ack_num == our_old_snd_nxt + 1) is accepted without RST.
+        self.sessions.getTcpCtrl(session).snd_nxt +%= 1;
 
         const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
         _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};

@@ -963,6 +963,9 @@ fn processMatchedSession(
     const fin_transition = advanceTcpStateOnFin(session, tcp);
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (fin_transition.send_ack or session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
+        // FIN consumes one sequence number; advance rcv_nxt before sending the ACK
+        // so that ack_num == peer_seq + 1 (the next expected byte).
+        self.sessions.getTcpCtrl(session).rcv_nxt +%= 1;
         enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
     }
 

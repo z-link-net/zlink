@@ -64,6 +64,7 @@ pub const SessionTable = struct {
     next_listener_generation: u32 = 1,
     next_ephemeral_port: u16 = 49152,
     ipv4_wildcard_conn_count: u32 = 0,
+    ipv4_wildcard_port_index: common.WayCache = undefined,
 
     fn nextPow2AtLeast(value: u32, min_value: u32) u32 {
         const result = @max(value, min_value);
@@ -105,7 +106,10 @@ pub const SessionTable = struct {
         var total_depth: u64 = 0;
         var non_empty: u64 = 0;
         var max_chain: u32 = 0;
-
+        if (@hasField(@TypeOf(table), "shards")) {
+            const s = table.bucketStatsAll();
+            return .{ .max_chain = s.max_chain, .avg_depth_x100 = s.avg_depth_x100 };
+        }
         for (table.buckets) |head_idx| {
             var depth: u32 = 0;
             var idx = head_idx;
@@ -297,6 +301,7 @@ pub const SessionTable = struct {
         self.tcp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(exact_entries * 2, 64))) catch return core.Error.NoMem;
         self.udp_v6_exact = udp_table_mod.UdpProtocolTableV6.init(allocator, table_size) catch return core.Error.NoMem;
         self.udp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(udp_slots * 2, 64))) catch return core.Error.NoMem;
+        self.ipv4_wildcard_port_index = common.WayCache.init(allocator, @max(1, nextPow2AtLeast(tcp_slots * 2, 64))) catch return core.Error.NoMem;
 
         self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
@@ -322,6 +327,7 @@ pub const SessionTable = struct {
         self.tcp_v6_wildcard.deinit();
         self.udp_v6_exact.deinit();
         self.udp_v6_wildcard.deinit();
+        self.ipv4_wildcard_port_index.deinit();
         self.allocator.free(self.listener_buckets);
         self.allocator.free(self.pending_tcp_buckets);
         self.allocator.free(self.socket_index);
@@ -346,7 +352,7 @@ pub const SessionTable = struct {
     pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (opt_hash) |h| {
-            if (self.tcp.findByHash(key, h & self.tcp.mask)) |s| {
+            if (self.tcp.findByHash(key, h)) |s| {
                 self.recordLookupHit();
                 return s;
             }
@@ -471,6 +477,16 @@ pub const SessionTable = struct {
         if (family == .ipv4 and self.ipv4_wildcard_conn_count == 0) {
             self.recordLookupMiss();
             return null;
+        }
+        if (family == .ipv4) {
+            const idx = self.ipv4_wildcard_port_index.get(local_port);
+            if (idx != common.INVALID_IDX) {
+                const s = &self.tcp.hot[idx];
+                if (s.in_use and s.state != .listening and s.key.remote_port == 0 and s.key.local_port == local_port) {
+                    self.recordLookupHit();
+                    return s;
+                }
+            }
         }
         for (self.tcp.hot) |*session| {
             if (!session.in_use) continue;
@@ -687,6 +703,7 @@ pub const SessionTable = struct {
         tcp_ctrl.snd_wnd = 65535;
         tcp_ctrl.rcv_wnd = 65535;
         self.ipv4_wildcard_conn_count += 1;
+        self.ipv4_wildcard_port_index.put(local_port, idx);
         return s.connHandle();
     }
 
@@ -697,6 +714,7 @@ pub const SessionTable = struct {
             s.key.family = .ipv6;
             self.bindTcpV6Wildcard(s);
             self.ipv4_wildcard_conn_count -%= 1;
+            self.ipv4_wildcard_port_index.remove(s.key.local_port);
         }
         return conn;
     }
@@ -782,8 +800,10 @@ pub const SessionTable = struct {
     }
 
     pub fn prefetchByHash(self: *const SessionTable, hash: u32) void {
-        const g1_idx = (hash / 16) % self.tcp.level1_groups.len;
-        @prefetch(&self.tcp.level1_groups[g1_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
+        const shard = self.tcp.getShard(hash);
+        const h1 = hash & shard.mask;
+        const g1_idx = (h1 / 8) % shard.level1_groups.len;
+        @prefetch(&shard.level1_groups[g1_idx], .{ .cache = .data, .rw = .read, .locality = 3 });
     }
 
     pub inline fn listenerHashKey(self: *const SessionTable, proto: core.Proto, addr: core.Ipv4Addr, port: core.Port) u32 {
@@ -792,7 +812,8 @@ pub const SessionTable = struct {
         h.update(std.mem.asBytes(&proto));
         h.update(std.mem.asBytes(&port));
         h.update(&self.hash_seed);
-        return @as(u32, @intCast(h.final() & self.tcp.mask));
+        const full_hash: u32 = @truncate(h.final());
+        return full_hash;
     }
 
     pub fn close(self: *SessionTable, socket_id: types.SocketId) void {
@@ -816,6 +837,7 @@ pub const SessionTable = struct {
                         self.tcp.unbind(s, h1);
                     } else {
                         self.ipv4_wildcard_conn_count -%= 1;
+                        self.ipv4_wildcard_port_index.remove(s.key.local_port);
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
@@ -848,6 +870,7 @@ pub const SessionTable = struct {
         }
         if (session.key.remote_port == 0 and session.state != .listening) {
             self.ipv4_wildcard_conn_count -%= 1;
+            self.ipv4_wildcard_port_index.remove(session.key.local_port);
         }
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
@@ -874,6 +897,7 @@ pub const SessionTable = struct {
                         self.tcp.unbind(s, h1);
                     } else {
                         self.ipv4_wildcard_conn_count -%= 1;
+                        self.ipv4_wildcard_port_index.remove(s.key.local_port);
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);

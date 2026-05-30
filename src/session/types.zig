@@ -237,6 +237,7 @@ pub const Stats = struct {
     pool_available_256: u32 = 0,
     tcp_flow_cache_hits: u64 = 0,
     tcp_flow_cache_misses: u64 = 0,
+    tcp_last_flow_hits: u64 = 0,
     udp_flow_cache_hits: u64 = 0,
     udp_flow_cache_misses: u64 = 0,
 };

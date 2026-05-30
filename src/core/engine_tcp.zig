@@ -176,39 +176,43 @@ pub fn generateSynAckFast(
     syn_ack.seq = 0;
     syn_ack.tx_time_ns = 0;
 
-    const frame = syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + 54];
+    // 在栈上构建完整 54B 帧，仅一次 memcpy 到 UMEM 缓冲区
+    // 减少对共享缓冲区内存的分散写入，提升缓存效率
+    var hdr: [54]u8 = undefined;
+    @memcpy(hdr[0..6], peer_mac[0..6]);
+    @memcpy(hdr[6..12], ctx.cfg.iface.mac[0..6]);
+    std.mem.writeInt(u16, hdr[12..14], ethernet.ETHER_TYPE_IPV4, .big);
 
-    @memcpy(frame[0..6], peer_mac[0..6]);
-    @memcpy(frame[6..12], ctx.cfg.iface.mac[0..6]);
-    std.mem.writeInt(u16, frame[12..14], ethernet.ETHER_TYPE_IPV4, .big);
-
-    frame[14] = 0x45;
-    frame[15] = 0;
-    std.mem.writeInt(u16, frame[16..18], 40, .big);
-    std.mem.writeInt(u16, frame[18..20], 0, .big);
-    std.mem.writeInt(u16, frame[20..22], 0, .big);
-    frame[22] = 64;
-    frame[23] = @intFromEnum(types.Proto.tcp);
-    std.mem.writeInt(u16, frame[24..26], 0, .big);
-    std.mem.writeInt(u32, frame[26..30], dst_ip, .big);
-    std.mem.writeInt(u32, frame[30..34], src_ip, .big);
-    const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14..34]);
-    std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+    hdr[14] = 0x45;
+    hdr[15] = 0;
+    std.mem.writeInt(u16, hdr[16..18], 40, .big);
+    std.mem.writeInt(u16, hdr[18..20], 0, .big);
+    std.mem.writeInt(u16, hdr[20..22], 0, .big);
+    hdr[22] = 64;
+    hdr[23] = @intFromEnum(types.Proto.tcp);
+    std.mem.writeInt(u16, hdr[24..26], 0, .big);
+    std.mem.writeInt(u32, hdr[26..30], dst_ip, .big);
+    std.mem.writeInt(u32, hdr[30..34], src_ip, .big);
+    const ip_checksum = ipv4_mod.computeChecksumBytes(hdr[14..34]);
+    std.mem.writeInt(u16, hdr[24..26], ip_checksum, .big);
 
     const tcp_off = 34;
-    std.mem.writeInt(u16, frame[tcp_off + 0 .. tcp_off + 2], dst_port, .big);
-    std.mem.writeInt(u16, frame[tcp_off + 2 .. tcp_off + 4], src_port, .big);
-    std.mem.writeInt(u32, frame[tcp_off + 4 .. tcp_off + 8], isn, .big);
-    std.mem.writeInt(u32, frame[tcp_off + 8 .. tcp_off + 12], tcp_ack, .big);
-    std.mem.writeInt(u16, frame[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK), .big);
-    std.mem.writeInt(u16, frame[tcp_off + 14 .. tcp_off + 16], ctx.cfg.tcp.default_ctrl_window, .big);
-    std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], 0, .big);
-    std.mem.writeInt(u16, frame[tcp_off + 18 .. tcp_off + 20], 0, .big);
+    std.mem.writeInt(u16, hdr[tcp_off + 0 .. tcp_off + 2], dst_port, .big);
+    std.mem.writeInt(u16, hdr[tcp_off + 2 .. tcp_off + 4], src_port, .big);
+    std.mem.writeInt(u32, hdr[tcp_off + 4 .. tcp_off + 8], isn, .big);
+    std.mem.writeInt(u32, hdr[tcp_off + 8 .. tcp_off + 12], tcp_ack, .big);
+    std.mem.writeInt(u16, hdr[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK), .big);
+    std.mem.writeInt(u16, hdr[tcp_off + 14 .. tcp_off + 16], ctx.cfg.tcp.default_ctrl_window, .big);
+    std.mem.writeInt(u16, hdr[tcp_off + 16 .. tcp_off + 18], 0, .big);
+    std.mem.writeInt(u16, hdr[tcp_off + 18 .. tcp_off + 20], 0, .big);
 
     if (!ctx.cfg.offload.tx_tcp_checksum) {
-        const tcp_checksum = tcp_mod.checksumIpv4(dst_ip, src_ip, 20, frame[tcp_off..54]);
-        std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
+        const tcp_checksum = tcp_mod.checksumIpv4(dst_ip, src_ip, 20, hdr[tcp_off..54]);
+        std.mem.writeInt(u16, hdr[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
     }
+
+    const frame = syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + 54];
+    @memcpy(frame, &hdr);
 
     return syn_ack;
 }

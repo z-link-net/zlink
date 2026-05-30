@@ -119,12 +119,18 @@ pub fn handleTcpParsed(
     var syn_rx_listener_lookup_ns: u64 = 0;
     var syn_rx_tx_meta_build_ns: u64 = 0;
 
-    const exact_match_t0 = if (probe_enabled) monotonicNowNs() else 0;
-    const exact_match = if (family == .ipv4)
-        ctx.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)
+    // 纯 SYN 包尚未建立任何连接，精确匹配必定失败，跳过以节省时间
+    const is_pure_syn = (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0;
+
+    const exact_match_t0 = if (probe_enabled and !is_pure_syn) monotonicNowNs() else 0;
+    const exact_match = if (!is_pure_syn)
+        if (family == .ipv4)
+            ctx.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)
+        else
+            ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family)
     else
-        ctx.sessions.findTcpConnByLocalPortFamily(tcp.hdr.dst_port, family);
-    if (probe_enabled and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
+        null;
+    if (probe_enabled and !is_pure_syn and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
         syn_rx_exact_match_ns = monotonicNowNs() - exact_match_t0;
     }
 

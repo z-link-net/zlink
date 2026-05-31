@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
+        .omit_frame_pointer = false,
     });
     zlink_mod.addOptions("build_options", options);
 

@@ -65,6 +65,7 @@ pub const SessionTable = struct {
     next_ephemeral_port: u16 = 49152,
     ipv4_wildcard_conn_count: u32 = 0,
     ipv4_wildcard_port_index: common.WayCache = undefined,
+    cached_wildcard_ipv4: ?*TcpSessionEntry = null,
 
     fn nextPow2AtLeast(value: u32, min_value: u32) u32 {
         const result = @max(value, min_value);
@@ -479,6 +480,12 @@ pub const SessionTable = struct {
             return null;
         }
         if (family == .ipv4) {
+            if (self.cached_wildcard_ipv4) |cached| {
+                if (cached.in_use and cached.state != .listening and cached.key.remote_port == 0 and cached.key.local_port == local_port) {
+                    self.recordLookupHit();
+                    return cached;
+                }
+            }
             const idx = self.ipv4_wildcard_port_index.get(local_port);
             if (idx != common.INVALID_IDX) {
                 const s = &self.tcp.hot[idx];
@@ -704,6 +711,9 @@ pub const SessionTable = struct {
         tcp_ctrl.rcv_wnd = 65535;
         self.ipv4_wildcard_conn_count += 1;
         self.ipv4_wildcard_port_index.put(local_port, idx);
+        if (self.ipv4_wildcard_conn_count == 1) {
+            self.cached_wildcard_ipv4 = s;
+        }
         return s.connHandle();
     }
 
@@ -715,6 +725,7 @@ pub const SessionTable = struct {
             self.bindTcpV6Wildcard(s);
             self.ipv4_wildcard_conn_count -%= 1;
             self.ipv4_wildcard_port_index.remove(s.key.local_port);
+            if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
         }
         return conn;
     }
@@ -838,6 +849,7 @@ pub const SessionTable = struct {
                     } else {
                         self.ipv4_wildcard_conn_count -%= 1;
                         self.ipv4_wildcard_port_index.remove(s.key.local_port);
+                        if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
@@ -871,6 +883,7 @@ pub const SessionTable = struct {
         if (session.key.remote_port == 0 and session.state != .listening) {
             self.ipv4_wildcard_conn_count -%= 1;
             self.ipv4_wildcard_port_index.remove(session.key.local_port);
+            if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
         }
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
@@ -898,6 +911,7 @@ pub const SessionTable = struct {
                     } else {
                         self.ipv4_wildcard_conn_count -%= 1;
                         self.ipv4_wildcard_port_index.remove(s.key.local_port);
+                        if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);

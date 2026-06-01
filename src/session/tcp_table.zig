@@ -71,7 +71,7 @@ pub const TcpSession = struct {
         peer_mac: [6]u8 = [_]u8{0} ** 6,
     };
     /// 最大等待接受连接数
-    pub const MAX_PENDING_ACCEPTS: u16 = 16384;
+    pub const MAX_PENDING_ACCEPTS: u16 = 256;
 
     /// 未确认的最小序列号（最老的未确认字节）
     snd_una: u32 = 0,

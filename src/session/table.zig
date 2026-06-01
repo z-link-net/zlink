@@ -1,3 +1,19 @@
+/// 会话表模块
+/// Session table module
+///
+/// 功能说明：
+/// - 统一的会话管理入口，整合 TCP/UDP 会话表
+/// - 提供五元组查找、监听器查找、通配符连接查找
+/// - 支持 IPv4/IPv6 双栈查找
+/// - PCB 索引和 Socket ID 索引
+///
+/// 关键数据结构：
+/// - SessionTable: 主会话表，包含 TCP/UDP 子表、监听器哈希表、套接字索引
+/// - 查找优先级：精确四元组 → 等待连接 → 通配符/监听器
+///
+/// 查找策略：
+/// - IPv4: 精确四元组查找 → 等待连接查找 → 通配符查找
+/// - IPv6: 精确四元组查找 → 零源地址匹配 → 通配符/监听器查找
 const std = @import("std");
 const core = @import("../core/types.zig");
 const traits = @import("../core/traits.zig");
@@ -29,44 +45,76 @@ pub const UdpTable = udp_table_mod.UdpTable;
 pub const Session = TcpSessionEntry;
 
 pub const SessionTable = struct {
+    /// 内存分配器
     allocator: std.mem.Allocator,
+    /// 平台抽象接口（时间、系统调用等）
     platform: traits.Platform,
+    /// 哈希种子
     hash_seed: [16]u8,
+    /// TCP 槽位数
     tcp_slot_count: u32,
+    /// UDP 槽位数
     udp_slot_count: u32,
 
+    /// TCP 会话表（热/冷数据分离）
     tcp: ProtocolTable(.tcp, TcpSessionEntry, TcpSession),
+    /// UDP 会话表（热/冷数据分离）
     udp: ProtocolTable(.udp, UdpSessionEntry, UdpSession),
 
+    /// 监听器哈希桶数组
     listener_buckets: []u32,
+    /// 监听器组相联缓存
     listener_groups: []SessionGroup,
+    /// 等待连接的 TCP 连接哈希桶（SYN_RCVD 尚未完成三次握手）
     pending_tcp_buckets: []u32,
+    /// Socket ID → 槽位索引数组（开放寻址）
     socket_index: []SocketIndexEntry,
+    /// PCB ID → TCP 槽位索引数组
     pcb_index: []u32,
 
+    /// IPv6 TCP 精确连接哈希表
     tcp_v6_exact: tcp_table_mod.TcpProtocolTableV6,
+    /// IPv6 TCP 监听器端口映射
     tcp_v6_listeners: common.PortMap,
+    /// IPv6 TCP 通配符端口映射
     tcp_v6_wildcard: common.PortMap,
+    /// IPv6 UDP 精确连接哈希表
     udp_v6_exact: udp_table_mod.UdpProtocolTableV6,
+    /// IPv6 UDP 通配符端口映射
     udp_v6_wildcard: common.PortMap,
 
+    /// socket 选项数组
     sock_opts: []types.SockOpt,
 
+    /// 查找统计开关
     lookup_stats_enabled: bool = true,
+    /// 查找命中次数
     lookup_hits: u64 = 0,
+    /// 查找未命中次数
     lookup_misses: u64 = 0,
+    /// 监听器查找命中次数
     listener_lookup_hits: u64 = 0,
+    /// 监听器查找未命中次数
     listener_lookup_misses: u64 = 0,
 
+    /// 下一个 Socket ID
     next_socket_id: u32 = 1,
+    /// 下一个 PCB ID
     next_pcb_id: u32 = 1,
+    /// 下一个连接代数（用于句柄验证）
     next_conn_generation: u32 = 1,
+    /// 下一个监听器代数（用于句柄验证）
     next_listener_generation: u32 = 1,
+    /// 下一个临时端口（用于主动连接本地端口分配）
     next_ephemeral_port: u16 = 49152,
+    /// IPv4 通配符连接计数
     ipv4_wildcard_conn_count: u32 = 0,
+    /// IPv4 通配符端口索引（8-way 组相联缓存）
     ipv4_wildcard_port_index: common.WayCache = undefined,
+    /// 缓存的 IPv4 通配符连接（优化单通配符场景）
     cached_wildcard_ipv4: ?*TcpSessionEntry = null,
 
+    /// 计算大于等于 min_value 的最小 2 的幂
     fn nextPow2AtLeast(value: u32, min_value: u32) u32 {
         const result = @max(value, min_value);
         if ((result & (result - 1)) == 0) return result;
@@ -75,10 +123,12 @@ pub const SessionTable = struct {
         return p;
     }
 
+    /// 获取 UDP 槽位基地址（TCP 槽位之后）
     pub fn udpSlotBase(self: *const SessionTable) u32 {
         return self.tcp_slot_count;
     }
 
+    /// 获取总句柄槽位数（TCP + UDP + 1）
     pub fn totalHandleSlots(self: *const SessionTable) usize {
         return @as(usize, self.tcp_slot_count + self.udp_slot_count + 1);
     }
@@ -205,6 +255,7 @@ pub const SessionTable = struct {
         self.udp_v6_wildcard.remove(session.key.local_port);
     }
 
+    /// 索引 Socket ID → 槽位映射（开放寻址法）
     pub fn indexSocketId(self: *SessionTable, id: u32, slot: u32) void {
         if (id == SOCKET_ID_INVALID) return;
         var pos = id & (self.socket_index.len - 1);
@@ -249,6 +300,7 @@ pub const SessionTable = struct {
         return INVALID_IDX;
     }
 
+    /// 使用平台接口初始化会话表
     pub fn initWithPlatform(allocator: std.mem.Allocator, cfg: anytype, platform: traits.Platform) core.Error!SessionTable {
         var self = SessionTable{
             .allocator = allocator,
@@ -316,10 +368,12 @@ pub const SessionTable = struct {
         return self;
     }
 
+    /// 初始化会话表（使用默认平台接口）
     pub fn init(allocator: std.mem.Allocator, cfg: anytype) core.Error!SessionTable {
         return initWithPlatform(allocator, cfg, traits.defaultPlatform());
     }
 
+    /// 释放会话表所有资源
     pub fn deinit(self: *SessionTable) void {
         self.tcp.deinit();
         self.udp.deinit();
@@ -337,6 +391,7 @@ pub const SessionTable = struct {
         self.allocator.free(self.listener_groups);
     }
 
+    /// 获取 TCP 会话控制块（冷数据）
     pub fn getTcpCtrl(self: *SessionTable, session: *TcpSessionEntry) *TcpSession {
         return &self.tcp.cold[session.slot_index - 1];
     }

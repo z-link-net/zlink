@@ -68,6 +68,9 @@ inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) vo
     }
 }
 
+/// 克隆负载到稳定缓冲区（非零拷贝路径使用）
+/// 将数据包负载从可能被回收的缓冲区复制到由 pool 分配的稳定内存中，
+/// 确保交付队列中的数据在原始缓冲区释放后仍然有效。
 fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
     const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
     const stable = try pool.alloc(0, pkt.data_len);
@@ -218,6 +221,8 @@ pub fn generateSynAckFast(
 }
 
 /// 验证 SYN Cookie ACK
+/// 使用 SYN Cookie 验证传入的 ACK 是否是对之前发出的 SYN-ACK 的合法响应。
+/// 通过 Cookie 携带的加密信息确认对端确实收到了 SYN-ACK 并正确回应。
 pub fn verifySynCookieAck(
     tcp: tcp_mod.TcpView,
     src_ip: u32,
@@ -539,40 +544,55 @@ pub fn advanceTcpStateOnFin(
     return transition;
 }
 
+/// 主动打开（Active Open）：将 TCP 状态从 CLOSED 迁移到 SYN_SENT
+/// 由 connect() 调用，触发三次握手的开始
 pub fn beginActiveOpen(session: *session_table_mod.Session) tcp_state_mod.StateTransition {
     const transition = tcp_state_mod.transition(session.tcp_state, .{ .active_open = true });
     session.tcp_state = transition.new_state;
     return transition;
 }
 
+/// 发起本地关闭：根据当前状态执行关闭状态迁移
+/// 由 close() 调用，决定是否需要发送 FIN 等后续动作
 pub fn beginLocalClose(state: session_types.TcpState) tcp_state_mod.StateTransition {
     return tcp_state_mod.transition(state, .{ .close_requested = true });
 }
 
+/// 使用 SYN Cookie 接受连接：SYN_RECEIVED → ESTABLISHED
+/// 收到有效的 Cookie ACK 后调用，完成三次握手的状态迁移
 pub fn acceptWithSynCookie(session: *session_table_mod.Session) tcp_state_mod.StateTransition {
     const transition = tcp_state_mod.transition(.syn_received, .{ .flags = tcp_mod.TCP_FLAG_ACK });
     session.tcp_state = transition.new_state;
     return transition;
 }
 
+/// 处理 SYN_RECEIVED 状态下的 ACK 包：SYN_RECEIVED → ESTABLISHED
+/// 收到三次握手中的第三次握手 ACK 后调用
 pub fn handleSynReceivedAck(session: *session_table_mod.Session, tcp: tcp_mod.TcpView) tcp_state_mod.StateTransition {
     const transition = tcp_state_mod.transition(.syn_received, .{ .flags = tcp.flags });
     session.tcp_state = transition.new_state;
     return transition;
 }
 
+/// 处理 SYN_SENT 状态下的 SYN-ACK 包：SYN_SENT → ESTABLISHED
+/// 主动打开方收到对端的 SYN-ACK 后调用，完成三次握手
 pub fn handleSynSentSynAck(session: *session_table_mod.Session, _: tcp_mod.TcpView) tcp_state_mod.StateTransition {
     const transition = tcp_state_mod.transition(.syn_sent, .{ .flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK });
     session.tcp_state = transition.new_state;
     return transition;
 }
 
+/// 处理 FIN_WAIT_1/FIN_WAIT_2/CLOSING/LAST_ACK 状态下的 FIN/ACK 包
+/// 推进被动关闭方的状态机迁移
 pub fn handleFinWaitAck(session: *session_table_mod.Session, tcp: tcp_mod.TcpView) tcp_state_mod.StateTransition {
     const transition = tcp_state_mod.transition(session.tcp_state, .{ .flags = tcp.flags });
     session.tcp_state = transition.new_state;
     return transition;
 }
 
+/// 入队 TCP 控制包到 TX Ring
+/// 构造并发送 TCP 控制包（如纯 ACK、RST、FIN），不包含应用层负载。
+/// 使用 self: anytype 避免与 engine.zig 的循环依赖。
 pub fn enqueueTcpControlPacket(
     self: anytype,
     l3_proto: EventL3Proto,
@@ -638,6 +658,13 @@ inline fn probeAdd(platform: traits.Platform, debug_mode: bool, bucket: *u64, st
     }
 }
 
+/// 统一 TCP 连接查找（带性能探针）
+/// 按优先级依次尝试：
+/// 1. 精确四元组匹配（tuple）
+/// 2. Pending 连接匹配
+/// 3. 通配符连接匹配（仅本地端口）
+/// IPv6 路径额外尝试 IPv6 四元组匹配。
+/// 所有查找分支均记录耗时与调用次数（调试模式下）。
 fn findTcpConnForPacketUnifiedWithProbe(
     self: anytype,
     local_ip: u32,
@@ -711,9 +738,13 @@ fn queueReadableBytes(self: anytype, conn: session_types.ConnHandle) u32 {
     return total;
 }
 
+/// TCP 会话接收处理结果
 const SessionRxOutcome = struct {
+    /// 是否需要释放原始数据包缓冲区
     free_buf: bool = true,
+    /// 本次已交付的数据字节数
     delivered: u32 = 0,
+    /// 触发的事件类型（如果有）
     event_type: ?EventType = null,
 };
 
@@ -759,6 +790,14 @@ inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_ta
     return tcp.ack_num == tcp_ctrl.snd_una and tcp.seq_num == tcp_ctrl.rcv_nxt;
 }
 
+/// 处理已匹配会话的 TCP 数据包
+/// 这是 TCP 接收路径的核心处理函数，在会话已找到后执行：
+/// - 快速路径检查（ACK-only hot path / Data-only hot path）
+/// - PAWS 时间戳检查
+/// - TCP 状态机推进（SYN_SENT/SYN_RECEIVED/FIN_WAIT_1/LAST_ACK 等）
+/// - 数据交付（零拷贝或克隆路径）
+/// - OOO 数据插入与交付
+/// - ACK 处理（窗口更新、RTT 计算、快速重传）
 fn processMatchedSession(
     self: anytype,
     session: *session_table_mod.Session,
@@ -1022,18 +1061,46 @@ fn processMatchedSession(
     return outcome;
 }
 
+/// TCP 快速解析元数据
+/// 由 Engine 快速解析器（零拷贝路径）预解析的 TCP 字段，
+/// 避免 handleTcpRx 中重复解析 TCP 头部，提升接收吞吐。
 pub const TcpParsedMeta = struct {
+    /// 源端口
     src_port: u16,
+    /// 目标端口
     dst_port: u16,
+    /// TCP 序列号
     seq_num: u32,
+    /// TCP 确认号
     ack_num: u32,
+    /// 接收窗口大小
     window: u16,
+    /// TCP 标志位（SYN/ACK/FIN/RST 等）
     flags: u8,
+    /// TCP 头部长度（字节）
     hlen: u8,
+    /// 负载长度
     payload_len: u16,
+    /// 流哈希值（用于连接查找加速）
     flow_hash: u32,
 };
 
+/// 处理 TCP 接收路径的主入口
+/// 整合快速路径（flow cache、快速路径掩码检查）和慢速路径（协议解析分类、状态机推进）。
+/// 处理逻辑包括：
+/// 1. 如果有 meta 则使用快速解析元数据避免重复解析
+/// 2. 尝试快速路径：flow cache 查找 → 快速路径处理（ACK-only / Data-only hot path）
+/// 3. 回退到完整路径：协议分类 → 会话匹配 → 状态机推进 → 数据交付
+///
+/// 参数：
+/// - self: Engine 实例（anytype 避免循环依赖）
+/// - l3_proto: L3 协议类型
+/// - src_ip/dst_ip: 源目 IPv4 地址
+/// - peer_mac: 对端 MAC 地址
+/// - buf: 数据包缓冲区
+/// - meta: 可选快速解析元数据（由 Engine 预解析器提供）
+/// - provided_session: 可选的预查找会话（由上层提供）
+/// - src_ip6/dst_ip6: 可选的 IPv6 地址（仅 IPv6 路径使用）
 pub fn handleTcpRx(
     self: anytype,
     l3_proto: EventL3Proto,

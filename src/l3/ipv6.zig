@@ -66,21 +66,35 @@ pub const Ipv6Hdr = struct {
 /// IPv6解析结果
 /// IPv6 parse result
 pub const Ipv6View = struct {
+    /// IPv6 头
     hdr: Ipv6Hdr,
+    /// 负载偏移量
     payload_offset: u16,
+    /// 负载长度
     payload_len: u16,
 };
 
+/// IPv6 分片扩展头结构
 pub const Ipv6FragHdr = struct {
+    /// 下一个头类型
     next_header: u8,
+    /// 保留字节
     reserved: u8,
+    /// 分片偏移量（8 字节单位）
     frag_offset: u16,
+    /// 是否还有更多分片
     more: bool,
+    /// 分片标识符
     id: u32,
 };
 
+/// IPv6 分片扩展头长度（8 字节）
 pub const IPV6_FRAG_HDR_SIZE: u16 = 8;
 
+/// 解析 IPv6 分片扩展头
+/// 参数 data: 包数据
+/// 参数 offset: 分片扩展头偏移量
+/// 返回: 解析后的分片头结构
 pub fn parseFragHdr(data: []const u8, offset: u16) core.Error!Ipv6FragHdr {
     if (offset + IPV6_FRAG_HDR_SIZE > data.len) return core.Error.Invalid;
 
@@ -95,15 +109,22 @@ pub fn parseFragHdr(data: []const u8, offset: u16) core.Error!Ipv6FragHdr {
     };
 }
 
+/// 判断下一个头是否为分片扩展头
+/// 参数 next_header: 下一个头类型
+/// 返回: 是否为分片扩展头
 pub fn isFragmented(next_header: u8) bool {
     return next_header == IPV6_NEXT_FRAGMENT;
 }
 
+/// 扩展头解析结果
 pub const ExtHdrResult = struct {
+    /// 最终的上层协议号
     final_next: u8,
+    /// 负载偏移量（跳过所有扩展头后的位置）
     payload_offset: u16,
 };
 
+/// 扩展头最大遍历深度（防止恶意深度嵌套）
 pub const IPV6_MAX_EXT_HOPS: u8 = 8;
 
 /// 获取IPv6版本
@@ -164,6 +185,12 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
     };
 }
 
+/// 解析 IPv6 扩展头链
+/// 遍历并跳过所有已知的扩展头，返回最终上层协议和负载偏移
+/// 参数 data: 包数据
+/// 参数 base_offset: 起始偏移（通常为 IPv6 头长度 40）
+/// 参数 first_next: 第一个扩展头类型
+/// 返回: 扩展头解析结果
 pub fn parseExtHeaders(data: []const u8, base_offset: u16, first_next: u8) core.Error!ExtHdrResult {
     var next_hdr = first_next;
     var offset: u16 = base_offset;

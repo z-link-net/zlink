@@ -1,3 +1,16 @@
+/// ZLink 模糊测试（Fuzz Testing）
+///
+/// 使用 libFuzzer 进行模糊测试，通过随机变异的网络报文
+/// 和 API 调用序列来发现引擎中的崩溃、断言失败或内存错误。
+///
+/// 包含：
+/// - LLVMFuzzerInitialize: libFuzzer 初始化回调
+/// - LLVMFuzzerTestOneInput: 核心 fuzz 循环，处理随机输入
+/// - fuzzOneSequence: 解析输入序列，驱动引擎处理
+/// - driveApiMutation: 执行随机 API 调用（pollEvent、send、abort 等）
+/// - ingestOne: 将随机数据注入引擎
+///
+/// 同时也包含一个冒烟测试（fuzz smoke）用于快速验证。
 const std = @import("std");
 const zlink = @import("zlink");
 
@@ -122,6 +135,7 @@ export fn LLVMFuzzerTestOneInput(data: [*]const u8, size: usize) c_int {
     return 0;
 }
 
+// 冒烟测试：使用预定义的语料库样本验证 fuzz 流程可正常执行
 test "fuzz smoke: multi-packet and api sequence" {
     var engine: zlink.Engine = undefined;
     try initFuzzEngine(std.heap.page_allocator, &engine);

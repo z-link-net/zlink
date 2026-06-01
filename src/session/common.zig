@@ -1,11 +1,31 @@
+/// 会话表公共模块
+/// Session table common module
+///
+/// 功能说明：
+/// - 定义会话表的核心通用数据结构和常量
+/// - 提供泛型 ProtocolTable 实现，支持 TCP/UDP 协议表的热/冷数据分离
+/// - 实现 PortMap（端口→槽位映射）和 WayCache（多路组相联端口缓存）
+/// - 实现两级哈希索引（Level-1/Level-2 Group）加速查找
+///
+/// 关键数据结构：
+/// - ProtocolTable: 泛型协议表，支持热/冷数据分离存储
+/// - Shard: 哈希表分片，通过分片减少缓存争用
+/// - SessionGroup: 8路组相联的快速查找组
+/// - PortMap: 端口到槽位的直接映射
+/// - WayCache: 多端口共享场景下的端口缓存
 const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
 
+/// 默认哈希表大小
 pub const TABLE_SIZE = 131072;
+/// 最大会话数
 pub const MAX_SESSIONS = 65536;
+/// 无效索引标记
 pub const INVALID_IDX = 0xFFFFFFFF;
+/// 墓碑标记（用于开放寻址哈希表删除）
 pub const TOMBSTONE_IDX = 0xFFFFFFFE;
+/// 无效套接字 ID
 pub const SOCKET_ID_INVALID: u32 = 0;
 
 /// 端口→槽位单映射（非链表，用于监听器/通配符）
@@ -14,24 +34,29 @@ pub const PortMap = struct {
     buckets: []u32,
     mask: u32,
 
+    /// 初始化端口映射
     pub fn init(allocator: std.mem.Allocator, size: u32) !PortMap {
         const buckets = try allocator.alloc(u32, size);
         @memset(buckets, INVALID_IDX);
         return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
     }
 
+    /// 释放端口映射资源
     pub fn deinit(self: *PortMap) void {
         self.allocator.free(self.buckets);
     }
 
+    /// 插入端口→槽位映射
     pub fn put(self: *PortMap, port: core.Port, slot: u32) void {
         self.buckets[@as(u32, port) & self.mask] = slot;
     }
 
+    /// 移除端口映射
     pub fn remove(self: *PortMap, port: core.Port) void {
         self.buckets[@as(u32, port) & self.mask] = INVALID_IDX;
     }
 
+    /// 根据端口查找映射的槽位
     pub fn get(self: *const PortMap, port: core.Port) u32 {
         return self.buckets[@as(u32, port) & self.mask];
     }
@@ -41,17 +66,21 @@ pub const PortMap = struct {
 /// 相比 4-way，8-way 进一步减少单端口多连接场景下的缓存颠簸
 pub const WAY_COUNT: u32 = 8;
 
+/// 8-way 组相联端口缓存条目
 const WayEntry = struct {
     port: core.Port = 0,
     slot: u32 = INVALID_IDX,
 };
 
+/// 8-way 组相联端口缓存，用于多连接共享端口场景（如通配符连接）
+/// 相比 4-way，8-way 进一步减少单端口多连接场景下的缓存颠簸
 pub const WayCache = struct {
     allocator: std.mem.Allocator,
     entries: []WayEntry,
     next_way: []u8,
     mask: u32,
 
+    /// 初始化多路缓存
     pub fn init(allocator: std.mem.Allocator, size: u32) !WayCache {
         const entries = try allocator.alloc(WayEntry, size * WAY_COUNT);
         @memset(entries, .{ .port = 0, .slot = INVALID_IDX });
@@ -60,11 +89,13 @@ pub const WayCache = struct {
         return .{ .allocator = allocator, .entries = entries, .next_way = nw, .mask = size - 1 };
     }
 
+    /// 释放多路缓存资源
     pub fn deinit(self: *WayCache) void {
         self.allocator.free(self.entries);
         self.allocator.free(self.next_way);
     }
 
+    /// 插入端口→槽位映射（8-way 组相联替换策略）
     pub fn put(self: *WayCache, port: core.Port, slot: u32) void {
         const base = @as(u32, port) & self.mask;
         const bucket = base * WAY_COUNT;
@@ -80,6 +111,7 @@ pub const WayCache = struct {
         self.next_way[base] = @as(u8, @intCast((nw + 1) % WAY_COUNT));
     }
 
+    /// 根据端口查找槽位
     pub fn get(self: *const WayCache, port: core.Port) u32 {
         const base = @as(u32, port) & self.mask;
         const bucket = base * WAY_COUNT;
@@ -92,6 +124,7 @@ pub const WayCache = struct {
         return INVALID_IDX;
     }
 
+    /// 移除端口映射
     pub fn remove(self: *WayCache, port: core.Port) void {
         const base = @as(u32, port) & self.mask;
         const bucket = base * WAY_COUNT;
@@ -104,26 +137,43 @@ pub const WayCache = struct {
     }
 };
 
+/// 套接字索引条目：SocketId → 槽位映射
 pub const SocketIndexEntry = struct {
     id: u32 = SOCKET_ID_INVALID,
     slot: u32 = INVALID_IDX,
 };
 
+/// 会话状态枚举（引擎内部使用）
 pub const SessionState = enum(u8) {
+    /// 关闭/未使用
     closed = 0,
+    /// 监听中
     listening = 1,
+    /// SYN 已发送
     syn_sent = 2,
+    /// SYN 已接收
     syn_received = 3,
+    /// 已建立连接
     established = 4,
+    /// 主动关闭等待 FIN
     fin_wait_1 = 5,
+    /// 主动关闭 FIN_WAIT_2
     fin_wait_2 = 6,
+    /// 正在关闭
     closing = 7,
+    /// 等待 2MSL
     time_wait = 8,
+    /// 被动关闭等待
     close_wait = 9,
+    /// 最后确认等待
     last_ack = 10,
+    /// UDP 活跃
     udp_active = 11,
 };
 
+/// 8路组相联的会话组（用于两级哈希索引的快速查找）
+/// control 数组存储每个槽位的 h2 哈希值（0x80 表示空）
+/// slots 数组存储每个槽位对应的会话索引
 pub const SessionGroup = struct {
     control: [8]u8 align(64),
     slots: [8]u32,
@@ -137,24 +187,41 @@ pub const TABLE_SHARD_COUNT: u32 = 4;
 pub const TABLE_SHARD_BITS: u32 = 2;
 pub const TABLE_SHARD_SHIFT: u5 = 30;
 
+/// 哈希表分片
 pub const Shard = struct {
+    /// 主哈希桶数组
     buckets: []u32,
+    /// 一级组相联缓存
     level1_groups: []SessionGroup,
+    /// 二级组相联缓存
     level2_groups: []SessionGroup,
+    /// 分片内掩码
     mask: u32,
 };
 
+/// 热/冷数据分离的泛型协议表
+/// Proto 为协议类型（TCP/UDP）
+/// THot 为热数据（经常访问），TCold 为冷数据（不常访问）
+/// 热数据：每个数据包处理都需要访问的字段（序列号、窗口、状态等）
+/// 冷数据：仅在连接建立/关闭时访问的字段（初始参数、选项等）
 pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime TCold: type) type {
     return struct {
         const Self = @This();
 
+        /// 内存分配器
         allocator: std.mem.Allocator,
-        hot: []THot,
-        cold: []TCold,
+        /// 热数据数组
+        hot: []THot align(64),
+        /// 冷数据数组
+        cold: []TCold align(64),
+        /// 分片数组
         shards: []Shard,
+        /// 空闲链表的头指针
         free_head: u32,
+        /// 当前已分配的会话数量
         count: u32 = 0,
 
+        /// 初始化协议表
         pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !Self {
             const hot = try allocator.alloc(THot, max_sessions);
             for (hot, 0..) |*h, i| {
@@ -200,6 +267,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             };
         }
 
+        /// 释放协议表资源
         pub fn deinit(self: *Self) void {
             for (self.shards) |*shard| {
                 self.allocator.free(shard.buckets);
@@ -211,6 +279,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.allocator.free(self.cold);
         }
 
+        /// 从空闲链表中分配一个会话槽位
         pub fn alloc(self: *Self) !u32 {
             if (self.free_head == INVALID_IDX) return core.Error.NoMem;
             const idx = self.free_head;
@@ -223,6 +292,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return idx;
         }
 
+        /// 释放会话槽位，将其加回空闲链表
         pub fn free(self: *Self, idx: u32) void {
             self.hot[idx].in_use = false;
             self.hot[idx].next = self.free_head;
@@ -231,31 +301,35 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         }
 
         /// 返回完整的 32 位哈希（不屏蔽高位），用于 shard 选择
+        /// 使用种子 seed 对 key 进行哈希计算，完整哈希值的高位用于分片选择，低位用于组内匹配
         pub inline fn hashKeyFull(self: *const Self, key: types.PcbKey, seed: [16]u8) u32 {
             _ = self;
             return types.hashKeyWithSeed(key, seed);
         }
 
-        /// masked hash 用于传统调用兼容（仅使用低位）
+        /// 返回屏蔽后的哈希值（仅保留低位），用于传统调用兼容（分片前段查找）
         pub inline fn hashKey(self: *const Self, key: types.PcbKey, seed: [16]u8) u32 {
             _ = self;
             return types.hashKeyWithSeed(key, seed);
         }
 
-        /// 从完整哈希中提取分片索引
+        /// 从完整哈希中提取分片索引（取哈希值的高位作为分片 ID）
         inline fn shardIndex(full_hash: u32) usize {
             return @as(usize, full_hash >> TABLE_SHARD_SHIFT) & (TABLE_SHARD_COUNT - 1);
         }
 
-        /// 获取对应分片
+        /// 获取对应分片（只读）
         pub inline fn getShard(self: *const Self, full_hash: u32) *const Shard {
             return &self.shards[shardIndex(full_hash)];
         }
 
+        /// 获取对应分片（可变引用）
         inline fn getShardMut(self: *Self, full_hash: u32) *Shard {
             return &self.shards[shardIndex(full_hash)];
         }
 
+        /// 计算二级哈希值（用于 Level-2 Group 索引）
+        /// 使用 avalanche 函数处理一级哈希，减少组间冲突
         inline fn hashKeyL2(h1: u32, mask: u32) u32 {
             var h = h1;
             h ^= h >> 16;
@@ -266,11 +340,14 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return h & mask;
         }
 
+        /// 根据 key 查找会话（使用内部哈希计算）
         pub fn find(self: *const Self, key: types.PcbKey, seed: [16]u8) ?*THot {
             const full_hash = self.hashKeyFull(key, seed);
             return self.findByHash(key, full_hash);
         }
 
+        /// 根据预计算哈希值查找会话
+        /// 查找顺序：Level-1 Group → Level-2 Group → 主哈希桶链表
         pub fn findByHash(self: *const Self, key: types.PcbKey, full_hash: u32) ?*THot {
             const shard = self.getShard(full_hash);
             const h1 = full_hash & shard.mask;
@@ -292,6 +369,8 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return null;
         }
 
+        /// 在组相联缓存中查找会话
+        /// 使用 SIMD 友好的逐槽位比较 control 数组，匹配则校验完整 key
         inline fn findInGroup(self: *const Self, group: *const SessionGroup, h2_ctrl: u8, key: types.PcbKey) ?*THot {
             const control_vec: @Vector(8, u8) = group.control;
             const target: @Vector(8, u8) = @splat(h2_ctrl);
@@ -310,6 +389,8 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return null;
         }
 
+        /// 将会话绑定到哈希索引中
+        /// 插入优先级：Level-1 Group → Level-2 Group → 主哈希桶链表
         pub fn bind(self: *Self, session: *THot, full_hash: u32) void {
             const shard = self.getShardMut(full_hash);
             const h1 = full_hash & shard.mask;
@@ -334,6 +415,8 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             shard.buckets[h1] = slot_idx;
         }
 
+        /// 从哈希索引中解绑会话
+        /// 查找与 bind 一致，从对应的组或链表中删除
         pub fn unbind(self: *Self, session: *THot, full_hash: u32) void {
             const shard = self.getShardMut(full_hash);
             const h1 = full_hash & shard.mask;
@@ -397,6 +480,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return .{ .max_chain = max_chain, .avg_depth_x100 = avg_depth_x100 };
         }
 
+        /// 获取指定分片的 Level-1 或 Level-2 Group
         pub fn getShardGroups(self: *const Self, full_hash: u32, comptime level: enum { l1, l2 }) *const SessionGroup {
             const shard = self.getShard(full_hash);
             const h1 = full_hash & shard.mask;

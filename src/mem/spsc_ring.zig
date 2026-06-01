@@ -1,25 +1,48 @@
+/// SPSC (Single Producer Single Consumer) 无锁环形队列
+/// Single Producer Single Consumer lock-free ring buffer
+///
+/// 功能说明：
+/// - 单生产者/单消费者的高性能无锁队列
+/// - 基于原子操作的 head/tail 指针，无需互斥锁
+/// - 容量必须为 2 的幂
+/// - 支持线程安全模式和非线程安全模式
+///
+/// 使用场景：
+/// - 数据包（PacketBuf）在生产者（如网卡驱动轮询线程）和消费者（协议处理线程）之间传递
+/// - 定时器事件分发
+/// - 任务队列
 const std = @import("std");
 const buffer_mod = @import("buffer.zig");
 const types = @import("../core/types.zig");
-const linux = std.os.linux;
 
+/// SPSC 无锁环形队列
 pub const SpscRing = struct {
+    /// 缓冲区指针数组
     buffer: [*]*buffer_mod.PacketBuf = undefined,
+    /// 队列容量（必须为 2 的幂）
     capacity: u32 = 0,
+    /// 掩码（用于快速取模）
     mask: u32 = 0,
+    /// 是否使用原子操作（线程安全模式）
     thread_safe: bool = true,
+    /// 是否已初始化
     initialized: bool = false,
+    /// 分配的内存大小
     mmap_size: usize = 0,
 
+    /// 生产者写入位置（64 字节对齐，避免与 tail 伪共享）
     head: u32 align(64) = 0,
+    /// 消费者读取位置（64 字节对齐，避免与 head 伪共享）
     tail: u32 align(64) = 0,
 
+    /// 初始化环形队列（线程安全模式）
     pub fn init(allocator: std.mem.Allocator, capacity: u32) types.Error!SpscRing {
         return initWithOpt(allocator, capacity, true);
     }
 
-    pub fn initWithOpt(allocator: std.mem.Allocator, capacity: u32, thread_safe: bool) types.Error!SpscRing {
-        _ = allocator;
+    /// 初始化环形队列（可配置线程安全模式）
+     /// 使用 4K 对齐的内存分配，减少 TLB miss
+     pub fn initWithOpt(allocator: std.mem.Allocator, capacity: u32, thread_safe: bool) types.Error!SpscRing {
         if (!std.math.isPowerOfTwo(capacity)) {
             return types.Error.Invalid;
         }
@@ -27,18 +50,10 @@ pub const SpscRing = struct {
         const byte_count = capacity * @sizeOf(*buffer_mod.PacketBuf);
         const aligned_count = (byte_count + 4095) & ~@as(usize, 4095);
 
-        const ptr = linux.mmap(
-            null,
-            aligned_count,
-            linux.PROT{ .READ = true, .WRITE = true },
-            linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
-        if (ptr == std.math.maxInt(usize)) return types.Error.NoMem;
+        const mem = allocator.alloc(u8, aligned_count) catch return types.Error.NoMem;
 
         return SpscRing{
-            .buffer = @as([*]*buffer_mod.PacketBuf, @ptrFromInt(ptr)),
+            .buffer = @as([*]*buffer_mod.PacketBuf, @ptrCast(@alignCast(mem.ptr))),
             .capacity = capacity,
             .mask = capacity - 1,
             .thread_safe = thread_safe,
@@ -49,15 +64,18 @@ pub const SpscRing = struct {
         };
     }
 
+    /// 释放环形队列资源
     pub fn deinit(self: *SpscRing, allocator: std.mem.Allocator) void {
-        _ = allocator;
         if (!self.initialized) return;
-        _ = linux.munmap(@ptrCast(self.buffer), self.mmap_size);
+        const mem: []u8 = @as([*]u8, @ptrCast(@alignCast(self.buffer)))[0..self.mmap_size];
+        allocator.free(mem);
         self.buffer = undefined;
         self.initialized = false;
         self.mmap_size = 0;
     }
 
+    /// 生产者向队列尾部推送一个数据包
+    /// 如果队列已满则返回 false
     pub fn push(self: *SpscRing, pkt: *buffer_mod.PacketBuf) bool {
         const current_head = @atomicLoad(u32, &self.head, .monotonic);
         const current_tail = @atomicLoad(u32, &self.tail, .acquire);
@@ -69,6 +87,8 @@ pub const SpscRing = struct {
         return true;
     }
 
+    /// 消费者从队列头部取出一个数据包
+    /// 如果队列为空则返回 null
     pub fn pop(self: *SpscRing) ?*buffer_mod.PacketBuf {
         const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
         const current_head = @atomicLoad(u32, &self.head, .acquire);
@@ -80,12 +100,14 @@ pub const SpscRing = struct {
         return pkt;
     }
 
+    /// 获取当前队列深度（元素数量）
     pub fn depth(self: *const SpscRing) u32 {
         const current_head = @atomicLoad(u32, &self.head, .acquire);
         const current_tail = @atomicLoad(u32, &self.tail, .acquire);
         return current_head - current_tail;
     }
 
+    /// 获取队列可用槽位数
     pub fn available(self: *const SpscRing) u16 {
         const d = self.depth();
         const avail = self.capacity - d;

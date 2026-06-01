@@ -40,16 +40,24 @@ inline fn notifyLoss(cc: traits_mod.CongestionControl, reason: traits_mod.LossRe
     }
 }
 
+/// 打开 UDP 套接字（IPv4）
+/// 创建一个 UDP 连接句柄，绑定到指定本地端口。
+/// 如果活跃 UDP 会话数已达上限，返回 NoMem 错误。
 pub fn openUdp(self: anytype, local_port: types.Port) types.Error!ConnHandle {
     if (countActiveUdpSessions(self) >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
     return self.sessions.createUdpHandle(local_port);
 }
 
+/// 打开 UDP 套接字（IPv6）
+/// 创建一个 IPv6 UDP 连接句柄，绑定到指定本地端口。
 pub fn openUdp6(self: anytype, local_port: types.Port) types.Error!ConnHandle {
     if (countActiveUdpSessions(self) >= self.cfg.tables.max_udp_sessions) return types.Error.NoMem;
     return self.sessions.createUdpHandleV6(local_port);
 }
 
+/// 创建 TCP 监听器（IPv4）
+/// 在指定本地端口上创建 TCP 监听器，用于接受入站连接。
+/// 如果同端口已有 IPv4 监听器则复用；如果活跃监听器数已达上限，返回 NoMem。
 pub fn listen(self: anytype, local_port: types.Port) types.Error!ListenerHandle {
     // 如果同端口已有 IPv4 listener，复用而不是新建（防止同一端口重复绑定导致 accept 归属错乱）
     if (self.sessions.findTcpListenerByLocalPortFamily(local_port, .ipv4)) |existing| {
@@ -59,6 +67,8 @@ pub fn listen(self: anytype, local_port: types.Port) types.Error!ListenerHandle 
     return self.sessions.createTcpListenerHandle(local_port);
 }
 
+/// 创建 TCP 监听器（IPv6）
+/// 在指定本地端口上创建 IPv6 TCP 监听器。
 pub fn listen6(self: anytype, local_port: types.Port) types.Error!ListenerHandle {
     // 如果同端口已有 IPv6 listener，复用而不是新建
     if (self.sessions.findTcpListenerByLocalPortFamily(local_port, .ipv6)) |existing| {
@@ -68,21 +78,30 @@ pub fn listen6(self: anytype, local_port: types.Port) types.Error!ListenerHandle
     return self.sessions.createTcpListenerHandleV6(local_port);
 }
 
+/// 创建预接受的 TCP 连接句柄（用于 accept 路径）
+/// 分配一个新的 TCP 连接句柄，用于存储从监听器 accept 的连接。
 pub fn createAcceptedTcp(self: anytype, local_port: types.Port) types.Error!ConnHandle {
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     return self.sessions.createAcceptedTcpHandle(local_port);
 }
 
+/// 设置 TCP 接收序列号（rcv_nxt）
+/// 用于 accept 路径设置预接受连接的期望接收序列号。
 pub fn setTcpRecvNext(self: anytype, conn: ConnHandle, rcv_nxt: u32) types.Error!void {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     if (session.key.proto != .tcp) return types.Error.NotSupported;
     self.sessions.getTcpCtrl(session).rcv_nxt = rcv_nxt;
 }
 
+/// 统计活跃非监听会话数（TCP 连接 + UDP 会话）
+/// 用于在创建新连接前检查资源上限。
 pub fn countActiveNonListenerSessions(self: anytype) u32 {
     return stats_impl.countActiveNonListenerSessions(&self.sessions);
 }
 
+/// 销毁 Engine，释放所有资源
+/// 清理路径：partial RX 缓冲区 → TCP 会话缓冲区 → TX Ring → RX Ring → 事件队列
+/// → RX 连接交付队列 → 定时器 → 会话表 → 路由表
 pub fn deinitEngine(self: anytype) void {
     for (self.rx.partial_rx, 0..) |_, slot| {
         clearPartialRxSlot(self, slot);
@@ -116,6 +135,12 @@ pub fn deinitEngine(self: anytype) void {
     self.routes.deinit();
 }
 
+/// 处理原始定时器事件（TCP 重传/关闭超时/Persist/Keepalive）
+/// 根据定时器事件类型执行对应的 TCP 状态处理：
+/// - tcp_retransmit: 超时重传（SYN 超时或数据超时），超过最大重传次数则关闭连接
+/// - tcp_close_timeout: 关闭超时（TIME_WAIT 到期），关闭连接
+/// - tcp_persist: 零窗口探测（发送窗口为 0 时发送 ACK 探测）
+/// - tcp_keepalive: 保活探测，超过保活次数上限则关闭连接
 pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types.Error!void {
     switch (raw_event) {
         .tcp_retransmit => |pcb_id| {
@@ -249,6 +274,9 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
     }
 }
 
+/// 接受连接（从监听器的 pending accept 队列取出一个连接）
+/// 从监听器中弹出最早的 pending accept 请求，分配 TCP 连接句柄并设置连接参数。
+/// 如果监听器没有 pending 连接或 TCP 连接已达上限，返回错误。
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
@@ -277,6 +305,9 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     return conn;
 }
 
+/// 发起 TCP 连接（IPv4）
+/// 主动打开一个 TCP 连接到指定的远程 IP 和端口。
+/// 内部步骤：分配连接句柄 → 绑定接口 IP → 设置 pending TX（SYN）→ 状态迁移到 SYN_SENT → 调度重传定时器。
 pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle {
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const conn = try self.sessions.connectTcpHandle(remote_ip, remote_port);
@@ -304,6 +335,8 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
     return conn;
 }
 
+/// 发起 TCP 连接（IPv6）
+/// 主动打开一个 IPv6 TCP 连接到指定的远程 IPv6 地址和端口。
 pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Port) types.Error!ConnHandle {
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const conn = try self.sessions.connectTcpHandleV6(remote_ip, remote_port);
@@ -324,6 +357,14 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
     return conn;
 }
 
+/// 发送缓冲区数据（TCP/UDP）
+/// 将预分配的 PacketBuf 封装头部后发送。TCP 路径支持预构建模板快速路径。
+/// TCP 发送后会加入重传队列并调度超时定时器。
+///
+/// 参数：
+/// - self: Engine 实例
+/// - conn: 连接句柄
+/// - data_buf: 包含待发送数据的 PacketBuf（函数内会释放）
 pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
     self.perf_probe.engine_send_calls += 1;
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
@@ -439,6 +480,17 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
     }
 }
 
+/// 发送数据（TCP/UDP 用户数据字节流）
+/// 将用户数据字节流封装为帧并入队 TX Ring。
+/// TCP 路径会检查发送窗口和拥塞控制窗口，支持自动分片。
+/// UDP 路径直接封装并发送。
+///
+/// 参数：
+/// - self: Engine 实例
+/// - conn: 连接句柄
+/// - data: 待发送的字节数据
+///
+/// 返回：实际发送的字节数
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
     self.perf_probe.engine_send_calls += 1;
     if (data.len == 0) return types.Error.Invalid;
@@ -500,6 +552,8 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
     return types.Error.NotFound;
 }
 
+/// 发送 UDP 数据报（指定目标 IP 和端口）
+/// 用于 UDP 套接字向指定目标发送数据，支持 MAC 地址缓存和 TX 模板加速。
 pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
     const session = self.sessions.getByUdpConnHandle(conn) orelse {
         return types.Error.NotFound;
@@ -550,6 +604,7 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
     return data.len;
 }
 
+/// 发送 UDP 数据报（IPv6，指定目标 IPv6 地址和端口）
 pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
     const session = self.sessions.getByUdpConnHandle(conn) orelse return types.Error.NotFound;
     if (session.key.proto != .udp) return types.Error.NotSupported;
@@ -572,6 +627,9 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 
     return data.len;
 }
+/// 从连接接收队列读取一个数据包
+/// 从指定连接的 RX 交付队列中取出一个数据包。
+/// 如果队列为空，返回 WouldBlock。
 pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
     const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
     if (!is_valid) return types.Error.NotFound;
@@ -580,6 +638,9 @@ pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.Packe
     return entry.pkt;
 }
 
+/// 批量接收数据包
+/// 从连接接收队列中批量读取多个数据包，提高接收效率。
+/// 返回实际读取的数据包数量，若无数据返回 WouldBlock。
 pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize {
     const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
     if (!is_valid) return types.Error.NotFound;
@@ -596,10 +657,15 @@ pub fn recvBatch(self: anytype, conn: ConnHandle, out: []?*buffer_mod.PacketBuf)
     return count;
 }
 
+/// 释放已接收的数据包缓冲区
+/// 将 recvPacket/recvBatch 返回的数据包归还给内存池。
 pub fn releaseRxPacket(self: anytype, pkt: *buffer_mod.PacketBuf) void {
     self.getPool().free(pkt);
 }
 
+/// 优雅关闭连接（TCP/UDP）
+/// TCP：发送 FIN 包，状态迁移，调度关闭超时定时器，清理缓冲区。
+/// UDP：直接关闭会话，清理队列。
 pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         const l3_proto = sessionL3Proto(session);
@@ -667,6 +733,9 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     return types.Error.NotFound;
 }
 
+/// 强制终止连接（发送 RST）
+/// TCP：发送 RST 包后直接关闭会话，不等待对端确认。
+/// UDP：直接关闭会话。
 pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         const l3_proto = sessionL3Proto(session);
@@ -725,6 +794,8 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     return types.Error.NotFound;
 }
 
+/// 获取套接字选项
+/// 返回指定连接的 Socekt 选项（如 Keepalive 设置等）。
 pub fn getSockOpt(self: anytype, conn: ConnHandle) types.Error!session_types.SockOpt {
     if (self.sessions.getByConnHandle(conn)) |session| {
         return self.sessions.getSockOptConst(session);
@@ -735,6 +806,8 @@ pub fn getSockOpt(self: anytype, conn: ConnHandle) types.Error!session_types.Soc
     return types.Error.NotFound;
 }
 
+/// 设置套接字选项
+/// 为指定连接设置 Socket 选项（如 Keepalive、超时等）。
 pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: session_types.SockOpt) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         self.sessions.setSockOpt(session, opt);
@@ -747,6 +820,8 @@ pub fn setSockOpt(self: anytype, conn: ConnHandle, opt: session_types.SockOpt) t
     return types.Error.NotFound;
 }
 
+/// 获取本地地址信息（IP 和端口）
+/// 返回指定连接的本地地址信息。
 pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!session_types.SockAddr {
     if (self.sessions.getByConnHandle(conn)) |session| {
         return session_types.SockAddr{
@@ -763,6 +838,8 @@ pub fn getSockName(self: anytype, conn: ConnHandle) types.Error!session_types.So
     return types.Error.NotFound;
 }
 
+/// 获取远端地址信息（IP 和端口）
+/// 返回指定连接的远端地址信息。
 pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!session_types.SockAddr {
     if (self.sessions.getByConnHandle(conn)) |session| {
         return session_types.SockAddr{
@@ -779,6 +856,8 @@ pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!session_types.So
     return types.Error.NotFound;
 }
 
+/// 获取 TCP 连接状态
+/// 返回指定连接的当前 TCP 状态（如 ESTABLISHED、CLOSE_WAIT 等）。
 pub fn getTcpState(self: anytype, conn: ConnHandle) types.Error!session_types.TcpState {
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     return session.tcp_state;
@@ -796,6 +875,7 @@ fn countActiveListeners(self: anytype) u32 {
     return stats_impl.countActiveListeners(&self.sessions);
 }
 
+/// 从会话信息推导 L3 协议类型（IPv4/IPv6）
 pub fn sessionL3Proto(session: anytype) EventL3Proto {
     return switch (session.addr_family) {
         .ipv4 => .ipv4,
@@ -803,6 +883,7 @@ pub fn sessionL3Proto(session: anytype) EventL3Proto {
     };
 }
 
+/// 从会话信息推导 L4 协议类型（TCP/UDP）
 pub fn sessionL4Proto(session: anytype) EventL4Proto {
     return switch (session.key.proto) {
         .tcp => .tcp,
@@ -839,6 +920,14 @@ fn sessionRemoteIpv4OrZero(session: anytype) types.Ipv4Addr {
     return sessionRemoteIpv4(session) orelse 0;
 }
 
+/// 推送事件到 Engine 事件队列
+/// 将事件插入到环形事件队列中。
+/// 支持 recv_ready 事件合并（同一连接的多批数据合并为一个事件，减少轮询次数）。
+/// critical 事件（closed/reset/err）在队列满时优先覆盖 recv_ready 事件。
+///
+/// 参数：
+/// - self: Engine 实例
+/// - ev: 待推送的事件
 pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     switch (ev.typ) {
         .recv_ready => self.perf_probe.push_event_recv_ready_calls += 1,
@@ -937,6 +1026,9 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     }
 }
 
+/// 终结队列化发送：入队 TX Ring 并发送事件通知
+/// 将构建好的帧推入 TX Ring，更新统计计数。
+/// TCP 数据帧会自动加入重传队列并调度超时定时器。
 fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle) types.Error!void {
     if (!self.tx.tx_ring.push(buf)) {
         self.getPool().free(buf);
@@ -975,6 +1067,9 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
     }
 }
 
+/// 尝试使用 TCP 模板构建帧（快速路径）
+/// 利用预构建的 ACK 模板，只更新变长字段（IP Total Len、TCP seq/ack），
+/// 避免完整的头部序列化开销。
 fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta, payload: []const u8, buf: *buffer_mod.PacketBuf) bool {
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     if (!tcp_ctrl.ack_template_valid or meta.l3_proto != .ipv4) return false;
@@ -1010,6 +1105,9 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
     return true;
 }
 
+/// 尝试使用 UDP 模板构建帧（快速路径）
+/// 利用预构建的 UDP 模板（Eth + IPv4 + UDP 头部 42 字节），
+/// 只更新变长字段（IP Total Len、UDP Len、Checksum），避免完整序列化。
 fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta, payload: []const u8, buf: *buffer_mod.PacketBuf) bool {
     const udp_ctrl = self.sessions.getUdpCtrl(session);
     if (!udp_ctrl.tx_template_valid or meta.l3_proto != .ipv4) return false;
@@ -1044,6 +1142,16 @@ fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
     return true;
 }
 
+/// 入队 TX 帧到发送 Ring
+/// 将元数据 + 负载序列化为帧并入队发送。
+/// 优先尝试使用 TCP/UDP 模板加速序列化。
+/// TCP 数据帧会自动加入重传队列并调度超时定时器。
+///
+/// 参数：
+/// - self: Engine 实例
+/// - meta: 发送帧元数据
+/// - conn: 可选连接句柄（TCP 路径需要用于重传管理）
+/// - payload: 待发送负载数据
 pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
     self.perf_probe.queue_tx_frame_calls += 1;
     const buf = self.allocPacket(meta.frame_len) catch {
@@ -1079,6 +1187,8 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     return finalizeQueuedTx(self, buf, meta, conn);
 }
 
+/// 构建 UDP TX 模板（42 字节固定头部）
+/// 预构建以太网 + IPv4 + UDP 头部模板，加速后续同目标 UDP 数据包的发送。
 fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port: u16, dst_mac: [6]u8, cfg: anytype) void {
     var tpl: [42]u8 = [_]u8{0} ** 42;
 
@@ -1111,10 +1221,14 @@ fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port
     udp_ctrl.tx_template_valid = true;
 }
 
+/// 设置待发送帧（使用 pending_tx_data 作为负载）
+/// 使用 Engine 预分配的 pending_tx_data 区域作为负载存储，避免额外分配。
 pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
     queueTxFrame(self, meta, conn, self.tx.pending_tx_data[0..meta.payload_len]) catch {};
 }
 
+/// 清理指定槽位的 partial RX 缓冲区
+/// 用于连接关闭时释放可能残留的 partial RX 数据包。
 pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
     if (slot >= self.rx.partial_rx.len) return;
     if (self.rx.partial_rx[slot].pkt) |pkt| {
@@ -1123,6 +1237,8 @@ pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
     }
 }
 
+/// 释放 TCP 会话持有的缓冲区（重传列表、OOO 列表）
+/// 关闭或超时连接时调用，清理 TCP 控制块中的重传队列和乱序队列。
 pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     releasePacketList(self, &tcp_ctrl.rtx_list);
@@ -1146,6 +1262,7 @@ pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
     tcp_ctrl.ooo_bytes = 0;
 }
 
+/// 关闭超时 TCP 连接（清理所有资源并关闭会话）
 fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     const conn = session.connHandle();
     releaseSessionTcpBuffers(self, session);
@@ -1158,6 +1275,8 @@ fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     self.sessions.close(session.socket_id);
 }
 
+/// 释放单向链表中的全部数据包
+/// 遍历链表将所有节点归还给 pool。
 fn releasePacketList(self: anytype, head: *?*buffer_mod.PacketBuf) void {
     while (head.*) |pkt| {
         head.* = pkt.next;
@@ -1260,6 +1379,8 @@ test "pushEvent coalesces recv_ready readable_bytes for same conn" {
     try testing.expectEqual(@as(u32, 1004), ev.readable_bytes);
 }
 
+/// 排空 Ring 中的所有数据包（释放到 pool）
+/// 用于关闭连接或销毁 Engine 时清理 TX/RX Ring。
 pub fn drainRing(self: anytype, ring: anytype) void {
     while (ring.pop()) |pkt| {
         self.getPool().free(pkt);

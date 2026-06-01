@@ -1,3 +1,9 @@
+/// ZLink UDP 性能基准测试（独立可执行程序）
+///
+/// 测量纯 ZLink 引擎的 UDP 报文接收吞吐量，
+/// 包括预热阶段（10,000 次）和正式计时阶段（5,000,000 次）。
+/// 测试使用批量处理（BATCH）方式注入报文并处理事件。
+/// 输出吞吐量（M PPS）和平均延迟（ns/pkt）。
 const std = @import("std");
 const zlink = @import("zlink");
 

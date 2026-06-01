@@ -1,3 +1,12 @@
+/// IPv4 分片重组模块
+/// IPv4 fragmentation reassembly module
+///
+/// 功能说明：
+/// - 支持 IPv4 数据包分片重组
+/// - 处理乱序到达的分片
+/// - 检测重复分片和重叠分片
+/// - 超时机制，自动清理过期重组条目
+/// - 防 DoS 攻击保护
 const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
@@ -11,11 +20,16 @@ const Fragment = struct {
 /// IP 分片重组条目
 /// IP fragmentation reassembly entry
 pub const ReassemblyEntry = struct {
+    /// 重组键（源/目标 IP + 标识符 + 协议）
     key: ReassemblyKey,
+    /// 分片链表
     fragments: std.DoublyLinkedList = .{},
+    /// 重组后的总负载长度（确定尾分片后设置）
     total_len: ?u16 = null,
+    /// 条目过期时间（纳秒）
     expires_ns: u64,
 
+    /// 释放该条目及所有分片占用的资源
     pub fn deinit(self: *ReassemblyEntry, allocator: std.mem.Allocator, pool: *pool_mod.Pool) void {
         while (self.fragments.popFirst()) |node| {
             const fragment: *Fragment = @fieldParentPtr("node", node);
@@ -25,10 +39,16 @@ pub const ReassemblyEntry = struct {
     }
 };
 
+/// 分片重组键
+/// 用于唯一标识一个 IP 数据报的所有分片
 pub const ReassemblyKey = struct {
+    /// 源 IP 地址
     src: core.Ipv4Addr,
+    /// 目标 IP 地址
     dst: core.Ipv4Addr,
+    /// 数据报标识符
     id: u16,
+    /// 上层协议号
     proto: u8,
 
     pub fn eql(self: ReassemblyKey, other: ReassemblyKey) bool {
@@ -36,8 +56,11 @@ pub const ReassemblyKey = struct {
     }
 };
 
+/// 重组哈希上下文
 pub const ReassemblyHashContext = struct {
+    /// 随机种子
     seed: u64,
+    /// 计算重组键的哈希值
     pub fn hash(self: ReassemblyHashContext, key: ReassemblyKey) u64 {
         var h = std.hash.Wyhash.init(self.seed);
         h.update(std.mem.asBytes(&key.src));
@@ -52,11 +75,17 @@ pub const ReassemblyHashContext = struct {
     }
 };
 
+/// 分片丢弃原因
 pub const ReassemblyDropReason = enum {
+    /// 超过最大条目数
     capacity,
+    /// 尾分片冲突
     conflicting_tail,
+    /// 分片重叠
     overlap,
+    /// 重组失败
     reassemble_error,
+    /// 无效长度
     invalid_length,
 };
 
@@ -64,11 +93,16 @@ pub const ReassemblyDropReason = enum {
 /// IP reassembly manager
 pub const ReassemblyBuffer = struct {
     allocator: std.mem.Allocator,
+    /// 重组条目哈希表
     entries: std.HashMap(ReassemblyKey, *ReassemblyEntry, ReassemblyHashContext, 80),
+    /// 最大并发重组条目数
     max_entries: usize = 1024,
+    /// 重组超时时间（默认 30 秒）
     timeout_ns: u64 = 30 * std.time.ns_per_s, // 30 seconds default
+    /// 丢弃计数
     dropped: u64 = 0,
 
+    /// 初始化重组管理器
     pub fn init(allocator: std.mem.Allocator, max_entries: usize, timeout_ns: u64) ReassemblyBuffer {
         var seed: u64 = 0;
         _ = std.os.linux.getrandom(std.mem.asBytes(&seed).ptr, @sizeOf(u64), 0);
@@ -80,6 +114,7 @@ pub const ReassemblyBuffer = struct {
         };
     }
 
+    /// 释放重组管理器及所有条目
     pub fn deinit(self: *ReassemblyBuffer, pool: *pool_mod.Pool) void {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| {
@@ -89,10 +124,12 @@ pub const ReassemblyBuffer = struct {
         self.entries.deinit();
     }
 
+    /// 记录丢弃事件
     pub fn noteDrop(self: *ReassemblyBuffer, _: ReassemblyDropReason) void {
         self.dropped += 1;
     }
 
+    /// 获取丢弃总计
     pub fn droppedCount(self: *const ReassemblyBuffer) u64 {
         return self.dropped;
     }
@@ -308,6 +345,9 @@ pub const ReassemblyBuffer = struct {
         self.allocator.destroy(entry);
     }
 
+    /// 垃圾回收：清理所有超时的重组条目
+    /// 参数 now_ns: 当前时间（纳秒）
+    /// 参数 pool: 内存池指针
     pub fn gc(self: *ReassemblyBuffer, now_ns: u64, pool: *pool_mod.Pool) void {
         var expired_keys = std.ArrayList(ReassemblyKey).empty;
         defer expired_keys.deinit(self.allocator);

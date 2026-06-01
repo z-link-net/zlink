@@ -64,7 +64,7 @@ pub const Ipv4Hdr = packed struct {
 pub const Ipv4View = struct {
     /// IP头
     hdr: Ipv4Hdr,
-    /// 负载偏移量
+    /// 负载偏移量（从头开始）
     payload_offset: u16,
     /// 负载长度
     payload_len: u16,
@@ -115,12 +115,16 @@ pub fn isFragmented(hdr: *const Ipv4Hdr) bool {
 }
 
 /// 获取分片偏移量
+/// 参数 hdr: IP 头指针
+/// 返回: 分片偏移量（字节）
 pub fn fragmentOffset(hdr: *const Ipv4Hdr) u16 {
     const flags = hdr.flags_frag;
     return (flags & 0x1FFF) * 8;
 }
 
 /// 获取更多分片标志
+/// 参数 hdr: IP 头指针
+/// 返回: 是否还有后续分片
 pub fn moreFragments(hdr: *const Ipv4Hdr) bool {
     const flags = hdr.flags_frag;
     return (flags & 0x2000) != 0;

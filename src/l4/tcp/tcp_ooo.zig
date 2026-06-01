@@ -1,9 +1,24 @@
+/// TCP 乱序数据队列模块
+/// TCP out-of-order data queue module
+///
+/// 功能说明：
+/// - 管理接收到的 TCP 乱序报文
+/// - 当期望序列号的报文到达时，将乱序队列中的连续数据交付给上层
+/// - 支持三种乱序管理模式：链表(list)、快速槽位(fast_slots)、位图(bitmap_segmented)
+///
+/// 三种模式的性能特点：
+/// - list: 通用链表实现，适合任意乱序模式
+/// - fast_slots: 固定 8 槽位数组，适合少量连续乱序
+/// - bitmap_segmented: 64 槽位位图，适合大量连续乱序的高性能场景
 const buffer_mod = @import("../../mem/buffer.zig");
 const table_mod = @import("../../session/table.zig");
 const deliver_mod = @import("../../session/deliver.zig");
 const pool_mod = @import("../../mem/pool.zig");
 const config_mod = @import("../../core/config.zig");
 
+/// 将一个乱序报文插入乱序队列
+/// 按序列号排序插入，支持重叠处理（丢弃已收到的部分）
+/// 如果超过最大乱序字节数限制或超出接收窗口，则直接释放报文
 pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, max_ooo_bytes: u32) void {
     if (session.ooo_bytes + pkt.data_len > max_ooo_bytes) {
         pool.free(pkt);
@@ -46,6 +61,8 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
     session.ooo_bytes += pkt.data_len;
 }
 
+/// 从乱序链表中交付连续数据
+/// 遍历乱序链表头部，将序列号匹配 rcv_nxt 的报文依次交付
 pub fn deliverOoo(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool) u32 {
     var delivered: u32 = 0;
     while (session.ooo_list) |head| {
@@ -81,6 +98,8 @@ pub fn deliverOoo(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue, p
     return delivered;
 }
 
+/// 从快速槽位中交付连续数据
+/// 检查 8 个快速槽位中是否有序列号匹配 rcv_nxt 的报文
 fn deliverFastSlots(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue) u32 {
     var delivered: u32 = 0;
     while (true) {
@@ -106,6 +125,8 @@ fn deliverFastSlots(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue)
     return delivered;
 }
 
+/// 从位图槽位中交付连续数据
+/// 通过位图判断最低位是否有数据，如有则交付并右移位图
 fn deliverBitmap(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue) u32 {
     var delivered: u32 = 0;
     while (session.ooo_bitmap & 1 != 0) {
@@ -125,6 +146,8 @@ fn deliverBitmap(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue) u3
     return delivered;
 }
 
+/// 排干所有模式下的乱序缓冲区，将连续数据交付
+/// 根据配置的乱序模式选择对应的交付策略
 pub fn drainBuffered(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool, mode: config_mod.OooMode) u32 {
     return switch (mode) {
         .list => deliverOoo(session, queue, pool),
@@ -133,6 +156,8 @@ pub fn drainBuffered(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue
     };
 }
 
+/// 使用快速槽位模式处理接收到的数据
+/// 如果报文序列号与期望一致则直接交付，否则尝试放入快速槽位或回退到链表模式
 fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool, max_ooo_bytes: u32) u32 {
     const diff = seq -% session.rcv_nxt;
     if (diff == 0) {
@@ -162,6 +187,8 @@ fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, 
     return deliverOoo(session, queue, pool);
 }
 
+/// 使用位图模式处理接收到的数据
+/// 如果报文序列号与期望一致则直接交付，否则尝试放入 64 位位图槽位或回退到链表模式
 fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool, max_ooo_bytes: u32) u32 {
     const diff = seq -% session.rcv_nxt;
 
@@ -195,6 +222,9 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
     return deliverOoo(session, queue, pool);
 }
 
+/// 处理 TCP 接收数据的入口函数
+/// 根据配置的 OooMode 选择乱序处理策略
+/// 返回本次交付的总字节数
 pub fn processRxData(
     session: *table_mod.TcpSession,
     pkt: *buffer_mod.PacketBuf,

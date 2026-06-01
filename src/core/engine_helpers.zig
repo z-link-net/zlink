@@ -13,6 +13,7 @@
 const config_mod = @import("config.zig");
 
 pub const Config = config_mod.Config;
+/// 最大挂起事件数（1M），防止配置值过大导致内存耗尽
 pub const MAX_PENDING_EVENTS: usize = 1048576;
 /// 计算事件队列容量
 /// Calculate event queue capacity

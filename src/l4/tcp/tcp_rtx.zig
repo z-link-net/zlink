@@ -1,9 +1,18 @@
+/// TCP 重传管理模块
+/// TCP retransmission management module
+///
+/// 功能说明：
+/// - 管理 TCP 发送报文的重传队列
+/// - 实现快速重传 (Fast Retransmit) 和超时重传 (RTO)
+/// - 使用 Jacobson/Karn 算法计算 RTO
+/// - 支持 SACK 辅助的重传决策
 const std = @import("std");
 const buffer_mod = @import("../../mem/buffer.zig");
 const table_mod = @import("../../session/table.zig");
 const pool_mod = @import("../../mem/pool.zig");
 const tcp_mod = @import("tcp.zig");
 
+/// 获取报文的实际载荷长度（处理 TSO 场景下编码在 ol_flags 中的载荷长度）
 inline fn payloadLen(pkt: *const buffer_mod.PacketBuf) u32 {
     const flagged_len = buffer_mod.getTcpPayloadLenFlag(pkt);
     return if (flagged_len != 0) flagged_len else pkt.data_len;

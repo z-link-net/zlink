@@ -51,6 +51,8 @@ pub const EthView = struct {
 
 /// 解析以太网帧头
 /// Parse ethernet header from buffer
+/// 参数 buf: 缓冲区指针
+/// 返回: 解析结果 EthView，包含帧头、负载偏移和长度
 pub fn parse(buf: *mem.Buffer) core.Error!EthView {
     if (buf.data_len < ETH_HDR_SIZE) return core.Error.Invalid;
 
@@ -76,6 +78,8 @@ pub fn parse(buf: *mem.Buffer) core.Error!EthView {
 
 /// 写入以太网帧头
 /// Write ethernet header to buffer
+/// 参数 buf: 缓冲区指针
+/// 参数 hdr: 以太网帧头结构
 pub fn write(buf: *mem.Buffer, hdr: EthHdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, ETH_HDR_SIZE);
 
@@ -86,6 +90,10 @@ pub fn write(buf: *mem.Buffer, hdr: EthHdr) core.Error!void {
 
 /// 构建以太网帧
 /// Build ethernet frame
+/// 参数 buf: 缓冲区指针
+/// 参数 dst: 目标 MAC 地址
+/// 参数 src: 源 MAC 地址
+/// 参数 ether_type: 以太网类型（如 0x0800=IPv4）
 pub fn buildFrame(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_type: u16) core.Error!void {
     try write(buf, .{
         .dst = dst,
@@ -94,7 +102,7 @@ pub fn buildFrame(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_
     });
 }
 
-/// 兼容旧测试/调用点
+/// 兼容旧测试/调用点（buildFrame 的别名）
 pub fn build(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_type: u16) core.Error!void {
     try buildFrame(buf, dst, src, ether_type);
 }

@@ -1,3 +1,7 @@
+/// clock_gettime 系统调用开销测量工具
+///
+/// 通过反复调用 clock_gettime 测量单次系统调用的平均耗时，
+/// 用于评估性能测试中时间戳采样的开销。
 const std = @import("std");
 
 pub fn main() !void {

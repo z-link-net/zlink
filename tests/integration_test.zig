@@ -5,6 +5,15 @@
 /// - 围绕当前 Engine 主边界验证最小闭环行为
 /// - 避免依赖已漂移的旧 build/helper API
 /// - 让 integration 成为真实主边界的冒烟信号
+///
+/// 包含：
+/// - IPv4/IPv6 TCP/UDP 的收发包集成测试
+/// - TCP 三次握手、关闭、乱序重组等状态机测试
+/// - 边界条件测试（空载荷、近 MTU、端口边界等）
+/// - 错误路径测试（非法帧、不支持协议等）
+/// - 内存泄漏检测（反复创建/销毁会话）
+/// - 批量帧处理测试
+/// - SYN 洪水防御测试
 const std = @import("std");
 const zlink = @import("zlink");
 
@@ -146,6 +155,7 @@ fn makeIpv4TcpFrame(
     return makeIpv4TcpFrameEx(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, 1, 2, flags, payload);
 }
 
+// 集成测试：引擎接收 IPv4 UDP 报文并附加到已打开的 UDP 句柄，验证 sendTo 到多个目标
 test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
     const testing = std.testing;
 
@@ -182,6 +192,7 @@ test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
     try testing.expectError(zlink.Error.NotFound, engine.writeNextTx(&out_buf));
 }
 
+// 集成测试：双引擎模拟 TCP 三次握手全过程（SYN → SYN-ACK → ACK）
 test "integration: tcp three-way handshake" {
     const testing = std.testing;
 
@@ -232,6 +243,7 @@ test "integration: tcp three-way handshake" {
     try testing.expectEqual(server_conn, ack_ev.conn);
 }
 
+// 集成测试：ACK + 载荷在同一报文中，被接受连接应依次产生 connected 和 recv_ready 事件
 test "integration: tcp ack+payload same packet yields connected then recv_ready on accepted conn" {
     const testing = std.testing;
 
@@ -318,6 +330,7 @@ test "integration: tcp ack+payload same packet yields connected then recv_ready 
     try testing.expectEqualStrings(payload, out[0..n]);
 }
 
+// 集成测试：未 accept 的连接上到达带载荷的 TCP 报文应被静默丢弃
 test "integration: tcp bare payload drops on unaccepted listener" {
     const testing = std.testing;
 
@@ -395,6 +408,7 @@ test "integration: tcp bare payload drops on unaccepted listener" {
     }
 }
 
+// 集成测试：IPv6 TCP 三次握手全过程
 test "integration: ipv6 tcp three-way handshake" {
     const testing = std.testing;
 
@@ -437,6 +451,7 @@ test "integration: ipv6 tcp three-way handshake" {
     try testing.expect(server.sessions.getByConnHandle(server_conn) != null);
 }
 
+// 集成测试：TCP 状态机基本转换（LISTEN→SYN_RECEIVED→ESTABLISHED 和关闭全过程）
 test "integration: tcp state machine basic transitions" {
     const testing = std.testing;
 
@@ -553,6 +568,7 @@ test "integration: tcp state machine basic transitions" {
     try testing.expectEqual(null, server.sessions.getByConnHandle(server_conn)); // Handle is invalidated and cleaned up
 }
 
+// 集成测试：TCP 连接关闭（客户端发送 FIN，服务端响应 ACK）
 test "integration: tcp connection close" {
     const testing = std.testing;
 
@@ -608,6 +624,7 @@ test "integration: tcp connection close" {
 // 边界条件测试 / Boundary Condition Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
+// 边界条件测试：UDP 载荷长度为 0 的报文处理
 test "boundary: udp payload_len = 0" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -633,6 +650,7 @@ test "boundary: udp payload_len = 0" {
     try testing.expectEqual(@as(u32, 0), ev.readable_bytes);
 }
 
+// 边界条件测试：UDP 载荷长度接近 MTU 极限的报文处理
 test "boundary: udp payload_len near MTU" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -681,6 +699,7 @@ test "boundary: udp payload_len near MTU" {
     try testing.expectEqual(@as(u32, 1400), ev.readable_bytes);
 }
 
+// 边界条件测试：端口边界值（0 和 65535）的处理
 test "boundary: port boundary values (0, 65535)" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -705,6 +724,7 @@ test "boundary: port boundary values (0, 65535)" {
     try testing.expectEqual(conn_max, ev.conn);
 }
 
+// 边界条件测试：IPv4 地址边界值（0.0.0.0 和 255.255.255.255）的处理
 test "boundary: ipv4 address boundary values" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -732,6 +752,7 @@ test "boundary: ipv4 address boundary values" {
 // 错误路径测试 / Error Path Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
+// 错误路径测试：无效的以太网帧（太短）
 test "error: invalid ethernet frame (too short)" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -742,6 +763,7 @@ test "error: invalid ethernet frame (too short)" {
     try testing.expect(engine.pollEvent() == null);
 }
 
+// 错误路径测试：无效的 IPv4 头部（太短）
 test "error: invalid ipv4 header (too short)" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -757,6 +779,7 @@ test "error: invalid ipv4 header (too short)" {
     try testing.expect(engine.pollEvent() == null);
 }
 
+// 错误路径测试：不支持的传输层协议
 test "error: unsupported protocol" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -797,6 +820,7 @@ test "error: unsupported protocol" {
     }
 }
 
+// 错误路径测试：连接不存在的 TCP 监听器
 test "error: tcp connect to non-existent listener" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -826,12 +850,14 @@ test "error: tcp connect to non-existent listener" {
 // 内存泄漏检测 / Memory Leak Detection Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
+// 内存泄漏检测：引擎 init/deinit 无泄漏
 test "memory: engine init/deinit no leak" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
     engine.deinit();
 }
 
+// 内存泄漏检测：大量会话创建无泄漏
 test "memory: multiple session creation no leak" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -843,6 +869,7 @@ test "memory: multiple session creation no leak" {
     }
 }
 
+// 内存泄漏检测：长时间运行模拟无泄漏（1000 次迭代的 UDP 收发循环）
 test "memory: long running simulation no leak" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -880,6 +907,7 @@ test "memory: long running simulation no leak" {
     }
 }
 
+// 内存泄漏检测：TCP 连接生命周期（100 次迭代的 SYN 收发）无泄漏
 test "memory: tcp connection lifecycle no leak" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -914,6 +942,7 @@ test "memory: tcp connection lifecycle no leak" {
     }
 }
 
+// 集成测试：引擎 ingestBatch 批量处理多个帧的正确性（100 个 UDP 帧）
 test "integration: engine ingestBatch handles multiple frames correctly" {
     const testing = std.testing;
     var engine = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
@@ -1005,6 +1034,7 @@ fn makeIpv4TcpFrameLarge(
     return out;
 }
 
+// 集成测试：TCP 乱序重组和 SPSC 环递送（发送乱序报文，最终按序递送）
 test "integration: tcp ooo assembly and spsc ring delivery" {
     const testing = std.testing;
 
@@ -1085,6 +1115,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     try testing.expectEqualStrings("data", out_buf[1000..1004]);
 }
 
+// 集成测试：TCP recvPacket 返回完整的载荷内容
 test "integration: tcp recvPacket returns full payload" {
     const testing = std.testing;
 
@@ -1121,6 +1152,7 @@ test "integration: tcp recvPacket returns full payload" {
     try testing.expectError(zlink.Error.WouldBlock, server.recvPacket(conn));
 }
 
+// 集成测试：TCP SYN 洪水防御（10,000 个随机 SYN 不分配会话）
 test "integration: tcp syn flood defense" {
     const testing = std.testing;
 

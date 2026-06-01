@@ -133,6 +133,7 @@ fn runProbe(
 
 // ─── 以太网帧解析 ──────────────────────────────────────────────────────────────
 
+// 性能探针：以太网帧解析基线
 test "perf: ethernet frame parse" {
     // 构造一个合法的以太网帧缓冲区（head=0，len=64）
     var raw: [64]u8 = [_]u8{0} ** 64;
@@ -175,6 +176,7 @@ test "perf: ethernet frame parse" {
 
 // ─── IPv4 头解析 ───────────────────────────────────────────────────────────────
 
+// 性能探针：IPv4 头解析基线
 test "perf: ipv4 header parse" {
     // 构造一个最小有效 IPv4 头（20 字节）
     var raw: [64]u8 = [_]u8{0} ** 64;
@@ -252,6 +254,7 @@ test "perf: tcp write+parse roundtrip" {
 
 // ─── Session 表查找 ───────────────────────────────────────────────────────────
 
+// 性能探针：Session 表按端口查找
 test "perf: session table lookup by port" {
     var table = try zlink.engine.SessionTable.init(std.testing.allocator, zlink.defaultConfig());
     defer table.deinit();
@@ -342,14 +345,17 @@ fn runRouteLookupBenchmark(name: []const u8, route_count: usize, iterations: u64
     , .{ name, route_count, iterations, avg_ns });
 }
 
+// 性能探针：小规模路由表查找（16 条路由）
 test "perf: route table lookup small" {
     try runRouteLookupBenchmark("RouteTable lookup (small)", 16, 500_000);
 }
 
+// 性能探针：中等规模路由表查找（512 条路由）
 test "perf: route table lookup medium" {
     try runRouteLookupBenchmark("RouteTable lookup (medium)", 512, 500_000);
 }
 
+// 性能探针：大规模路由表查找（4096 条路由）
 test "perf: route table lookup large" {
     try runRouteLookupBenchmark("RouteTable lookup (large)", 4096, 500_000);
 }
@@ -378,6 +384,7 @@ test "perf: memcpy 64 bytes baseline" {
     try std.testing.expect(result.iterations > 0);
 }
 
+// 性能测试：TCP RX 纯协议栈吞吐量（SPSC 环 + OOO 重组），100K 连续报文
 test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const testing = std.testing;
     var cfg = zlink.defaultConfig();
@@ -530,6 +537,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     });
 }
 
+// 性能测试：TCP RX 乱序压力（100% 交错顺序）
 test "perf: tcp rx ooo stress" {
     const testing = std.testing;
     var cfg = zlink.defaultConfig();
@@ -602,6 +610,7 @@ test "perf: tcp rx ooo stress" {
     std.debug.print("  throughput : {d} pkts/s\n", .{(iterations * 1_000_000_000) / total_ns});
 }
 
+// 性能测试：TCP RX 多连接压力（10,000 个连接，120,000 个报文）
 test "perf: tcp rx multi-conn stress" {
     var cfg = zlink.defaultConfig();
     cfg.tables.max_tcp_conn = 20000;
@@ -789,6 +798,7 @@ test "perf: udp rx throughput" {
     std.debug.print("  throughput : {d} pkts/s\n", .{(iterations * 1_000_000_000) / total_ns});
 }
 
+// 性能测试：UDP RX 多连接压力（10,000 个 UPD 会话，120,000 个报文）
 test "perf: udp rx multi-conn stress" {
     var server = try zlink.Engine.init(std.testing.allocator, zlink.defaultConfig());
     defer server.deinit();

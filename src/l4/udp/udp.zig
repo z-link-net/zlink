@@ -25,17 +25,24 @@ pub const UDP_HDR_SIZE: u16 = 8;
 /// UDP头结构
 /// UDP header structure
 pub const UdpHdr = packed struct {
+    /// 源端口
     src_port: u16,
+    /// 目标端口
     dst_port: u16,
+    /// UDP 数据报长度（含头）
     length: u16,
+    /// 校验和
     checksum: u16,
 };
 
 /// UDP解析结果
 /// UDP parse result
 pub const UdpView = struct {
+    /// UDP 头
     hdr: UdpHdr,
+    /// 负载偏移量
     payload_offset: u16,
+    /// 负载长度
     payload_len: u16,
 };
 
@@ -93,17 +100,31 @@ fn foldChecksum(sum: u32) u16 {
 
 /// 计算IPv4伪首部校验和
 /// Calculate IPv4 pseudo header checksum
+/// 参数 src_ip: 源 IPv4 地址
+/// 参数 dst_ip: 目标 IPv4 地址
+/// 参数 length: UDP 数据报长度（含头）
+/// 参数 payload: UDP 数据报数据
+/// 返回: 16 位校验和
 pub fn checksumIpv4(src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, length: u16, payload: []const u8) u16 {
     return checksum_mod.checksumIpv4(@intFromEnum(core.Proto.udp), src_ip, dst_ip, length, payload);
 }
 
 /// 计算IPv6伪首部校验和
 /// Calculate IPv6 pseudo header checksum
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 dst_ip: 目标 IPv6 地址
+/// 参数 length: UDP 数据报长度（含头）
+/// 参数 payload: UDP 数据报数据
+/// 返回: 16 位校验和
 pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, payload: []const u8) u16 {
     return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_UDP, src_ip, dst_ip, length, payload);
 }
 
 /// 验证 UDP 校验和 (IPv4)
+/// 参数 buf: 缓冲区指针
+/// 参数 src_ip: 源 IPv4 地址
+/// 参数 dst_ip: 目标 IPv4 地址
+/// 返回: 校验和是否有效
 pub fn verifyChecksumIpv4(buf: *mem.Buffer, src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr) bool {
     // 如果硬件已校验成功，直接返回 true
     if ((buf.ol_flags & mem.OL_RX_CSUM_OK) != 0) return true;

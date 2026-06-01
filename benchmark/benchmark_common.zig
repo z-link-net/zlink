@@ -1,3 +1,13 @@
+/// ZLink 基准测试通用工具和共享逻辑
+///
+/// 包含所有基准测试的公共组件：
+/// - 配置预设（benchmarkConfigTcp/Udp 等）
+/// - 辅助函数（drainTx、drainEvents、buildUdpFrame）
+/// - 各方向基准测试驱动（runTcpTxBenchmarkWithEngine、runUdpRxV4BenchmarkWithEngine 等）
+/// - 顶层入口函数（runTcpTxBenchmarkDirect、runUdpBenchmarkDirect 等）
+///
+/// benchmark_tcp.zig / benchmark_udp.zig / benchmark_*.zig 文件
+/// 作为薄入口层调用本模块的函数。
 const std = @import("std");
 const zlink = @import("zlink");
 

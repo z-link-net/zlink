@@ -1,3 +1,7 @@
+/// ZLink 性能测试构建脚本
+///
+/// 构建并运行性能测试（tests/perf_test.zig）。
+/// 通过 `zig build perf` 命令执行。
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {

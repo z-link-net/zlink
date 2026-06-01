@@ -1,22 +1,53 @@
+/// 层级时间轮定时器模块
+/// Hierarchical timer wheel module
+///
+/// 功能说明：
+/// - 实现经典的层级时间轮算法 (Hashed and Hierarchical Timing Wheels)
+/// - 4 层时间轮，每层 256 个槽位，总覆盖 2^32 个 tick
+/// - O(1) 的定时器插入/删除/到期触发操作
+/// - 基于逻辑 tick 推进，支持级联 (cascade) 降级
+///
+/// 层级结构：
+/// - Level 0: 256 ticks, 每 tick 触发一次
+/// - Level 1: 65536 ticks (256 * 256)
+/// - Level 2: 16,777,216 ticks
+/// - Level 3: 4,294,967,296 ticks
+///
+/// 算法：
+/// - 定时器插入：根据到期时间与当前时间的差值，选择对应层级和槽位
+/// - 到期触发：每 tick 触发 Level 0 当前槽的所有定时器
+/// - 级联降级：Level 0 转完一圈时，将 Level 1 对应槽的定时器重新插入到 Level 0
 const std = @import("std");
 
-const WHEEL_BITS = 8; // 每层 256 个槽位
+/// 时间轮每层的位数（256 个槽位）
+const WHEEL_BITS = 8;
+/// 每层槽位数
 const WHEEL_SIZE = 1 << WHEEL_BITS;
+/// 槽位掩码
 const WHEEL_MASK = WHEEL_SIZE - 1;
 
+/// 定时器节点
 pub const TimerNode = struct {
-    expires: u64, // 绝对到期时间 (逻辑 tick)
-    action: *const fn (*anyopaque) void, // 回调函数
-    ctx: *anyopaque, // 闭包上下文
+    /// 绝对到期时间（逻辑 tick）
+    expires: u64,
+    /// 定时器到期回调函数
+    action: *const fn (*anyopaque) void,
+    /// 回调上下文
+    ctx: *anyopaque,
+    /// 单向链表 next 指针
     next: ?*TimerNode = null,
+    /// 双向链表 prev 指针（指向上一节点的 next 字段地址）
     prev: ?*?*TimerNode = null,
 };
 
+/// 4 层时间轮
 pub const TimerWheel = struct {
+    /// 当前 tick
     current_tick: u64,
-    wheels: [4][WHEEL_SIZE]?*TimerNode, // 4 层，每层 256 槽
+    /// 4 层定时器槽位，每层 256 个链表头
+    wheels: [4][WHEEL_SIZE]?*TimerNode,
 
-    // 初始化时从外层获取当前时间 (转化为 tick)
+    /// 初始化时间轮
     pub fn init(start_tick: u64) TimerWheel {
         return .{
             .current_tick = start_tick,
@@ -45,6 +76,7 @@ pub const TimerWheel = struct {
         }
     }
 
+    /// 将定时器节点插入到指定层级和槽位的链表头部
     fn insertNode(self: *TimerWheel, node: *TimerNode, level: usize, index: u64) void {
         node.next = self.wheels[level][index];
         if (node.next) |next| {
@@ -54,6 +86,7 @@ pub const TimerWheel = struct {
         node.prev = &self.wheels[level][index];
     }
 
+    /// 从时间轮中移除定时器节点
     pub fn remove(self: *TimerWheel, node: *TimerNode) void {
         _ = self;
         if (node.prev) |prev| {
@@ -66,7 +99,9 @@ pub const TimerWheel = struct {
         }
     }
 
-    /// 推进时间并触发定时器
+    /// 推进时间并触发到期定时器
+    /// 每 tick 触发 Level 0 当前槽位的所有定时器，
+    /// 并在 Level 0 转完一圈时执行级联降级
     pub fn advance(self: *TimerWheel, now_tick: u64) void {
         while (self.current_tick <= now_tick) {
             const tick = self.current_tick;
@@ -96,6 +131,8 @@ pub const TimerWheel = struct {
         }
     }
 
+    /// 级联降级：将上层（Level 1/2/3）某槽位的所有定时器重新插入到下层
+    /// 当 Level 0 转完一圈（index == WHEEL_MASK）时递归触发
     fn cascade(self: *TimerWheel, level: usize, index: u64) void {
         var node = self.wheels[level][index];
         self.wheels[level][index] = null;

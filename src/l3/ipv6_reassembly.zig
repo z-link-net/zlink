@@ -1,3 +1,11 @@
+/// IPv6 分片重组模块
+/// IPv6 fragmentation reassembly module
+///
+/// 功能说明：
+/// - 支持 IPv6 分片扩展头（Fragment Header）重组
+/// - 处理乱序到达的 IPv6 分片
+/// - 检测重复分片和重叠分片
+/// - 超时机制，自动清理过期重组条目
 const std = @import("std");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
@@ -13,9 +21,14 @@ const Fragment = struct {
     meta_payload_len: u16 = 0,
 };
 
+/// IPv6 分片重组键
+/// 用于唯一标识一个 IPv6 数据报的所有分片
 pub const ReassemblyKey = struct {
+    /// 源 IPv6 地址
     src: core.Ipv6Addr,
+    /// 目标 IPv6 地址
     dst: core.Ipv6Addr,
+    /// 分片标识符
     id: u32,
 
     pub fn eql(self: ReassemblyKey, other: ReassemblyKey) bool {
@@ -23,8 +36,11 @@ pub const ReassemblyKey = struct {
     }
 };
 
+/// IPv6 重组哈希上下文
 pub const ReassemblyHashContext = struct {
+    /// 随机种子
     seed: u64,
+    /// 计算重组键的哈希值
     pub fn hash(self: ReassemblyHashContext, key: ReassemblyKey) u64 {
         var h = std.hash.Wyhash.init(self.seed);
         h.update(&key.src);
@@ -112,13 +128,20 @@ fn ipv6AddrsEqual(a: core.Ipv6Addr, b: core.Ipv6Addr) bool {
     return true;
 }
 
+/// IPv6 分片重组条目
 pub const ReassemblyEntry = struct {
+    /// 重组键
     key: ReassemblyKey,
+    /// 分片链表
     fragments: std.DoublyLinkedList = .{},
+    /// 最终上层协议号（来自第一个分片的分片扩展头）
     next_header: u8,
+    /// 重组后的总负载长度
     total_len: ?u16 = null,
+    /// 条目过期时间（纳秒）
     expires_ns: u64,
 
+    /// 释放该条目及所有分片占用的资源
     pub fn deinit(self: *ReassemblyEntry, allocator: std.mem.Allocator, pool: *pool_mod.Pool) void {
         while (self.fragments.popFirst()) |node| {
             const fragment: *Fragment = @fieldParentPtr("node", node);
@@ -128,12 +151,17 @@ pub const ReassemblyEntry = struct {
     }
 };
 
+/// IPv6 重组管理器
 pub const ReassemblyBuffer = struct {
     allocator: std.mem.Allocator,
+    /// 重组条目哈希表
     entries: std.HashMap(ReassemblyKey, *ReassemblyEntry, ReassemblyHashContext, 80),
+    /// 最大并发重组条目数
     max_entries: usize = 1024,
+    /// 重组超时时间（默认 30 秒）
     timeout_ns: u64 = 30 * std.time.ns_per_s,
 
+    /// 初始化重组管理器
     pub fn init(allocator: std.mem.Allocator, max_entries: usize, timeout_ns: u64) ReassemblyBuffer {
         var seed: u64 = 0;
         _ = std.os.linux.getrandom(std.mem.asBytes(&seed).ptr, @sizeOf(u64), 0);
@@ -145,6 +173,7 @@ pub const ReassemblyBuffer = struct {
         };
     }
 
+    /// 释放重组管理器及所有条目
     pub fn deinit(self: *ReassemblyBuffer, pool: *pool_mod.Pool) void {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| {
@@ -357,6 +386,9 @@ pub const ReassemblyBuffer = struct {
         self.allocator.destroy(entry);
     }
 
+    /// 垃圾回收：清理所有超时的重组条目
+    /// 参数 now_ns: 当前时间（纳秒）
+    /// 参数 pool: 内存池指针
     pub fn gc(self: *ReassemblyBuffer, now_ns: u64, pool: *pool_mod.Pool) void {
         var expired_keys = std.ArrayList(ReassemblyKey).empty;
         defer expired_keys.deinit(self.allocator);

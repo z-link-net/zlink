@@ -1,3 +1,11 @@
+/// TCP 乱序（Out-of-Order）性能基准测试
+///
+/// 比较三种乱序重组模式的性能：
+/// - Linked List（链表模式，O(N) 复杂度）
+/// - Fast Slots（快速槽位模式，O(1) 复杂度）
+/// - Bitmap Segmented（位图分段模式，O(1) 复杂度）
+///
+/// 通过构造完全升序但乱序注入的 TCP 报文序列来测量各模式的插入耗时。
 const std = @import("std");
 const zlink = @import("zlink");
 
@@ -76,6 +84,7 @@ fn runOooBench(mode: zlink.config.OooMode, name: []const u8) !void {
     });
 }
 
+// 比较三种 TCP OOO 重组模式的性能：链表（list）、快速槽位（fast_slots）、位图分段（bitmap_segmented）
 test "bench: tcp ooo modes comparison" {
     std.debug.print("\n--- TCP OOO Performance Comparison ({d} pkts) ---\n", .{60});
     try runOooBench(.list, "Linked List (O(N))");

@@ -1,53 +1,94 @@
+/// UDP 会话表模块
+/// UDP session table module
+///
+/// 功能说明：
+/// - 定义 UDP 会话表的热/冷数据类型（UdpSessionEntry / UdpSession）
+/// - 支持 IPv4/IPv6 双栈
+/// - 精确连接哈希（四元组匹配）和通配符查找（仅端口匹配）
+/// - 提供 UDP 发送模板缓存，减少报文构建开销
+///
+/// 关键数据结构：
+/// - UdpSessionEntry: UDP 会话热数据
+/// - UdpSession: UDP 会话冷数据（含发送模板）
+/// - UdpProtocolTableV6: IPv6 UDP 精确和通配符哈希表
+/// - UdpTable: UDP 协议表包装
 const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
 const common = @import("common.zig");
 
+/// UDP 会话热数据（每次数据包处理都需要访问）
 pub const UdpSessionEntry = struct {
+    /// 最后接收数据的时间戳 (ns)
     last_rx_ns: u64 = 0,
+    /// 句柄索引
     slot_index: types.HandleIndex = 0,
+    /// Socket ID
     socket_id: types.SocketId = 0,
+    /// PCB ID
     pcb_id: types.PcbId = 0,
+    /// 连接代数（句柄验证）
     conn_generation: types.HandleGeneration = 0,
+    /// 监听器代数（句柄验证）
     listener_generation: types.HandleGeneration = 0,
+    /// 等待连接链表 next 指针
     next_pending: u32 = common.INVALID_IDX,
+    /// 哈希冲突链表 next 指针
     next: u32 = common.INVALID_IDX,
+    /// 监听器链表 next 指针
     next_listener: u32 = common.INVALID_IDX,
+    /// PCB 五元组键
     key: types.PcbKey = .{ .proto = .udp, .family = .ipv4, .local_ip = 0, .local_port = 0, .remote_ip = 0, .remote_port = 0 },
+    /// 地址族（IPv4/IPv6）
     addr_family: types.AddressFamily = .ipv4,
+    /// 会话状态
     state: common.SessionState = .closed,
+    /// 标志位
     flags: u8 = 0,
+    /// 会话是否在使用中
     in_use: bool = false,
 
+    /// 生成连接句柄
     pub fn connHandle(self: *const UdpSessionEntry) types.ConnHandle {
         return .{ .slot = self.slot_index, .generation = self.conn_generation };
     }
 };
 
+/// UDP 会话冷数据（低频访问字段，含发送模板）
 pub const UdpSession = struct {
+    /// 对端 MAC 地址（用于二层转发）
     dst_mac: [6]u8 = [_]u8{0} ** 6,
+    /// 对端 IPv4 地址
     remote_ip: u32 = 0,
+    /// 对端 IPv6 地址
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    /// 对端端口
     remote_port: u16 = 0,
+    /// UDP 发送报文模板（预构建头部，减少每次发送的开销）
     tx_template: [42]u8 = [_]u8{0} ** 42,
+    /// 发送模板是否有效
     tx_template_valid: bool = false,
 };
 
+/// IPv6 UDP 精确连接哈希表
 pub const UdpProtocolTableV6 = struct {
     allocator: std.mem.Allocator,
     buckets: []u32,
     mask: u32,
 
+    /// 初始化 IPv6 UDP 哈希表
     pub fn init(allocator: std.mem.Allocator, size: u32) !UdpProtocolTableV6 {
         const buckets = try allocator.alloc(u32, size);
         @memset(buckets, common.INVALID_IDX);
         return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
     }
 
+    /// 释放 IPv6 UDP 哈希表
     pub fn deinit(self: *UdpProtocolTableV6) void {
         self.allocator.free(self.buckets);
     }
 
+    /// 计算 IPv6 UDP 连接的哈希值
     pub fn hashKey(self: *const UdpProtocolTableV6, key: types.PcbKeyV6, seed: [16]u8) u32 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.asBytes(&key));
@@ -55,6 +96,7 @@ pub const UdpProtocolTableV6 = struct {
         return @as(u32, @intCast(h.final() & self.mask));
     }
 
+    /// 绑定 IPv6 UDP 连接到哈希表
     pub fn bind(self: *UdpProtocolTableV6, hot: []UdpSessionEntry, session: *UdpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
         const h1 = self.hashKey(key, seed);
         const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(UdpSessionEntry)));
@@ -68,6 +110,7 @@ pub const UdpProtocolTableV6 = struct {
         self.buckets[h1] = slot_idx;
     }
 
+    /// 解绑 IPv6 UDP 连接
     pub fn unbind(self: *UdpProtocolTableV6, hot: []UdpSessionEntry, session: *UdpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
         const h1 = self.hashKey(key, seed);
         const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(UdpSessionEntry)));
@@ -83,6 +126,7 @@ pub const UdpProtocolTableV6 = struct {
         session.next = common.INVALID_IDX;
     }
 
+    /// 查找 IPv6 UDP 精确连接
     pub fn find(self: *const UdpProtocolTableV6, hot: []UdpSessionEntry, cold: []UdpSession, key: types.PcbKeyV6, seed: [16]u8) ?*UdpSessionEntry {
         const h1 = self.hashKey(key, seed);
         var idx = self.buckets[h1];
@@ -96,6 +140,7 @@ pub const UdpProtocolTableV6 = struct {
         return null;
     }
 
+    /// 查找 IPv6 UDP 通配符连接（仅匹配本地端口）
     pub fn findWildcard(self: *const UdpProtocolTableV6, hot: []UdpSessionEntry, local_port: core.Port) ?*UdpSessionEntry {
         for (self.buckets) |head_idx| {
             var idx = head_idx;
@@ -111,9 +156,12 @@ pub const UdpProtocolTableV6 = struct {
     }
 };
 
+/// UDP 协议表包装
 pub const UdpTable = struct {
+    /// 内部的泛型协议表实例
     inner: common.ProtocolTable(.udp, UdpSessionEntry, UdpSession),
 
+    /// 初始化 UDP 协议表
     pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !UdpTable {
         return UdpTable{
             .inner = try common.ProtocolTable(.udp, UdpSessionEntry, UdpSession).init(allocator, size, max_sessions),

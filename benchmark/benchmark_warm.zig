@@ -58,6 +58,7 @@ const WARMUP_ITERS = 10_000;
 const BENCH_ITERS = 500_000;
 const BATCH = 64;
 
+// 预热基准：TCP 发送吞吐量（先 10K 预热消除 page fault，再 500K 计时）
 test "warm_tcp_tx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm TCP TX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
@@ -116,6 +117,7 @@ test "warm_tcp_tx" {
     std.debug.print("TCP TX [Warm, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B) [pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, gbps, payload.len, frame_bytes, stats.pool_alloc_failures, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
 }
 
+// 预热基准：UDP 接收吞吐量（先 10K 预热，再 500K 计时）
 test "warm_udp_rx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm UDP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
@@ -227,6 +229,7 @@ fn buildTcpFrame(seq: u32, ack: u32) [64]u8 {
     return frame;
 }
 
+// 预热基准：TCP 接收吞吐量（先 10K 预热，再 500K 计时）
 test "warm_tcp_rx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm TCP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });

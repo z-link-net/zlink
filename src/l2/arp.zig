@@ -34,26 +34,43 @@ pub const ARP_CACHE_SIZE = 1024;
 /// ARP cache timeout (nanoseconds, 30 seconds)
 pub const ARP_CACHE_TIMEOUT_NS = 30 * 1000 * 1000 * 1000;
 
+/// ARP 状态
+/// ARP state
 pub const ArpState = enum {
+    /// 未完成：已发出请求，等待响应
     incomplete,
+    /// 可达：地址映射已验证有效
     reachable,
+    /// 过期：需验证后才可使用
     stale,
+    /// 延迟：过期后短暂等待确认
     delay,
+    /// 探测：正在发送探测报文
     probe,
 };
 
+/// ARP 缓存条目
+/// ARP cache entry
 pub const ArpEntry = struct {
+    /// IP 地址
     ip: core.Ipv4Addr,
+    /// MAC 地址
     mac: core.MacAddr,
+    /// ARP 状态
     state: ArpState,
+    /// 最后更新时间（纳秒）
     updated_at: u64,
 
     // 挂起队列：当处于 incomplete 时，暂存待发送的 PacketBuf
+    /// 挂起的待发送数据包链表
     pending_queue: ?*mem.PacketBuf,
+    /// 重试次数
     retries: u8,
 
     // 兼容旧接口
+    /// 条目是否有效
     valid: bool,
+    /// 过期时间（纳秒）
     expires_at_ns: u64,
 };
 
@@ -145,6 +162,7 @@ pub const ArpCache = struct {
         };
     }
 
+    /// 释放 ARP 缓存占用的所有内存
     pub fn deinit(self: *ArpCache) void {
         self.allocator.free(self.entries);
         self.allocator.free(self.buckets);
@@ -223,7 +241,9 @@ pub const ArpCache = struct {
         return null;
     }
 
-    /// 内部获取条目并更新 LRU
+    /// 获取 ARP 条目并更新 LRU（将节点移动到链表头部）
+    /// 参数 ip: 目标 IP 地址
+    /// 返回: 指向 ARP 条目的指针，未找到则返回 null
     pub fn get(self: *ArpCache, ip: core.Ipv4Addr) ?*ArpEntry {
         if (self.findSlot(ip)) |res| {
             self.updateLru(res.idx);
@@ -248,6 +268,12 @@ pub const ArpCache = struct {
 
 
     /// 收到 ARP Reply 时的回放处理
+    /// 更新 ARP 条目并将挂起的待发送数据包发往发送队列
+    /// 参数 ip: 目标 IP 地址
+    /// 参数 mac: 目标 MAC 地址
+    /// 参数 now_ns: 当前时间（纳秒）
+    /// 参数 local_mac: 本地 MAC 地址
+    /// 参数 tx_ring: 发送环形队列
     pub fn onArpReply(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64, local_mac: core.MacAddr, tx_ring: *spsc_ring_mod.SpscRing) void {
         if (self.get(ip)) |entry| {
             entry.mac = mac;
@@ -270,6 +296,10 @@ pub const ArpCache = struct {
             }
         }
     }
+    /// 查找 ARP 条目（带过期检查）
+    /// 参数 ip: 目标 IP 地址
+    /// 参数 now_ns: 当前时间（纳秒）
+    /// 返回: 目标 MAC 地址，过期或未找到则返回 null
     pub fn lookup(self: *ArpCache, ip: core.Ipv4Addr, now_ns: u64) ?core.MacAddr {
         if (self.findSlot(ip)) |res| {
             const entry = &self.entries[res.idx];
@@ -287,6 +317,10 @@ pub const ArpCache = struct {
     }
 
     /// 获取或创建 incomplete 条目
+    /// 如果条目不存在则创建一个状态为 incomplete 的新条目
+    /// 参数 ip: 目标 IP 地址
+    /// 参数 now_ns: 当前时间（纳秒）
+    /// 返回: 指向 ARP 条目的指针
     pub fn getOrCreateIncomplete(self: *ArpCache, ip: core.Ipv4Addr, now_ns: u64) *ArpEntry {
         if (self.findSlot(ip)) |res| {
             self.updateLru(res.idx);
@@ -310,6 +344,9 @@ pub const ArpCache = struct {
     }
 
     /// 挂起报文到 ARP 条目
+    /// 当目标 IP 处于 unreachable 状态时，将数据包暂存到挂起队列
+    /// 参数 ip: 目标 IP 地址
+    /// 参数 pkt: 待发送的数据包
     pub fn queuePacket(self: *ArpCache, ip: core.Ipv4Addr, pkt: *mem.PacketBuf) void {
         if (self.get(ip)) |entry| {
             if (entry.state != .reachable) {
@@ -321,6 +358,10 @@ pub const ArpCache = struct {
     }
 
     /// 添加ARP条目
+    /// 如果条目已存在则更新，否则分配新槽位
+    /// 参数 ip: IP 地址
+    /// 参数 mac: MAC 地址
+    /// 参数 now_ns: 当前时间（纳秒）
     pub fn insert(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr, now_ns: u64) void {
         if (self.findSlot(ip)) |res| {
             const entry = &self.entries[res.idx];
@@ -348,6 +389,7 @@ pub const ArpCache = struct {
     }
 
     /// 删除ARP条目
+    /// 参数 ip: 要删除的 IP 地址
     pub fn remove(self: *ArpCache, ip: core.Ipv4Addr) void {
         if (self.findSlot(ip)) |res| {
             self.entries[res.idx].valid = false;
@@ -404,6 +446,8 @@ pub const ArpCache = struct {
         self.free_head = idx;
     }
 
+    /// 垃圾回收：清理过期条目
+    /// 参数 now_ns: 当前时间（纳秒）
     pub fn gc(self: *ArpCache, now_ns: u64) void {
         var idx = self.lru_tail;
         while (idx) |i| {

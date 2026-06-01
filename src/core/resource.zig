@@ -42,9 +42,13 @@ pub const ResourceUsage = struct {
 
 /// 资源限制检查结果
 pub const LimitResult = struct {
+    /// 是否允许通过限制检查
     allowed: bool,
+    /// 检查失败时的错误信息（允许通过时为 null）
     err: ?types.Error = null,
+    /// 当前资源使用量
     current: u32 = 0,
+    /// 资源限制上限
     limit: u32 = 0,
 };
 

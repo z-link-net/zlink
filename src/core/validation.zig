@@ -37,8 +37,11 @@ pub const TCP_HDR_MAX_LEN: usize = 60;
 
 /// 验证结果
 pub const ValidationResult = struct {
+    /// 验证是否通过
     valid: bool,
+    /// 验证失败时的错误码
     err: ?types.Error = null,
+    /// 验证失败时的原因描述
     reason: ?[]const u8 = null,
 };
 

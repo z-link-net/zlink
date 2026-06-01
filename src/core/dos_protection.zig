@@ -57,7 +57,9 @@ pub const DosProtectionConfig = struct {
 
 /// 速率计数器
 pub const RateCounter = struct {
+    /// 当前时间窗口内的计数
     count: u32 = 0,
+    /// 当前时间窗口的起始时间（纳秒）
     window_start_ns: u64 = 0,
 
     /// 检查并更新速率
@@ -84,11 +86,17 @@ pub const RateCounter = struct {
 
 /// DoS 防护管理器
 pub const DosProtector = struct {
+    /// DoS 防护配置
     config: DosProtectionConfig,
+    /// 连接速率计数器
     connection_rate: RateCounter = .{},
+    /// SYN 包速率计数器
     syn_rate: RateCounter = .{},
+    /// UDP 包速率计数器
     udp_rate: RateCounter = .{},
+    /// ICMP 包速率计数器
     icmp_rate: RateCounter = .{},
+    /// 当前半开连接数（用于 SYN Flood 防护）
     half_open_count: u32 = 0,
 
     /// 初始化 DoS 防护管理器

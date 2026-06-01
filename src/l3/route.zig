@@ -1,11 +1,26 @@
+/// IPv4 路由表模块
+/// IPv4 routing table module
+///
+/// 功能说明：
+/// - 基于 DXR 算法的 24-8 LPM（最长前缀匹配）路由表
+/// - Level 1: 前 24 位直接查找表（16MB）
+/// - Level 2: 后 8 位查找表（当掩码 > 24）
+/// - 支持增量热更新（RCU 风格）
+/// - O(1) 最长前缀匹配
 const std = @import("std");
 const core = @import("../core/types.zig");
 
+/// 路由表条目
 pub const RouteEntry = struct {
+    /// 前缀地址（网络字节序）
     prefix: core.Ipv4Addr,
+    /// 掩码长度
     mask_len: u8,
+    /// 网关地址（0 表示直连）
     gateway: core.Ipv4Addr, // 0 = directly connected
+    /// 出接口索引
     iface_idx: u32,
+    /// 路由度量值
     metric: u32,
 };
 
@@ -18,12 +33,19 @@ pub const RouteTable = struct {
     // dir24 存储的是直接下一跳索引，或者指向 dir8 的偏移量
     // 最高位 = 0: 表示直接命中，低 31 位是下一跳索引
     // 最高位 = 1: 表示掩码 > 24，低 31 位是 dir8_table 的索引基址
+    /// 24 位直接查找表
     dir24: ?[]u32,
+    /// 8 位扩展查找表
     dir8: std.ArrayList(u32),
+    /// 默认路由索引
     default_route_idx: u32 = 0,
 
+    /// 路由条目列表
     entries: std.ArrayList(RouteEntry),
 
+    /// 初始化路由表
+    /// 参数 allocator: 内存分配器
+    /// 返回: 初始化后的路由表指针
     pub fn init(allocator: std.mem.Allocator) !*RouteTable {
         const rt = try allocator.create(RouteTable);
         errdefer allocator.destroy(rt);
@@ -46,6 +68,7 @@ pub const RouteTable = struct {
         return rt;
     }
 
+    /// 释放路由表
     pub fn deinit(self: *RouteTable) void {
         if (self.dir24) |dir24| self.allocator.free(dir24);
         self.dir8.deinit(self.allocator);
@@ -66,6 +89,12 @@ pub const RouteTable = struct {
         return self.dir24.?;
     }
 
+    /// 添加路由条目
+    /// 参数 prefix: 前缀地址
+    /// 参数 mask_len: 掩码长度
+    /// 参数 gateway: 网关地址
+    /// 参数 iface_idx: 出接口索引
+    /// 参数 metric: 路由度量值
     pub fn addRoute(self: *RouteTable, prefix: core.Ipv4Addr, mask_len: u8, gateway: core.Ipv4Addr, iface_idx: u32, metric: u32) !void {
         if (mask_len > 32) return error.InvalidMask;
 
@@ -90,6 +119,9 @@ pub const RouteTable = struct {
         try self.incrementalUpdate(entry_idx);
     }
 
+    /// 删除路由条目
+    /// 参数 prefix: 前缀地址
+    /// 参数 mask_len: 掩码长度
     pub fn removeRoute(self: *RouteTable, prefix: core.Ipv4Addr, mask_len: u8) !void {
         if (mask_len > 32) return error.InvalidMask;
 
@@ -290,6 +322,8 @@ pub const RouteTable = struct {
     }
 
     /// O(1) 最长前缀匹配
+    /// 参数 ip: 目标 IP 地址
+    /// 返回: 匹配到的路由条目，未匹配则返回 null
     pub fn lookup(self: *const RouteTable, ip: core.Ipv4Addr) ?*const RouteEntry {
         const dir24 = self.dir24 orelse {
             if (self.default_route_idx == 0) return null;

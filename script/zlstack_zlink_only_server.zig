@@ -1,3 +1,13 @@
+/// ZLStack + ZLink 纯协议栈 HTTP 服务基准测试
+///
+/// 使用 zlstack 协议栈和 zlink 协议核心实现的 HTTP 服务端基准测试。
+/// 监听 8080 端口，接收 HTTP 请求并返回固定响应（200 OK），
+/// 支持批量 accept/recv/send 操作和性能快照采样。
+///
+/// 环境变量配置：
+/// - ZLWEBSERVER_BENCH_SNAPSHOT_DIR: 性能快照输出目录
+/// - ZLWEBSERVER_BENCH_SAMPLE_MS: 采样间隔（毫秒）
+/// - ZLSTACK_*: zlstack 协议栈配置选项
 const std = @import("std");
 const zlstack = @import("vendor_zlstack/lib.zig");
 const c = @cImport({

@@ -30,9 +30,13 @@ pub const Config = config_mod.Config;
 
 /// TX 发送上下文
 pub const TxSendCtx = struct {
+    /// 内存池，用于分配发送缓冲区
     pool: *pool_mod.Pool,
+    /// Engine 配置
     cfg: Config,
+    /// Engine 统计计数器
     stats: *event_mod.Stats,
+    /// 当前时间戳（纳秒），用于 RTT 计算等
     last_now_ns: u64,
 };
 

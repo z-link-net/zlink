@@ -49,6 +49,9 @@ pub const EchoMsg = struct {
     sequence: u16,
 };
 
+/// 解析 ICMPv6 Echo 消息
+/// 参数 buf: 缓冲区指针
+/// 返回: 解析后的 Echo 消息
 pub fn parseEcho(buf: *mem.Buffer) core.Error!EchoMsg {
     const data = mem.sliceConst(buf);
     if (data.len < 8) return core.Error.Invalid;
@@ -64,6 +67,7 @@ pub fn parseEcho(buf: *mem.Buffer) core.Error!EchoMsg {
     };
 }
 
+/// 计算 ICMPv6 伪首部校验和
 pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, payload: []const u8) u16 {
     return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_ICMPV6, src_ip, dst_ip, @intCast(payload.len), payload);
 }
@@ -71,6 +75,7 @@ pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, payload: []con
 /// 邻居请求消息
 /// Neighbor Solicitation message
 pub const NeighborSolicit = struct {
+    /// ICMPv6 头
     hdr: Icmpv6Hdr,
     /// 保留字段
     reserved: u32,
@@ -81,30 +86,49 @@ pub const NeighborSolicit = struct {
 /// 邻居通告消息
 /// Neighbor Advertisement message
 pub const NeighborAdvert = struct {
+    /// ICMPv6 头
     hdr: Icmpv6Hdr,
+    /// 标志位（Router/Solicited/Override）
     flags: u32,
+    /// 目标地址
     target_addr: core.Ipv6Addr,
 };
 
+/// 路由器请求消息
 pub const RouterSolicit = struct {
+    /// ICMPv6 头
     hdr: Icmpv6Hdr,
+    /// 保留字段
     reserved: u32,
 };
 
+/// 路由器通告消息
 pub const RouterAdvert = struct {
+    /// ICMPv6 头
     hdr: Icmpv6Hdr,
+    /// 跳数限制
     hop_limit: u8,
+    /// 标志位
     flags: u8,
+    /// 路由器生命周期（秒）
     router_lifetime: u16,
+    /// 可达时间（毫秒）
     reachable_time: u32,
+    /// 重传定时器（毫秒）
     retrans_timer: u32,
 };
 
+/// 前缀信息选项
 pub const PrefixInfo = struct {
+    /// 前缀长度
     prefix_len: u8,
+    /// 标志位
     flags: u8,
+    /// 有效生命周期
     valid_lifetime: u32,
+    /// 首选生命周期
     preferred_lifetime: u32,
+    /// 前缀地址
     prefix: core.Ipv6Addr,
 };
 
@@ -233,6 +257,8 @@ fn ipv6AddrsEqual(a: core.Ipv6Addr, b: core.Ipv6Addr) bool {
 }
 
 /// 解析ICMPv6头
+/// 参数 buf: 缓冲区指针
+/// 返回: ICMPv6 头结构
 pub fn parse(buf: *mem.Buffer) core.Error!Icmpv6Hdr {
     if (buf.data_len < 4) return core.Error.Invalid;
 
@@ -245,6 +271,8 @@ pub fn parse(buf: *mem.Buffer) core.Error!Icmpv6Hdr {
 }
 
 /// 写入ICMPv6头
+/// 参数 buf: 缓冲区指针
+/// 参数 hdr: ICMPv6 头结构
 pub fn write(buf: *mem.Buffer, hdr: Icmpv6Hdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, 4);
     hdr_space[0] = hdr.msg_type;
@@ -253,6 +281,12 @@ pub fn write(buf: *mem.Buffer, hdr: Icmpv6Hdr) core.Error!void {
 }
 
 /// 构建Echo Request消息
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 dst_ip: 目标 IPv6 地址
+/// 参数 identifier: 标识符
+/// 参数 sequence: 序列号
+/// 参数 payload: 负载数据
+/// 参数 buf: 缓冲区指针
 pub fn buildEchoRequest(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
     try mem.copyFrom(buf, payload);
 
@@ -268,6 +302,12 @@ pub fn buildEchoRequest(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier
 }
 
 /// 构建Echo Reply消息
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 dst_ip: 目标 IPv6 地址
+/// 参数 identifier: 标识符
+/// 参数 sequence: 序列号
+/// 参数 payload: 负载数据
+/// 参数 buf: 缓冲区指针
 pub fn buildEchoReply(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier: u16, sequence: u16, payload: []const u8, buf: *mem.Buffer) core.Error!void {
     try mem.copyFrom(buf, payload);
 
@@ -283,6 +323,8 @@ pub fn buildEchoReply(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier: 
 }
 
 /// 构建邻居请求消息
+/// 参数 target: 目标 IPv6 地址
+/// 参数 buf: 缓冲区指针
 pub fn buildNeighborSolicit(target: core.Ipv6Addr, buf: *mem.Buffer) core.Error!void {
     const hdr_space = try mem.prepend(buf, 24);
     hdr_space[0] = ICMPV6_NEIGHBOR_SOLICIT;
@@ -293,6 +335,11 @@ pub fn buildNeighborSolicit(target: core.Ipv6Addr, buf: *mem.Buffer) core.Error!
 }
 
 /// 构建邻居通告消息
+/// 参数 target: 目标 IPv6 地址
+/// 参数 mac: 目标链路层地址（MAC）
+/// 参数 is_router: 是否为路由器
+/// 参数 solicited: 是否为请求响应
+/// 参数 buf: 缓冲区指针
 pub fn buildNeighborAdvert(target: core.Ipv6Addr, mac: core.MacAddr, is_router: bool, solicited: bool, buf: *mem.Buffer) core.Error!void {
     var flags: u32 = 0;
     if (is_router) flags |= 0x80000000;
@@ -313,6 +360,11 @@ pub fn buildNeighborAdvert(target: core.Ipv6Addr, mac: core.MacAddr, is_router: 
     @memcpy(opt_space[26..32], &mac);
 }
 
+/// 构建路由器请求消息（含源链路层地址选项）
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 dst_ip: 目标 IPv6 地址
+/// 参数 src_mac: 源 MAC 地址
+/// 参数 buf: 缓冲区指针
 pub fn buildRouterSolicit(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, src_mac: core.MacAddr, buf: *mem.Buffer) core.Error!void {
     const opt_space = try mem.prepend(buf, 8);
     opt_space[0] = NDP_OPT_SRC_LINK_ADDR;
@@ -329,6 +381,10 @@ pub fn buildRouterSolicit(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, src_mac:
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
+/// 构建路由器请求消息（不含选项）
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 dst_ip: 目标 IPv6 地址
+/// 参数 buf: 缓冲区指针
 pub fn buildRouterSolicitNoOption(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, buf: *mem.Buffer) core.Error!void {
     const hdr_space = try mem.prepend(buf, 8);
     hdr_space[0] = ICMPV6_ROUTER_SOLICIT;
@@ -340,6 +396,16 @@ pub fn buildRouterSolicitNoOption(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, 
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
+/// 构建路由器通告消息
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 dst_ip: 目标 IPv6 地址
+/// 参数 hop_limit: 跳数限制
+/// 参数 is_router: 是否为路由器
+/// 参数 lifetime: 路由器生命周期（秒）
+/// 参数 reachable_time: 可达时间（毫秒）
+/// 参数 retrans_timer: 重传定时器（毫秒）
+/// 参数 src_mac: 源 MAC 地址
+/// 参数 buf: 缓冲区指针
 pub fn buildRouterAdvert(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, hop_limit: u8, is_router: bool, lifetime: u16, reachable_time: u32, retrans_timer: u32, src_mac: core.MacAddr, buf: *mem.Buffer) core.Error!void {
     const opt_space = try mem.prepend(buf, 8);
     opt_space[0] = NDP_OPT_SRC_LINK_ADDR;
@@ -361,6 +427,9 @@ pub fn buildRouterAdvert(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, hop_limit
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
+/// 解析路由器请求消息
+/// 参数 data: 数据切片
+/// 返回: 路由器请求消息结构
 pub fn parseRouterSolicit(data: []const u8) core.Error!RouterSolicit {
     if (data.len < 8) return core.Error.Invalid;
     return RouterSolicit{
@@ -373,6 +442,9 @@ pub fn parseRouterSolicit(data: []const u8) core.Error!RouterSolicit {
     };
 }
 
+/// 解析路由器通告消息
+/// 参数 data: 数据切片
+/// 返回: 路由器通告消息结构
 pub fn parseRouterAdvert(data: []const u8) core.Error!RouterAdvert {
     if (data.len < 16) return core.Error.Invalid;
     return RouterAdvert{
@@ -389,6 +461,9 @@ pub fn parseRouterAdvert(data: []const u8) core.Error!RouterAdvert {
     };
 }
 
+/// 解析前缀信息选项
+/// 参数 data: 数据切片
+/// 返回: 前缀信息结构
 pub fn parsePrefixInfo(data: []const u8) core.Error!PrefixInfo {
     if (data.len < 32) return core.Error.Invalid;
     var prefix: core.Ipv6Addr = undefined;
@@ -403,6 +478,11 @@ pub fn parsePrefixInfo(data: []const u8) core.Error!PrefixInfo {
 }
 
 /// 处理ICMPv6消息
+/// 自动处理路由器请求/通告、邻居请求/通告等 NDP 消息
+/// 参数 cache: 邻居缓存
+/// 参数 buf: 缓冲区指针
+/// 参数 src_ip: 源 IPv6 地址
+/// 参数 now_ns: 当前时间（纳秒）
 pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr, now_ns: u64) core.Error!void {
     const hdr = try parse(buf);
     const data = mem.slice(buf);

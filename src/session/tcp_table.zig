@@ -1,3 +1,11 @@
+/// TCP 会话表模块
+/// TCP session table module
+///
+/// 功能说明：
+/// - 定义 TCP 会话表的热/冷数据类型（TcpSessionEntry / TcpSession）
+/// - 实现 TCP 特定的会话查找函数和 PCB 索引管理
+/// - 支持 IPv6 精确连接哈希表（独立哈希，避免 IPv4/IPv6 互相干扰）
+/// - 提供句柄生成、PCB 索引/去索引等辅助函数
 const std = @import("std");
 const core = @import("../core/types.zig");
 const types = @import("types.zig");
@@ -5,34 +13,55 @@ const common = @import("common.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 
+/// TCP 会话热数据（每次数据包处理都需要访问）
 pub const TcpSessionEntry = struct {
+    /// 最后接收数据的时间戳 (ns)
     last_rx_ns: u64 = 0,
+    /// 句柄索引
     slot_index: types.HandleIndex = 0,
+    /// Socket ID
     socket_id: types.SocketId = 0,
+    /// PCB ID（用于定时器查找）
     pcb_id: types.PcbId = 0,
+    /// 连接代数（句柄验证）
     conn_generation: types.HandleGeneration = 0,
+    /// 监听器代数（句柄验证）
     listener_generation: types.HandleGeneration = 0,
+    /// 等待连接链表 next 指针
     next_pending: u32 = common.INVALID_IDX,
+    /// 哈希冲突链表 next 指针
     next: u32 = common.INVALID_IDX,
+    /// 监听器链表 next 指针
     next_listener: u32 = common.INVALID_IDX,
+    /// PCB 五元组键
     key: types.PcbKey = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = 0, .remote_ip = 0, .remote_port = 0 },
+    /// 地址族（IPv4/IPv6）
     addr_family: types.AddressFamily = .ipv4,
+    /// 引擎内部会话状态
     state: common.SessionState = .closed,
+    /// TCP 协议状态
     tcp_state: types.TcpState = .closed,
+    /// 快速路径掩码（用于快速匹配期望的序列号）
     fast_path_mask: u32 = 0,
+    /// 快速路径期望序列号
     fast_path_expected: u32 = 0,
+    /// 会话是否在使用中
     in_use: bool = false,
 
+    /// 生成连接句柄
     pub fn connHandle(self: *const TcpSessionEntry) types.ConnHandle {
         return .{ .slot = self.slot_index, .generation = self.conn_generation };
     }
 
+    /// 生成监听器句柄
     pub fn listenerHandle(self: *const TcpSessionEntry) types.ListenerHandle {
         return .{ .slot = self.slot_index, .generation = self.listener_generation };
     }
 };
 
+/// TCP 会话冷数据（仅在连接建立/关闭时访问，或低频访问的字段）
 pub const TcpSession = struct {
+    /// 等待接受连接的回调信息
     pub const PendingAccept = struct {
         local_ip: u32 = 0,
         remote_ip: u32 = 0,
@@ -41,56 +70,105 @@ pub const TcpSession = struct {
         rcv_nxt: u32 = 0,
         peer_mac: [6]u8 = [_]u8{0} ** 6,
     };
+    /// 最大等待接受连接数
     pub const MAX_PENDING_ACCEPTS: u16 = 16384;
 
+    /// 未确认的最小序列号（最老的未确认字节）
     snd_una: u32 = 0,
+    /// 下一个要发送的序列号
     snd_nxt: u32 = 0,
+    /// 发送窗口大小
     snd_wnd: u32 = 0,
+    /// 期望接收的下一个序列号
     rcv_nxt: u32 = 0,
+    /// 接收窗口大小
     rcv_wnd: u32 = 0,
+    /// 初始发送序列号
     iss: u32 = 0,
+    /// 最后确认的序列号
     last_ack: u32 = 0,
+    /// Duplicate ACK 计数
     dup_ack_cnt: u8 = 0,
+    /// 重传计数
     retrans_count: u8 = 0,
+    /// 是否已发送快速重传
     fast_retx_sent: bool = false,
+    /// 是否启用 SACK
     sack_permitted: bool = false,
+    /// 重传超时时间 (ns)
     rto: u64 = 0,
+    /// 平滑 RTT
     srtt: u32 = 0,
+    /// RTT 方差
     rttvar: u32 = 0,
+    /// 接收到的 SACK 块数组
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
+    /// SACK 块数量
     recv_sack_blocks_len: u8 = 0,
+    /// 重传链表头
     rtx_list: ?*buffer_mod.PacketBuf = null,
+    /// 重传链表尾
     rtx_tail: ?*buffer_mod.PacketBuf = null,
+    /// 乱序链表头
     ooo_list: ?*buffer_mod.PacketBuf = null,
+    /// 乱序数据总字节数
     ooo_bytes: u32 = 0,
+    /// 快速乱序槽位（8 个固定槽位）
     ooo_slots: [8]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 8,
+    /// 位图乱序槽位占用标记
     ooo_bitmap: u64 = 0,
+    /// 位图乱序基索引
     ooo_bitmap_base: u8 = 0,
+    /// 位图乱序数据槽位（64 个槽位）
     ooo_bitmap_slots: [64]?*buffer_mod.PacketBuf = [_]?*buffer_mod.PacketBuf{null} ** 64,
+    /// 最近收到的 TSval
     ts_recent: u32 = 0,
+    /// TS_recent 更新时间戳
     ts_recent_update: u64 = 0,
+    /// Keepalive 探测次数
     keepalive_probe_count: u8 = 0,
+    /// 未确认的报文数量
     unacked_pkts: u32 = 0,
+    /// 是否启用时间戳选项
     ts_enabled: bool = false,
+    /// 是否启用窗口缩放
     wscale_ok: bool = false,
+    /// 发送窗口缩放因子
     snd_wscale: u8 = 0,
+    /// 接收窗口缩放因子
     rcv_wscale: u8 = 0,
+    /// 对端 MAC 地址（用于二层转发）
     dst_mac: [6]u8 = [_]u8{0} ** 6,
+    /// 对端 IPv6 地址
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    /// 等待接受连接的回调请求环
     pending_accepts: [MAX_PENDING_ACCEPTS]PendingAccept = [_]PendingAccept{.{}} ** MAX_PENDING_ACCEPTS,
+    /// 等待接受连接环头指针
     pending_accept_head: u16 = 0,
+    /// 等待接受连接环长度
     pending_accept_len: u16 = 0,
+    /// 待处理连接的本地 IP
     pending_local_ip: u32 = 0,
+    /// 待处理连接的远程 IP
     pending_remote_ip: u32 = 0,
+    /// 待处理连接的远程 IPv6
     pending_remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    /// 待处理连接的远程端口
     pending_remote_port: u16 = 0,
+    /// 待处理连接的接收序列号
     pending_rcv_nxt: u32 = 0,
+    /// 待处理连接的对端 MAC
     pending_peer_mac: [6]u8 = [_]u8{0} ** 6,
+    /// 是否有待处理连接
     pending_valid: bool = false,
+    /// ACK 报文模板
     ack_template: [54]u8 = [_]u8{0} ** 54,
+    /// ACK 模板是否有效
     ack_template_valid: bool = false,
+    /// ACK 模板头部预留空间
     ack_template_headroom: u16 = 0,
 
+    /// 将待接受连接信息入队（用于 listen 场景回调通知）
     pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
         const limit = @min(max_limit, MAX_PENDING_ACCEPTS);
         if (self.pending_accept_len >= limit) return false;
@@ -100,6 +178,7 @@ pub const TcpSession = struct {
         return true;
     }
 
+    /// 出队等待接受连接信息
     pub fn popPendingAccept(self: *TcpSession) ?PendingAccept {
         if (self.pending_accept_len == 0) return null;
         const idx = self.pending_accept_head;
@@ -111,21 +190,26 @@ pub const TcpSession = struct {
     }
 };
 
+/// IPv6 TCP 精确连接哈希表
+/// 独立于 IPv4 的哈希表，避免 IPv4/IPv6 互相干扰
 pub const TcpProtocolTableV6 = struct {
     allocator: std.mem.Allocator,
     buckets: []u32,
     mask: u32,
 
+    /// 初始化 IPv6 哈希表
     pub fn init(allocator: std.mem.Allocator, size: u32) !TcpProtocolTableV6 {
         const buckets = try allocator.alloc(u32, size);
         @memset(buckets, common.INVALID_IDX);
         return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
     }
 
+    /// 释放 IPv6 哈希表
     pub fn deinit(self: *TcpProtocolTableV6) void {
         self.allocator.free(self.buckets);
     }
 
+    /// 计算 IPv6 连接的哈希值
     pub fn hashKey(self: *const TcpProtocolTableV6, key: types.PcbKeyV6, seed: [16]u8) u32 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.asBytes(&key));
@@ -214,9 +298,12 @@ pub const TcpProtocolTableV6 = struct {
     }
 };
 
+/// TCP 协议表包装
 pub const TcpTable = struct {
+    /// 内部的泛型协议表实例
     inner: common.ProtocolTable(.tcp, TcpSessionEntry, TcpSession),
 
+    /// 初始化 TCP 协议表
     pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !TcpTable {
         return TcpTable{
             .inner = try common.ProtocolTable(.tcp, TcpSessionEntry, TcpSession).init(allocator, size, max_sessions),
@@ -270,6 +357,7 @@ pub const TcpTable = struct {
     }
 };
 
+/// 索引 PCB ID → 槽位映射（开放寻址法，支持墓碑标记删除）
 pub fn indexTcpPcb(pcb_index: []u32, session: *const TcpSessionEntry) void {
     if (session.pcb_id == types.PCB_ID_INVALID) return;
 
@@ -296,6 +384,7 @@ pub fn indexTcpPcb(pcb_index: []u32, session: *const TcpSessionEntry) void {
     if (first_tombstone != common.INVALID_IDX) pcb_index[first_tombstone] = slot_idx;
 }
 
+/// 移除 PCB ID 索引（标记为墓碑）
 pub fn removeTcpPcbIndex(pcb_index: []u32, pcb_id: types.PcbId, slot_idx: u32) void {
     if (pcb_id == types.PCB_ID_INVALID) return;
 
@@ -313,6 +402,7 @@ pub fn removeTcpPcbIndex(pcb_index: []u32, pcb_id: types.PcbId, slot_idx: u32) v
     }
 }
 
+/// 根据 PCB ID 查找 TCP 会话（使用开放寻址哈希查找）
 pub fn getByPcb(pcb_index: []const u32, tcp_hot: []const TcpSessionEntry, pcb_id: types.PcbId) ?*TcpSessionEntry {
     if (pcb_id == types.PCB_ID_INVALID) return null;
     const mask: u32 = @as(u32, @intCast(pcb_index.len - 1));

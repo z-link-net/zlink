@@ -23,10 +23,15 @@ const ipv6_mod = @import("../l3/ipv6.zig");
 
 /// ICMP 处理上下文（engine.zig 传入的最小字段集合）
 pub const IcmpCtx = struct {
+    /// 内存池，用于分配 ICMP 回复包缓冲区
     pool: *pool_mod.Pool,
+    /// 发送 Ring，ICMP 回复包将入队至此
     tx_ring: *@import("../mem/spsc_ring.zig").SpscRing,
+    /// Engine 配置
     cfg: @import("config.zig").Config,
+    /// Engine 统计计数器
     stats: *event_mod.Stats,
+    /// 数据包头部预留空间（字节），用于 L2/L3/L4 头部写入
     packet_headroom: u16,
 };
 

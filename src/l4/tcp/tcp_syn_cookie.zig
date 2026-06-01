@@ -1,14 +1,33 @@
+/// TCP SYN Cookie 模块
+/// TCP SYN Cookie module
+///
+/// 功能说明：
+/// - 使用 SYN Cookie 机制防御 SYN Flood 攻击
+/// - 基于 SipHash 生成和验证 Cookie
+/// - 通过时间槽机制限制重放窗口
+/// - 无状态的连接建立验证，服务端无需为半连接分配资源
+///
+/// 算法说明：
+/// - 使用 SipHash(1,3) 对四元组(源IP、目的IP、源端口、目的端口)和时间槽进行哈希
+/// - 将哈希结果作为初始序列号(ISN)返回
+/// - 验证时检查 ACK-1 是否等于 ISN，支持当前和前 N 个时间槽
 const std = @import("std");
 const builtin = @import("builtin");
 
 /// 简易 SipHash 实现
 const SipHash = std.crypto.auth.siphash.SipHash128(1, 3);
 
+/// SYN Cookie 结构
+/// 包含密钥、时间槽配置和可接受的时间槽数量
 pub const SynCookie = struct {
+    /// 密钥
     secret_key: [16]u8,
+    /// 每个时间槽的秒数
     slot_seconds: u64,
+    /// 可接受的时间槽数量（用于验证时放宽窗口）
     accepted_slots: u32,
 
+    /// 初始化 SYN Cookie
     pub fn init(key: [16]u8, slot_seconds: u64, accepted_slots: u32) SynCookie {
         return .{
             .secret_key = key,
@@ -17,12 +36,13 @@ pub const SynCookie = struct {
         };
     }
 
-    /// 计算当前时间槽（例如每 64 秒一个槽）
+    /// 计算当前时间槽索引
     pub fn getTimestampSlot(self: *const SynCookie, now_ns: u64) u32 {
         return @intCast(now_ns / (self.slot_seconds * std.time.ns_per_s));
     }
 
     /// 生成 SYN Cookie ISN
+    /// 对四元组和时间槽使用 SipHash 计算哈希值
     pub fn generate(self: *const SynCookie, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, slot: u32) u32 {
         var hasher = SipHash.init(&self.secret_key);
         hasher.update(std.mem.asBytes(&src_ip));

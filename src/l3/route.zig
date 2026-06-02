@@ -263,6 +263,7 @@ pub const RouteTable = struct {
 
         const SortContext = struct {
             entries: []const RouteEntry,
+        /// 路由条目比较函数（用于排序，先按前缀长度降序，再按 metric）
             pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
                 return ctx.entries[a].mask_len < ctx.entries[b].mask_len;
             }

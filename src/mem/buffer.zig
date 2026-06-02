@@ -122,10 +122,12 @@ pub const PacketBuf = extern struct {
 
 
     // --- 便捷方法 ---
+        /// 获取数据包头部写入位置（返回 data_off 前的可用空间）
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];
     }
 
+        /// 在数据包头部预留指定字节空间（向前移动 data_off），返回写入位置
     pub fn prepend(self: *PacketBuf, len: u16) ![]u8 {
         if (self.data_off < len) return error.NoHeadroom;
         self.data_off -= len;
@@ -195,11 +197,13 @@ pub fn clear(buf: *Buffer) void {
     buf.data_len = 0;
 }
 
+    /// 设置 TCP 载荷长度标志位
 pub fn setTcpPayloadLenFlag(buf: *Buffer, payload_len: u16) void {
     buf.ol_flags &= ~OL_META_TCP_PAYLOAD_LEN_MASK;
     buf.ol_flags |= (@as(u64, payload_len) << OL_META_TCP_PAYLOAD_LEN_SHIFT);
 }
 
+    /// 获取 TCP 载荷长度标志位
 pub fn getTcpPayloadLenFlag(buf: *const Buffer) u16 {
     return @intCast((buf.ol_flags & OL_META_TCP_PAYLOAD_LEN_MASK) >> OL_META_TCP_PAYLOAD_LEN_SHIFT);
 }

@@ -867,6 +867,7 @@ fn countActiveUdpSessions(self: anytype) u32 {
     return stats_impl.countActiveUdpSessions(&self.sessions);
 }
 
+/// 统计活跃 TCP 连接数（当前已建立的 TCP 连接总数）
 pub fn countActiveTcpConnections(self: anytype) u32 {
     return stats_impl.countActiveTcpConnections(&self.sessions);
 }

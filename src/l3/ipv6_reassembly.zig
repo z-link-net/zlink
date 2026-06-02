@@ -31,6 +31,7 @@ pub const ReassemblyKey = struct {
     /// 分片标识符
     id: u32,
 
+        /// 比较两个 IPv6 分片重组键是否相等
     pub fn eql(self: ReassemblyKey, other: ReassemblyKey) bool {
         return ipv6AddrsEqual(self.src, other.src) and ipv6AddrsEqual(self.dst, other.dst) and self.id == other.id;
     }
@@ -48,6 +49,7 @@ pub const ReassemblyHashContext = struct {
         h.update(std.mem.asBytes(&key.id));
         return h.final();
     }
+        /// 比较两个 IPv6 分片重组键是否相等（非泛型版本）
     pub fn eql(self: ReassemblyHashContext, a: ReassemblyKey, b: ReassemblyKey) bool {
         _ = self;
         return a.eql(b);
@@ -183,6 +185,7 @@ pub const ReassemblyBuffer = struct {
         self.entries.deinit();
     }
 
+        /// 添加 IPv6 分片到重组缓冲区，返回重组状态
     pub fn addFragment(self: *ReassemblyBuffer, pkt: *mem.PacketBuf, frag_offset_from_hdr: u16, more: bool, frag_id: u32, next_header: u8, src: core.Ipv6Addr, dst: core.Ipv6Addr, payload_offset: u16, payload_len: u16, now_ns: u64, pool: *pool_mod.Pool) core.Error!?*mem.PacketBuf {
         const key = ReassemblyKey{
             .src = src,

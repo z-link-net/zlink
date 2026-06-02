@@ -1,5 +1,6 @@
 const std = @import("std");
 
+    /// 轮询单个事件（单线程优化版本，无锁）
 pub fn pollEvent(engine: anytype, comptime max_pending_events: usize) ?@TypeOf(engine.events.pending_events[0]) {
     if (engine.events.pending_event_count == 0) return null;
     const idx = engine.events.pending_event_head;
@@ -19,6 +20,7 @@ pub fn pollEvent(engine: anytype, comptime max_pending_events: usize) ?@TypeOf(e
     return ev;
 }
 
+    /// 批量轮询事件（单线程优化版本，无锁）
 pub fn pollEvents(engine: anytype, comptime max_pending_events: usize, out: anytype) usize {
     var count: usize = 0;
     while (count < out.len) : (count += 1) {
@@ -27,6 +29,7 @@ pub fn pollEvents(engine: anytype, comptime max_pending_events: usize, out: anyt
     return count;
 }
 
+    /// 轮询单个事件（动态分发版本，支持多线程）
 pub fn pollEventDynamic(engine: anytype) ?@TypeOf(engine.events.pending_events[0]) {
     if (engine.events.pending_event_count == 0) return null;
     const idx = engine.events.pending_event_head;
@@ -46,6 +49,7 @@ pub fn pollEventDynamic(engine: anytype) ?@TypeOf(engine.events.pending_events[0
     return ev;
 }
 
+    /// 批量轮询事件（动态分发版本，支持多线程）
 pub fn pollEventsDynamic(engine: anytype, out: anytype) usize {
     var count: usize = 0;
     while (count < out.len) : (count += 1) {

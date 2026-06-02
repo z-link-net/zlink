@@ -6,6 +6,7 @@
 const std = @import("std");
 const zlink = @import("lib.zig");
 
+/// 程序入口点（仅占位，非核心运行时）
 pub fn main() !void {
     _ = zlink;
 

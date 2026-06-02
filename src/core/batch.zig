@@ -21,18 +21,21 @@ pub const BATCH_SIZE: usize = if (@hasDecl(build_options, "batch_size")) build_o
 
 /// 批处理描述符
 /// Batch descriptor
+///
+/// 描述单个数据包的元信息，包括缓冲区引用、端口信息和处理状态。
+/// 在批处理生命周期中，每个条目对应一个待处理的数据包。
 pub const BatchDesc = struct {
-    /// 缓冲区指针
+    /// 缓冲区指针（引用计数缓冲区，零拷贝传递）
     buf: *mem.Buffer,
-    /// 数据包长度
+    /// 数据包有效载荷长度（字节）
     pkt_len: u16,
-    /// 输入端口/队列
+    /// 输入端口号 / 入向队列标识
     in_port: u16,
-    /// 输出端口/队列
+    /// 输出端口号 / 出向队列标识
     out_port: u16,
-    /// 处理标志
+    /// 批处理标志位（如 BATCH_FLAG_DROP / TX / RX / FORWARD）
     flags: u16,
-    /// 错误码
+    /// 可选错误码，处理过程中出错时设置
     err: ?core.Error,
 };
 
@@ -67,33 +70,33 @@ pub const Batch = struct {
         self.count += 1;
     }
 
-    /// 清空批处理
+    /// 清空批处理，重置条目计数为 0（不释放缓冲区引用）
     pub fn clear(self: *Batch) void {
         self.count = 0;
     }
 
-    /// 获取有效条目数
+    /// 获取当前有效条目数
     pub fn len(self: *const Batch) usize {
         return self.count;
     }
 
-    /// 检查是否为空
+    /// 检查批处理是否为空（无待处理条目）
     pub fn isEmpty(self: *const Batch) bool {
         return self.count == 0;
     }
 
-    /// 检查是否已满
+    /// 检查批处理是否已满（达到 BATCH_SIZE 上限）
     pub fn isFull(self: *const Batch) bool {
         return self.count >= BATCH_SIZE;
     }
 
-    /// 获取指定索引的条目
+    /// 获取指定索引的条目描述符指针，越界时返回 null
     pub fn get(self: *Batch, idx: usize) ?*BatchDesc {
         if (idx >= self.count) return null;
         return &self.descs[idx];
     }
 
-    /// 标记条目为丢弃
+    /// 标记指定索引的条目为丢弃，并记录错误原因
     pub fn markDrop(self: *Batch, idx: usize, err: core.Error) void {
         if (idx < self.count) {
             self.descs[idx].flags |= BATCH_FLAG_DROP;
@@ -101,7 +104,7 @@ pub const Batch = struct {
         }
     }
 
-    /// 设置输出端口
+    /// 设置指定索引条目的输出端口号
     pub fn setOutPort(self: *Batch, idx: usize, port: u16) void {
         if (idx < self.count) {
             self.descs[idx].out_port = port;
@@ -118,10 +121,13 @@ pub const BATCH_FLAG_FORWARD: u16 = 0x0008;
 
 /// 零拷贝切片视图
 /// Zero-copy slice view
+///
+/// 提供对数据包缓冲区的零拷贝只读访问。
+/// 通过指针+长度对避免数据复制，支持高效的子视图切片操作。
 pub const SliceView = struct {
-    /// 数据指针
+    /// 数据指针（指向缓冲区有效数据起始位置）
     ptr: [*]const u8,
-    /// 数据长度
+    /// 数据长度（字节数）
     len: usize,
 
     /// 获取切片
@@ -138,7 +144,10 @@ pub const SliceView = struct {
     }
 };
 
-/// 从缓冲区创建零拷贝视图
+/// 从缓冲区创建零拷贝切片视图
+///
+/// 根据 Buffer 的数据偏移和有效数据长度，构造 SliceView 以提供只读访问。
+/// 调用方需保证 Buffer 在视图生命周期内有效。
 pub fn viewFromBuffer(buf: *const mem.Buffer) SliceView {
     return SliceView{
         .ptr = buf.buf_addr + buf.data_off,
@@ -146,8 +155,11 @@ pub fn viewFromBuffer(buf: *const mem.Buffer) SliceView {
     };
 }
 
-/// 批处理统计
-/// Batch statistics
+/// 批处理统计信息
+/// Batch processing statistics
+///
+/// 追踪批处理管道的性能指标，包括吞吐量、丢弃率和错误计数。
+/// 每次 finish() 调用时自动更新统计值。
 pub const BatchStats = struct {
     /// 处理的数据包总数
     total_packets: u64,
@@ -157,9 +169,10 @@ pub const BatchStats = struct {
     dropped_packets: u64,
     /// 错误数
     errors: u64,
-    /// 最大批次大小
+    /// 最大批次大小（峰值）
     max_batch_size: usize,
 
+    /// 初始化批处理统计，所有计数器置零
     pub fn init() BatchStats {
         return BatchStats{
             .total_packets = 0,
@@ -170,6 +183,8 @@ pub const BatchStats = struct {
         };
     }
 
+    /// 用一批已完成处理的数据更新统计信息
+    /// 累加总包数、批次数，更新峰值批次大小，并统计丢弃和错误
     pub fn update(self: *BatchStats, batch: *const Batch) void {
         self.total_packets += batch.count;
         self.total_batches += 1;
@@ -199,6 +214,7 @@ pub const BatchCtx = struct {
     /// 统计信息
     stats: BatchStats,
 
+    /// 初始化批处理上下文，创建空的 RX/TX 批次和初始统计信息
     pub fn init() BatchCtx {
         return BatchCtx{
             .rx_batch = Batch.init(),
@@ -207,13 +223,13 @@ pub const BatchCtx = struct {
         };
     }
 
-    /// 重置批次
+    /// 重置批次，清空 RX 和 TX 批次（为下一轮处理做准备）
     pub fn reset(self: *BatchCtx) void {
         self.rx_batch.clear();
         self.tx_batch.clear();
     }
 
-    /// 完成批次处理
+    /// 完成本轮批次处理，更新统计信息
     pub fn finish(self: *BatchCtx) void {
         self.stats.update(&self.rx_batch);
         self.stats.update(&self.tx_batch);
@@ -221,17 +237,27 @@ pub const BatchCtx = struct {
 };
 
 /// 批量处理函数类型
+///
+/// 每个处理阶段通过此函数签名处理一个 Batch 的数据包。
+/// - ctx:  批处理上下文，包含 RX/TX 批次和统计信息
+/// - batch: 当前待处理的输入/输出批次
+/// - 返回:  成功返回 void，失败返回 core.Error
 pub const BatchHandler = fn (*BatchCtx, *Batch) core.Error!void;
 
 /// 批量处理管道
+///
+/// 将多个 BatchHandler 串联为处理管线，按注册顺序依次执行。
+/// 每个处理器接收上一阶段的输出作为输入，形成流水线处理模型。
 pub const BatchPipeline = struct {
-    /// 处理器数组
+    /// 处理器函数指针数组（最多 MAX_HANDLERS 个）
     handlers: [MAX_HANDLERS]?*const anyopaque,
-    /// 处理器数量
+    /// 当前已注册的处理器数量
     count: usize,
 
+    /// 最大处理器数量（限制管道深度，防止栈溢出）
     pub const MAX_HANDLERS: usize = 8;
 
+    /// 初始化空管道，所有槽位置为 null
     pub fn init() BatchPipeline {
         return BatchPipeline{
             .handlers = [_]?*const anyopaque{null} ** MAX_HANDLERS,
@@ -239,12 +265,15 @@ pub const BatchPipeline = struct {
         };
     }
 
+    /// 注册处理器到管道末尾
+    /// 当管道已满（count >= MAX_HANDLERS）时返回 NoMem 错误
     pub fn addHandler(self: *BatchPipeline, handler: *const anyopaque) core.Error!void {
         if (self.count >= MAX_HANDLERS) return core.Error.NoMem;
         self.handlers[self.count] = handler;
         self.count += 1;
     }
 
+    /// 执行管道中的所有处理器（当前为桩函数，待实现）
     pub fn execute(self: *const BatchPipeline, ctx: *BatchCtx, batch: *Batch) core.Error!void {
         _ = self;
         _ = ctx;
@@ -252,13 +281,19 @@ pub const BatchPipeline = struct {
     }
 };
 
-/// 预取数据到缓存
+/// 预取缓冲区数据到 CPU 缓存
+///
+/// 通过读取缓冲区的第一个字节触发硬件预取，减少后续访问的缓存缺失。
+/// 应在处理数据包前调用以隐藏内存访问延迟。
 pub fn prefetch(buf: *const mem.Buffer) void {
     const ptr = buf.buf_addr + buf.data_off;
     std.mem.doNotOptimizeAway(ptr[0]);
 }
 
-/// 批量预取
+/// 批量预取整个批次的缓冲区数据
+///
+/// 遍历批次中的所有描述符，依次预取各自的缓冲区数据。
+/// 适用于批处理开始阶段，提前将数据加载到缓存中。
 pub fn prefetchBatch(batch: *const Batch) void {
     for (batch.descs[0..batch.count]) |desc| {
         prefetch(desc.buf);

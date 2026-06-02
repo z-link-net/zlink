@@ -168,46 +168,57 @@ pub const UdpTable = struct {
         };
     }
 
+        /// 释放 UDP 协议表占用的所有内存
     pub fn deinit(self: *UdpTable) void {
         self.inner.deinit();
     }
 
+        /// 获取指定索引的 UDP 会话条目
     pub fn getEntry(self: *UdpTable, idx: u32) *UdpSessionEntry {
         return &self.inner.hot[idx];
     }
 
+        /// 获取指定索引的 UDP 会话控制块
     pub fn getCtrl(self: *UdpTable, idx: u32) *UdpSession {
         return &self.inner.cold[idx];
     }
 
+        /// 根据四元组键查找 UDP 会话
     pub fn find(self: *const UdpTable, key: types.PcbKey, seed: [16]u8) ?*UdpSessionEntry {
         return self.inner.find(key, seed);
     }
 
+        /// 根据哈希值查找 UDP 会话（已知哈希值时的快速路径）
     pub fn findByHash(self: *const UdpTable, key: types.PcbKey, h1: u32) ?*UdpSessionEntry {
         return self.inner.findByHash(key, h1);
     }
 
+        /// 分配新的 UDP 会话槽位
     pub fn alloc(self: *UdpTable) !u32 {
         return self.inner.alloc();
     }
 
+        /// 释放指定索引的 UDP 会话槽位
     pub fn free(self: *UdpTable, idx: u32) void {
         self.inner.free(idx);
     }
 
+        /// 绑定 UDP 会话到哈希表桶
     pub fn bind(self: *UdpTable, session: *UdpSessionEntry, h1: u32) void {
         self.inner.bind(session, h1);
     }
 
+        /// 从哈希表桶中解绑 UDP 会话
     pub fn unbind(self: *UdpTable, session: *UdpSessionEntry, h1: u32) void {
         self.inner.unbind(session, h1);
     }
 
+        /// 计算 UDP 会话键的哈希值
     pub fn hashKey(self: *const UdpTable, key: types.PcbKey, seed: [16]u8) u32 {
         return self.inner.hashKey(key, seed);
     }
 
+        /// 根据连接句柄查找 UDP 会话（验证代数匹配）
     pub fn getByConnHandle(self: *const UdpTable, conn: types.ConnHandle, max_sessions: u32) ?*UdpSessionEntry {
         if (conn.slot <= max_sessions or conn.slot > max_sessions * 2) return null;
         const idx = conn.slot - max_sessions - 1;

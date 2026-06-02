@@ -29,10 +29,12 @@ pub const RxQueue = struct {
 
     pub const DEFAULT_RX_QUEUE_SIZE: u16 = 256;
 
+        /// 初始化 RxQueue（使用默认容量和空分配器）
     pub fn init() RxQueue {
         return initWithCapacity(null, DEFAULT_RX_QUEUE_SIZE, null);
     }
 
+        /// 使用指定分配器和容量初始化 RxQueue
     pub fn initWithAllocator(allocator: std.mem.Allocator, capacity: u16) core.Error!RxQueue {
         if (capacity == 0) return core.Error.Invalid;
         const entries = allocator.alloc(RxEntry, capacity) catch return core.Error.NoMem;
@@ -52,6 +54,7 @@ pub const RxQueue = struct {
         };
     }
 
+        /// 释放 RxQueue 占用的内存并清空队列
     pub fn deinit(self: *RxQueue) void {
         if (self.allocator) |allocator| {
             allocator.free(self.entries);
@@ -66,6 +69,7 @@ pub const RxQueue = struct {
         self.cleared_packets = 0;
     }
 
+        /// 入队一个数据包到队列尾部（队列满时丢弃并返回 NoMem）
     pub fn pushOwned(self: *RxQueue, entry: RxEntry) core.Error!void {
         if (self.count >= self.capacity) {
             self.dropped_no_mem += 1;
@@ -76,6 +80,7 @@ pub const RxQueue = struct {
         self.count += 1;
     }
 
+        /// 从队列头部弹出一个数据包
     pub fn pop(self: *RxQueue) ?RxEntry {
         if (self.count == 0) return null;
         const entry = self.entries[self.head];
@@ -84,19 +89,23 @@ pub const RxQueue = struct {
         return entry;
     }
 
+        /// 查看队列头部数据包（不移除）
     pub fn peek(self: *const RxQueue) ?*const RxEntry {
         if (self.count == 0) return null;
         return &self.entries[self.head];
     }
 
+        /// 获取当前队列中的元素数量
     pub fn len(self: *const RxQueue) u16 {
         return self.count;
     }
 
+        /// 检查队列是否为空
     pub fn isEmpty(self: *const RxQueue) bool {
         return self.count == 0;
     }
 
+        /// 清空队列并释放所有数据包到内存池
     pub fn clear(self: *RxQueue, pool: anytype) void {
         var cleared: u64 = 0;
         while (self.pop()) |entry| {
@@ -117,6 +126,7 @@ fn validSock(queues: []ConnRxQueue, sock: types.SocketId) bool {
     return sock > 0 and sock < queues.len;
 }
 
+    /// 向指定 Socket 的接收队列入队一个数据包（含源 IP 和源端口）
 pub fn enqueuePacket(
     queues: []ConnRxQueue,
     sock: types.SocketId,
@@ -133,6 +143,7 @@ pub fn enqueuePacket(
     });
 }
 
+    /// 向指定连接句柄的接收队列入队一个数据包（无源地址信息）
 pub fn enqueuePacketToConn(
     queues: []ConnRxQueue,
     handle: types.ConnHandle,
@@ -142,52 +153,62 @@ pub fn enqueuePacketToConn(
     return enqueuePacket(queues, @intCast(handle.slot), pkt, 0, 0);
 }
 
+    /// 从指定 Socket 的接收队列弹出一个数据包
 pub fn recvFromQueue(queues: []ConnRxQueue, sock: types.SocketId) ?RxEntry {
     if (!validSock(queues, sock)) return null;
     return queues[sock].pop();
 }
 
+    /// 从指定连接句柄的接收队列弹出一个数据包
 pub fn recvFromConn(queues: []ConnRxQueue, handle: types.ConnHandle) ?ConnRxEntry {
     if (!handle.isValid()) return null;
     return recvFromQueue(queues, @intCast(handle.slot));
 }
 
+    /// 查看指定 Socket 接收队列的头部数据包（不移除）
 pub fn peekFromQueue(queues: []ConnRxQueue, sock: types.SocketId) ?*const RxEntry {
     if (!validSock(queues, sock)) return null;
     return queues[sock].peek();
 }
 
+    /// 查看指定连接句柄接收队列的头部数据包（不移除）
 pub fn peekFromConn(queues: []ConnRxQueue, handle: types.ConnHandle) ?*const ConnRxEntry {
     if (!handle.isValid()) return null;
     return peekFromQueue(queues, @intCast(handle.slot));
 }
 
+    /// 获取指定 Socket 接收队列的长度
 pub fn queueLen(queues: []ConnRxQueue, sock: types.SocketId) u16 {
     if (!validSock(queues, sock)) return 0;
     return queues[sock].len();
 }
 
+    /// 获取指定连接句柄接收队列的长度
 pub fn queueLenConn(queues: []ConnRxQueue, handle: types.ConnHandle) u16 {
     if (!handle.isValid()) return 0;
     return queueLen(queues, @intCast(handle.slot));
 }
 
+    /// 清空指定 Socket 的接收队列
 pub fn clearQueue(pool: anytype, queues: []ConnRxQueue, sock: types.SocketId) void {
     if (!validSock(queues, sock)) return;
     queues[sock].clear(pool);
 }
 
+    /// 清空指定连接句柄的接收队列
 pub fn clearConnQueue(pool: anytype, queues: []ConnRxQueue, handle: types.ConnHandle) void {
     if (!handle.isValid()) return;
     clearQueue(pool, queues, @intCast(handle.slot));
 }
 
+    /// 清空所有接收队列
 pub fn clearAllQueues(pool: anytype, queues: []ConnRxQueue) void {
     for (queues) |*queue| {
         queue.clear(pool);
     }
 }
 
+    /// 释放所有接收队列占用的内存
 pub fn deinitAllQueues(queues: []ConnRxQueue) void {
     for (queues) |*queue| {
         queue.deinit();

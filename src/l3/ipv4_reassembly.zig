@@ -51,6 +51,7 @@ pub const ReassemblyKey = struct {
     /// 上层协议号
     proto: u8,
 
+        /// 比较两个 IPv4 分片重组键是否相等
     pub fn eql(self: ReassemblyKey, other: ReassemblyKey) bool {
         return self.src == other.src and self.dst == other.dst and self.id == other.id and self.proto == other.proto;
     }
@@ -69,6 +70,7 @@ pub const ReassemblyHashContext = struct {
         h.update(std.mem.asBytes(&key.proto));
         return h.final();
     }
+        /// 比较两个 IPv4 分片重组键是否相等（非泛型版本）
     pub fn eql(self: ReassemblyHashContext, a: ReassemblyKey, b: ReassemblyKey) bool {
         _ = self;
         return a.eql(b);

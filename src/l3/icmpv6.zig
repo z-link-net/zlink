@@ -192,6 +192,7 @@ pub const NeighborCache = struct {
         };
     }
 
+        /// 释放 ICMPv6 模块占用的所有资源
     pub fn deinit(self: *NeighborCache) void {
         self.allocator.free(self.entries);
     }

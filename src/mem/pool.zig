@@ -132,12 +132,14 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             }
         };
 
+        /// 初始化内存池（分配并初始化所有 slab 层级）
         pub fn init(allocator: std.mem.Allocator, owner: core.CoreId) core.Error!Self {
             var self = initEmpty(allocator, owner);
             try self.ensureInit();
             return self;
         }
 
+        /// 初始化空内存池（仅分配元数据，不预分配缓冲区）
         pub fn initEmpty(allocator: std.mem.Allocator, owner: core.CoreId) Self {
             return Self{
                 .allocator = allocator,
@@ -183,6 +185,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.mmap_size = aligned_count;
         }
 
+        /// 释放内存池占用的所有内存
         pub fn deinit(self: *Self) void {
             if (!self.initialized) return;
             _ = linux.munmap(@ptrCast(self.buffers.ptr), self.mmap_size);
@@ -192,6 +195,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.mmap_size = 0;
         }
 
+        /// 从内存池分配一个缓冲区（自动选择合适大小的 slab）
         pub fn alloc(self: *Self, owner: core.CoreId) core.Error!*buffer.Buffer {
             try self.ensureInit();
             const idx = self.free_head orelse return core.Error.NoMem;
@@ -219,6 +223,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             return &slot.meta;
         }
 
+        /// 从内存池快速分配缓冲区（无错误处理的内联版本）
         pub fn allocFast(self: *Self) core.Error!*buffer.Buffer {
             try self.ensureInit();
             const idx = self.free_head orelse return core.Error.NoMem;
@@ -246,6 +251,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             return &slot.meta;
         }
 
+        /// 批量分配缓冲区（预分配 count 个缓冲区到目标数组）
         pub fn allocBatch(self: *Self, out: []*buffer.Buffer) usize {
             self.ensureInit() catch return 0;
             var i: usize = 0;
@@ -275,6 +281,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             return i;
         }
 
+        /// 批量释放缓冲区（将 count 个缓冲区归还到池中）
         pub fn freeBatch(self: *Self, bufs: []const *buffer.Buffer) void {
             if (!self.initialized) return;
             for (bufs) |buf| {
@@ -290,6 +297,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             }
         }
 
+        /// 释放单个缓冲区，归还到所属 slab
         pub fn free(self: *Self, buf: *buffer.Buffer) void {
             if (!self.initialized) return;
             const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
@@ -302,11 +310,13 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.allocated_count -= 1;
         }
 
+        /// 获取内存池中当前可用缓冲区数量
         pub fn available(self: *const Self) u32 {
             if (!self.initialized) return @intCast(self.buffers.len);
             return @as(u32, @intCast(self.buffers.len)) - self.allocated_count;
         }
 
+        /// 检查指定指针是否属于本内存池管理
         pub fn contains(self: *const Self, buf: *const buffer.Buffer) bool {
             if (!self.initialized) return false;
             const buf_ptr: usize = @intFromPtr(buf);
@@ -336,6 +346,7 @@ pub const Pool = struct {
         });
     }
 
+        /// 根据配置初始化三级 Slab 内存池
     pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, memory_cfg: anytype) core.Error!Pool {
         const slab_2048 = try dynamicInitSlab(BUFFER_SIZE_2048, allocator, owner, memory_cfg.pool_size_2048);
         errdefer {
@@ -372,6 +383,7 @@ pub const Pool = struct {
         self.slab_256.deinit();
     }
 
+        /// 检查缓冲区是否由本内存池分配
     pub fn contains(self: *const Pool, buf: *const buffer.Buffer) bool {
         return self.slab_2048.contains(buf) or self.slab_512.contains(buf) or self.slab_256.contains(buf);
     }
@@ -384,6 +396,7 @@ pub const Pool = struct {
         return data_ptr >= base_ptr and data_ptr < end_ptr;
     }
 
+        /// 检查 PacketBuf 的数据区是否由本内存池管理
     pub fn ownsPacketData(self: *const Pool, buf: *const buffer.Buffer) bool {
         return ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf) or
             ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf) or
@@ -414,6 +427,7 @@ pub const Pool = struct {
         return core.Error.NoMem;
     }
 
+        /// 快速分配缓冲区（无边界检查的 alloc 内联版本）
     pub fn allocFast(self: *Pool, requested_size: u16) core.Error!*buffer.Buffer {
         const needed = requested_size + self.packet_headroom;
         if (needed <= BUFFER_SIZE_256) {
@@ -435,6 +449,7 @@ pub const Pool = struct {
         return core.Error.NoMem;
     }
 
+        /// 批量分配缓冲区到目标切片
     pub fn allocBatch(self: *Pool, requested_size: u16, out: []*buffer.Buffer) usize {
         const needed = requested_size + self.packet_headroom;
         if (needed <= BUFFER_SIZE_256) {
@@ -447,6 +462,7 @@ pub const Pool = struct {
         return 0;
     }
 
+        /// 批量归还缓冲区到空闲链表
     pub fn freeBatch(self: *Pool, bufs: []const *buffer.Buffer) void {
         for (bufs) |buf| {
             const slab_size = buf.buf_len;
@@ -498,14 +514,17 @@ pub const Pool = struct {
         return self.slab_2048.available();
     }
 
+        /// 获取 2048 字节 slab 层级的可用块数
     pub fn available2048(self: *const Pool) u32 {
         return self.slab_2048.available();
     }
 
+        /// 获取 512 字节 slab 层级的可用块数
     pub fn available512(self: *const Pool) u32 {
         return self.slab_512.available();
     }
 
+        /// 获取 256 字节 slab 层级的可用块数
     pub fn available256(self: *const Pool) u32 {
         return self.slab_256.available();
     }

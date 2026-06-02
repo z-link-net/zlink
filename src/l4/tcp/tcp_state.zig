@@ -33,6 +33,7 @@ pub const Input = struct {
     timeout: bool = false,
 };
 
+    /// TCP 状态迁移：根据当前状态和接收事件执行合法状态转换，返回新状态
 pub fn transition(state: session_types.TcpState, input: Input) StateTransition {
     if (input.timeout) {
         return switch (state) {

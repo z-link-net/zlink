@@ -25,10 +25,12 @@ pub const ConnHandle = struct {
     slot: HandleIndex,
     generation: HandleGeneration,
 
+    /// 返回无效连接句柄（slot=0, generation=0）
     pub fn invalid() ConnHandle {
         return .{ .slot = 0, .generation = 0 };
     }
 
+    /// 检查连接句柄是否有效（slot != 0）
     pub fn isValid(self: ConnHandle) bool {
         return self.slot != 0;
     }
@@ -40,10 +42,12 @@ pub const ListenerHandle = struct {
     slot: HandleIndex,
     generation: HandleGeneration,
 
+    /// 返回无效监听器句柄（slot=0, generation=0）
     pub fn invalid() ListenerHandle {
         return .{ .slot = 0, .generation = 0 };
     }
 
+    /// 检查监听器句柄是否有效（slot != 0）
     pub fn isValid(self: ListenerHandle) bool {
         return self.slot != 0;
     }

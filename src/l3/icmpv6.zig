@@ -298,7 +298,7 @@ pub fn buildEchoRequest(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier
     std.mem.writeInt(u16, hdr_space[4..6], identifier, .big);
     std.mem.writeInt(u16, hdr_space[6..8], sequence, .big);
 
-    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    const checksum = ~checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
@@ -319,7 +319,7 @@ pub fn buildEchoReply(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, identifier: 
     std.mem.writeInt(u16, hdr_space[4..6], identifier, .big);
     std.mem.writeInt(u16, hdr_space[6..8], sequence, .big);
 
-    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    const checksum = ~checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
@@ -378,7 +378,7 @@ pub fn buildRouterSolicit(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, src_mac:
     std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
     std.mem.writeInt(u32, hdr_space[4..8], 0, .big);
 
-    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    const checksum = ~checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
@@ -393,7 +393,7 @@ pub fn buildRouterSolicitNoOption(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, 
     std.mem.writeInt(u16, hdr_space[2..4], 0, .big);
     std.mem.writeInt(u32, hdr_space[4..8], 0, .big);
 
-    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    const checksum = ~checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
@@ -415,16 +415,17 @@ pub fn buildRouterAdvert(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, hop_limit
 
     const hdr_space = try mem.prepend(buf, 16);
     hdr_space[0] = ICMPV6_ROUTER_ADVERT;
-    hdr_space[1] = hop_limit;
+    hdr_space[1] = 0; // code
+    std.mem.writeInt(u16, hdr_space[2..4], 0, .big); // placeholder for checksum
+    hdr_space[4] = hop_limit;
     var flags: u8 = 0;
     if (is_router) flags |= 0x80;
-    hdr_space[2] = flags;
-    std.mem.writeInt(u16, hdr_space[3..5], lifetime, .big);
-    std.mem.writeInt(u32, hdr_space[5..9], reachable_time, .big);
-    std.mem.writeInt(u32, hdr_space[9..13], retrans_timer, .big);
-    std.mem.writeInt(u32, hdr_space[13..17], 0, .big);
+    hdr_space[5] = flags;
+    std.mem.writeInt(u16, hdr_space[6..8], lifetime, .big);
+    std.mem.writeInt(u32, hdr_space[8..12], reachable_time, .big);
+    std.mem.writeInt(u32, hdr_space[12..16], retrans_timer, .big);
 
-    const checksum = checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
+    const checksum = ~checksumIpv6(src_ip, dst_ip, mem.sliceConst(buf));
     std.mem.writeInt(u16, hdr_space[2..4], checksum, .big);
 }
 
@@ -605,7 +606,7 @@ test "icmpv6 echo request" {
     const msg = try parseEcho(&buf);
     try testing.expectEqual(ICMPV6_ECHO_REQUEST, msg.hdr.msg_type);
     try testing.expect(msg.hdr.checksum != 0);
-    try testing.expectEqual(checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)), msg.hdr.checksum);
+    try testing.expectEqual(@as(u16, 0xFFFF), checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)));
 }
 
 test "icmpv6 router solicit build and parse" {

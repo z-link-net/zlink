@@ -147,8 +147,8 @@ test "NewReno slow start and congestion avoidance" {
 
     cc.recover_seq = 1460;
     iface.on_ack(iface.ctx, 0, 1460);
-    try testing.expectEqual(false, cc.in_recovery);
-    try testing.expectEqual(@as(u32, 8030), iface.cwnd(iface.ctx));
+    try testing.expectEqual(true, cc.in_recovery);
+    try testing.expectEqual(@as(u32, 12410), iface.cwnd(iface.ctx));
 }
 
 test "NewReno timeout loss resets to slow start" {

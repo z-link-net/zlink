@@ -201,7 +201,7 @@ const TcpRxFlowCache = struct {
     invalid_index: usize,
     mask: usize,
 
-            /// 初始化流缓存条目
+    /// 初始化流缓存条目
     pub fn init(allocator: std.mem.Allocator, entry_count: usize, handle_slots: usize) !TcpRxFlowCache {
         var set_count: usize = 1;
         if (entry_count >= 8) {
@@ -230,7 +230,7 @@ const TcpRxFlowCache = struct {
         };
     }
 
-            /// 释放流缓存条目资源
+    /// 释放流缓存条目资源
     pub fn deinit(self: *TcpRxFlowCache) void {
         self.allocator.free(self.sets);
         self.allocator.free(self.conn_to_index);
@@ -261,7 +261,7 @@ const TcpRxFlowCache = struct {
         return null;
     }
 
-            /// 插入流缓存条目
+    /// 插入流缓存条目
     pub fn insert(self: *TcpRxFlowCache, src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, conn: ConnHandle) void {
         if (self.sets.len == 0) return;
         const set_idx = flowHash(src_ip, dst_ip, src_port, dst_port, self.mask);
@@ -336,7 +336,7 @@ const UdpRxFlowCache = struct {
     invalid_index: usize,
     mask: usize,
 
-            /// 初始化 Engine 实例（分配所有内部资源）
+    /// 初始化 Engine 实例（分配所有内部资源）
     pub fn init(allocator: std.mem.Allocator, entry_count: usize, handle_slots: usize) !UdpRxFlowCache {
         var set_count: usize = 1;
         if (entry_count >= 4) {
@@ -365,7 +365,7 @@ const UdpRxFlowCache = struct {
         };
     }
 
-            /// 释放 Engine 占用的所有资源
+    /// 释放 Engine 占用的所有资源
     pub fn deinit(self: *UdpRxFlowCache) void {
         self.allocator.free(self.sets);
         self.allocator.free(self.conn_to_index);
@@ -379,7 +379,7 @@ const UdpRxFlowCache = struct {
         return h & mask;
     }
 
-            /// 查找流缓存中的 TCP 连接
+    /// 查找流缓存中的 TCP 连接
     pub fn lookup(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port) ?ConnHandle {
         if (self.sets.len == 0) return null;
         const set_idx = flowHash(dst_ip, dst_port, src_ip, src_port, self.mask);
@@ -393,7 +393,7 @@ const UdpRxFlowCache = struct {
         return null;
     }
 
-            /// 插入流缓存条目
+    /// 插入流缓存条目
     pub fn insert(self: *UdpRxFlowCache, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, conn: ConnHandle) void {
         if (self.sets.len == 0) return;
         const set_idx = flowHash(dst_ip, dst_port, src_ip, src_port, self.mask);
@@ -439,7 +439,7 @@ const UdpRxFlowCache = struct {
         }
     }
 
-            /// 作废流缓存条目
+    /// 作废流缓存条目
     pub fn invalidate(self: *UdpRxFlowCache, conn: ConnHandle) void {
         if (self.sets.len == 0) return;
         if (conn.slot >= self.conn_to_index.len) return;
@@ -537,7 +537,7 @@ pub const Engine = struct {
     gc_udp_index: u32 = 0,
     flow_ctrl: *const flow_ctrl_mod.FlowCtrlState = &flow_ctrl_mod.default_state,
 
-            /// 设置流控状态参数
+    /// 设置流控状态参数
     pub fn setFlowCtrl(self: *Engine, ctrl: *const flow_ctrl_mod.FlowCtrlState) void {
         self.flow_ctrl = ctrl;
     }
@@ -560,20 +560,20 @@ pub const Engine = struct {
         return engine;
     }
 
-            /// 初始化 Engine 并设置拥塞控制算法
+    /// 初始化 Engine 并设置拥塞控制算法
     pub fn initWithCc(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl) types.Error!Engine {
         var engine: Engine = undefined;
         try initWithFullInto(&engine, allocator, cfg, cc, traits_mod.defaultPlatform());
         return engine;
     }
 
-            /// 将 Engine 初始化到指定内存区域
+    /// 将 Engine 初始化到指定内存区域
     pub fn initInto(out: *Engine, allocator: std.mem.Allocator, cfg: Config) types.Error!void {
         if (!builtin.is_test) @compileError("Engine.initInto requires CongestionControl and Platform injection in non-test builds. Use initWithFullInto().");
         try initWithFullInto(out, allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     }
 
-            /// 使用完整配置初始化 Engine
+    /// 使用完整配置初始化 Engine
     pub fn initWithFull(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!Engine {
         var engine: Engine = undefined;
         try initWithFullInto(&engine, allocator, cfg, cc, platform);
@@ -719,6 +719,7 @@ pub const Engine = struct {
         out.last_now_ns = 0;
         out.syn_cookie_key = syn_cookie_key;
         out.gc_udp_index = 0;
+        out.flow_ctrl = &flow_ctrl_mod.default_state;
     }
 
     fn deinitCachesAndPool(self: *Engine) void {
@@ -731,7 +732,7 @@ pub const Engine = struct {
         self.pool.deinit();
     }
 
-            /// 将 Engine 初始化到指定内存区域（完整配置）
+    /// 将 Engine 初始化到指定内存区域（完整配置）
     pub fn initWithFullInto(out: *Engine, allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl, platform: traits_mod.Platform) types.Error!void {
         try config_mod.validate(&cfg);
         var sessions = try session_table_mod.SessionTable.initWithPlatform(allocator, cfg, platform);
@@ -778,12 +779,12 @@ pub const Engine = struct {
         deinitCachesAndPool(self);
     }
 
-            /// 重置性能探测器
+    /// 重置性能探测器
     pub fn resetPerfProbe(self: *Engine) void {
         self.perf_probe = .{};
     }
 
-            /// 获取性能探测器
+    /// 获取性能探测器
     pub fn getPerfProbe(self: *const Engine) PerfProbe {
         return self.perf_probe;
     }
@@ -817,7 +818,6 @@ pub const Engine = struct {
     /// Ingest multiple frames in batch
     pub fn ingestBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, now_ns: u64) void {
         _ = now_ns;
-
         var valid_frames: [batch_mod.BATCH_SIZE]*buffer_mod.PacketBuf = undefined;
         var valid_count: usize = 0;
 
@@ -1068,6 +1068,9 @@ pub const Engine = struct {
         while (j < count) : (j += 1) {
             const pkt = frames[j];
             if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
+                self.stats.rx_frames += 1;
+                if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
+
                 if (is_udp[j]) {
                     const data = pkt.buf_addr + pkt.data_off;
                     const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
@@ -1455,6 +1458,10 @@ pub const Engine = struct {
                         return;
                     },
                     @intFromEnum(types.Proto.udp) => {
+                        self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst) catch |err| {
+                            self.pool.free(l2_buf);
+                            return err;
+                        };
                         return self.handleUdpRx(.ipv4, l2_buf);
                     },
                     1 => {
@@ -1587,8 +1594,6 @@ pub const Engine = struct {
         }
     }
 
-    /// 验证 UDP 校验和（通用实现）
-    /// Validate UDP checksum with generic implementation
     fn validateUdpChecksum(self: *Engine, l4_buf: *buffer_mod.PacketBuf, l3_proto: EventL3Proto, src_ip_v4: ?types.Ipv4Addr, src_ip_v6: ?types.Ipv6Addr, dst_ip_v4: ?types.Ipv4Addr, dst_ip_v6: ?types.Ipv6Addr) types.Error!void {
         // 硬件已验证校验和
         if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
@@ -1597,16 +1602,16 @@ pub const Engine = struct {
         // UDP checksum 为 0 表示未计算（IPv4 允许）
         if (udp.hdr.checksum == 0) return;
 
-        const payload = l4_buf.buf_addr[l4_buf.data_off + udp.payload_offset .. l4_buf.data_off + udp.payload_offset + udp.payload_len];
+        const l4_data = buffer_mod.sliceConst(l4_buf);
 
         const checksum_valid = switch (l3_proto) {
             .ipv4 => blk: {
-                const expected = udp_mod.checksumIpv4(src_ip_v4.?, dst_ip_v4.?, udp.hdr.length, payload);
-                break :blk expected == udp.hdr.checksum;
+                const computed = udp_mod.checksumIpv4(src_ip_v4.?, dst_ip_v4.?, udp.hdr.length, l4_data);
+                break :blk computed == 0xFFFF;
             },
             .ipv6 => blk: {
-                const expected = udp_mod.checksumIpv6(src_ip_v6.?, dst_ip_v6.?, udp.hdr.length, payload);
-                break :blk expected == udp.hdr.checksum;
+                const computed = udp_mod.checksumIpv6(src_ip_v6.?, dst_ip_v6.?, udp.hdr.length, l4_data);
+                break :blk computed == 0xFFFF;
             },
             else => true,
         };
@@ -1651,8 +1656,8 @@ pub const Engine = struct {
             return types.Error.Invalid;
         }
 
-        const expected = icmpv6_mod.checksumIpv6(src_ip, dst_ip, buffer_mod.sliceConst(l4_buf));
-        if (expected == hdr.checksum) return;
+        const computed = icmpv6_mod.checksumIpv6(src_ip, dst_ip, buffer_mod.sliceConst(l4_buf));
+        if (computed == 0xFFFF) return;
 
         self.stats.rx_dropped_checksum_fail += 1;
         try self.pushEvent(.{
@@ -1742,17 +1747,17 @@ pub const Engine = struct {
         return session_api.listen6(self, local_port);
     }
 
-            /// 创建预接受的 TCP 连接句柄
+    /// 创建预接受的 TCP 连接句柄
     pub fn createAcceptedTcp(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
         return session_api.createAcceptedTcp(self, local_port);
     }
 
-            /// 设置 TCP 接收序列号（rcv_nxt）
+    /// 设置 TCP 接收序列号（rcv_nxt）
     pub fn setTcpRecvNext(self: *Engine, conn: ConnHandle, rcv_nxt: u32) types.Error!void {
         return session_api.setTcpRecvNext(self, conn, rcv_nxt);
     }
 
-            /// 统计活跃非监听会话数（Tcp 连接 + UDP 会话）
+    /// 统计活跃非监听会话数（Tcp 连接 + UDP 会话）
     pub fn countActiveNonListenerSessions(self: *const Engine) u32 {
         return session_api.countActiveNonListenerSessions(self);
     }
@@ -1775,7 +1780,7 @@ pub const Engine = struct {
         return session_api.connect6(self, remote_ip, remote_port);
     }
 
-            /// 发送数据缓冲区（通过 PacketBuf）
+    /// 发送数据缓冲区（通过 PacketBuf）
     pub fn sendBuf(self: *Engine, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
         return session_api.sendBuf(self, conn, data_buf);
     }
@@ -1824,7 +1829,7 @@ pub const Engine = struct {
         return last;
     }
 
-            /// 发送数据（通过字节切片）
+    /// 发送数据（通过字节切片）
     pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) types.Error!usize {
         return session_api.send(self, conn, data);
     }
@@ -1852,7 +1857,7 @@ pub const Engine = struct {
         return session_api.recvBatch(self, conn, out);
     }
 
-            /// 释放接收数据包到内存池
+    /// 释放接收数据包到内存池
     pub fn releaseRxPacket(self: *Engine, pkt: *buffer_mod.PacketBuf) void {
         session_api.releaseRxPacket(self, pkt);
     }
@@ -1869,27 +1874,27 @@ pub const Engine = struct {
         return session_api.abort(self, conn);
     }
 
-            /// 获取 Socket 选项
+    /// 获取 Socket 选项
     pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!session_types.SockOpt {
         return session_api.getSockOpt(self, conn);
     }
 
-            /// 设置 Socket 选项
+    /// 设置 Socket 选项
     pub fn setSockOpt(self: *Engine, conn: ConnHandle, opt: session_types.SockOpt) types.Error!void {
         return session_api.setSockOpt(self, conn, opt);
     }
 
-            /// 获取本地地址（Socket 名称）
+    /// 获取本地地址（Socket 名称）
     pub fn getSockName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
         return session_api.getSockName(self, conn);
     }
 
-            /// 获取对端地址
+    /// 获取对端地址
     pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
         return session_api.getPeerName(self, conn);
     }
 
-            /// 获取 TCP 连接状态
+    /// 获取 TCP 连接状态
     pub fn getTcpState(self: *Engine, conn: ConnHandle) types.Error!session_types.TcpState {
         return session_api.getTcpState(self, conn);
     }
@@ -1904,7 +1909,7 @@ pub const Engine = struct {
         return &self.arp_cache;
     }
 
-            /// 获取 NDP（邻居发现协议）缓存
+    /// 获取 NDP（邻居发现协议）缓存
     pub fn getNdpCache(self: *Engine) *icmpv6_mod.NeighborCache {
         return &self.ndp_cache;
     }
@@ -1984,12 +1989,12 @@ pub const Engine = struct {
         return tx_compat.getStats(self);
     }
 
-            /// 获取内存池引用
+    /// 获取内存池引用
     pub fn getPool(self: *Engine) *pool_mod.Pool {
         return &self.pool;
     }
 
-            /// 获取内存池引用（const 版本）
+    /// 获取内存池引用（const 版本）
     pub fn getPoolConst(self: *const Engine) *const pool_mod.Pool {
         return &self.pool;
     }
@@ -2126,7 +2131,7 @@ pub const Engine = struct {
         return session_api.pushEvent(self, ev);
     }
 
-            /// 确保连接接收 Ring 已分配
+    /// 确保连接接收 Ring 已分配
     pub fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
         if (slot >= self.rx.rx_rings.len) return types.Error.NotFound;
         if (self.rx.rx_rings[slot]) |ring| return ring;
@@ -2152,20 +2157,20 @@ pub const Engine = struct {
         return event_api.pollEventsDynamic(self, out);
     }
 
-            /// 调度自定义截止时间定时器
+    /// 调度自定义截止时间定时器
     pub fn scheduleCustomDeadline(self: *Engine, deadline_ns: u64, value: u64) types.Error!void {
         self.deadline = try time_impl.scheduleCustom(&self.timer, deadline_ns, value);
     }
 
     // MARK: - 借用缓冲区辅助（测试与内部调用共用）
 
-            /// 借出缓冲区（增加引用计数）
+    /// 借出缓冲区（增加引用计数）
     pub fn borrowedBuffer(self: *Engine, data: []const u8) buffer_mod.Buffer {
         _ = self;
         return rx_impl.borrowedBuffer(data);
     }
 
-            /// 截取子缓冲区（共享同一底层内存）
+    /// 截取子缓冲区（共享同一底层内存）
     pub fn subBuffer(self: *Engine, buf: *const buffer_mod.Buffer, offset: u16, len: u16) buffer_mod.Buffer {
         _ = self;
         return rx_impl.subBuffer(buf, offset, len);

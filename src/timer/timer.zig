@@ -471,7 +471,7 @@ pub const Timer = struct {
 test "timer reuses freed slots in O1 free list" {
     const testing = std.testing;
 
-    var timer = try Timer.init(testing.allocator);
+    var timer = try Timer.initWithCapacity(testing.allocator, MAX_TIMERS);
     defer timer.deinit();
 
     var ids: [MAX_TIMERS]TimerId = undefined;

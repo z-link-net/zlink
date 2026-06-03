@@ -29,6 +29,7 @@
   - `tables.max_tcp_conn`
   - `tables.max_udp_sessions`
   - `tables.max_listeners`
+  - `tables.max_pending_accepts`
 - 队列上限
   - `tables.max_pending_tx`
     - 真实驱动 TX ring 容量与发送路径背压上限

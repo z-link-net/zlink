@@ -414,8 +414,12 @@ pub const Config = struct {
     tables: TableConfig = .{},
     timers: TimerConfig = .{},
     tcp: TcpConfig = .{},
+    reassembly: ReassemblyConfig = .{},
     enable_stats: bool = true,
     debug_mode: bool = false,
+    single_threaded: bool = true,
+    offload: OffloadConfig = .{},
+    zero_copy: bool = false,
 }
 ```
 
@@ -450,14 +454,38 @@ pub const Error = error{
 ```zig
 pub const Stats = struct {
     rx_frames: u64 = 0,
-    rx_bytes: u64 = 0,
     tx_frames: u64 = 0,
-    tx_bytes: u64 = 0,
+    dropped_frames: u64 = 0,
+    udp_datagrams: u64 = 0,
     tcp_segments: u64 = 0,
     rx_dropped_unsupported_proto: u64 = 0,
     rx_dropped_invalid_frame: u64 = 0,
     rx_dropped_checksum_fail: u64 = 0,
     tx_dropped_queue_full: u64 = 0,
+    pool_alloc_failures: u64 = 0,
+    rx_ring_alloc_failures: u64 = 0,
+    session_lookup_hits: u64 = 0,
+    session_lookup_misses: u64 = 0,
+    listener_lookup_hits: u64 = 0,
+    listener_lookup_misses: u64 = 0,
+    max_exact_collision_chain: u32 = 0,
+    max_listener_collision_chain: u32 = 0,
+    avg_exact_bucket_depth_x100: u32 = 0,
+    avg_listener_bucket_depth_x100: u32 = 0,
+    tx_ring_depth: u32 = 0,
+    event_queue_depth: u32 = 0,
+    event_queue_dropped: u64 = 0,
+    rx_queue_dropped: u64 = 0,
+    rx_queue_cleared_packets: u64 = 0,
+    reassembly_dropped: u64 = 0,
+    pool_available_2048: u32 = 0,
+    pool_available_512: u32 = 0,
+    pool_available_256: u32 = 0,
+    tcp_flow_cache_hits: u64 = 0,
+    tcp_flow_cache_misses: u64 = 0,
+    tcp_last_flow_hits: u64 = 0,
+    udp_flow_cache_hits: u64 = 0,
+    udp_flow_cache_misses: u64 = 0,
 }
 ```
 

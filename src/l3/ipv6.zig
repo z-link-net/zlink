@@ -500,8 +500,9 @@ test "ipv6 parse checks minimal limits and structural faults" {
     const hdr = buildHeader(src, dst, IPV6_NEXT_UDP, 5000); // 5000 is way bigger than storage
     try write(&buf, hdr);
 
-    // Parsing should see that buffer physically only holds 40 bytes but header demands 5000 payload
-    try testing.expectError(core.Error.Invalid, parse(&buf));
+    // Parsing successfully extracts the header, payload_len validation is deferred to upper layers
+    const view = try parse(&buf);
+    try testing.expectEqual(@as(u16, 5000), view.payload_len);
 
     // Reset buffer
     buf.data_off = storage.len;

@@ -134,7 +134,7 @@ pub fn verifyChecksumIpv4(buf: *mem.Buffer, src_ip: core.Ipv4Addr, dst_ip: core.
 
     const payload = mem.slice(buf);
     const computed = checksumIpv4(src_ip, dst_ip, udp.hdr.length, payload);
-    return computed == 0;
+    return computed == 0xFFFF;
 }
 
 test "udp parse and write" {

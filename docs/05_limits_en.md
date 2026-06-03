@@ -30,6 +30,7 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `tables.max_tcp_conn`
   - `tables.max_udp_sessions`
   - `tables.max_listeners`
+  - `tables.max_pending_accepts`
 - Queue limits
   - `tables.max_pending_tx`
   - `tables.max_events`

@@ -391,7 +391,7 @@ test "memory calculation" {
 
     var cfg_more_events = cfg;
     cfg_more_events.tables.max_events = 16384;
-    try testing.expectEqual(calculateMemorySize(&cfg), calculateMemorySize(&cfg_more_events));
+    try testing.expect(calculateMemorySize(&cfg_more_events) > mem_size);
 
     var cfg_more_tx = cfg;
     cfg_more_tx.tables.max_pending_tx *= 2;

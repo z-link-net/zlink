@@ -304,7 +304,7 @@ pub fn verifyChecksumIpv4(buf: *mem.Buffer, src_ip: core.Ipv4Addr, dst_ip: core.
     _ = parse(buf) catch return false;
     const payload = mem.slice(buf);
     const computed = checksumIpv4(src_ip, dst_ip, @intCast(payload.len), payload);
-    return computed == 0;
+    return computed == 0xFFFF;
 }
 
 test "tcp parse and write" {
@@ -346,8 +346,8 @@ test "tcp parse and write" {
     try testing.expectEqual(TCP_HDR_MIN_SIZE + test_payload.len, buf.data_len);
 
     const view = try parse(&buf);
-    try testing.expectEqual(@as(u16, 12345), std.mem.bigToNative(u16, view.hdr.src_port));
-    try testing.expectEqual(@as(u16, 80), std.mem.bigToNative(u16, view.hdr.dst_port));
+    try testing.expectEqual(@as(u16, 12345), view.hdr.src_port);
+    try testing.expectEqual(@as(u16, 80), view.hdr.dst_port);
     try testing.expectEqual(@as(u32, 1000), view.seq_num);
     try testing.expectEqual(@as(u32, 2000), view.ack_num);
     try testing.expectEqual(TCP_FLAG_ACK, view.flags);

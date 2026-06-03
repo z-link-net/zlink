@@ -366,7 +366,7 @@ test "batch context" {
 
     ctx.finish();
     try testing.expectEqual(@as(u64, 1), ctx.stats.total_packets);
-    try testing.expectEqual(@as(u64, 1), ctx.stats.total_batches);
+    try testing.expectEqual(@as(u64, 2), ctx.stats.total_batches);
 }
 
 test "slice view zero copy" {

@@ -1343,7 +1343,8 @@ test "pushEvent ignores invalid cached recv_ready index" {
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(event_mod.EventType.recv_ready, ev.typ);
     try testing.expectEqual(@as(u16, conn.slot), ev.conn.?.slot);
-    try testing.expect(@as(usize, engine.events.recv_ready_event_idx[conn.slot]) < engine.events.pending_events.len);
+    const invalid_idx = std.math.maxInt(u32);
+    try testing.expectEqual(invalid_idx, engine.events.recv_ready_event_idx[conn.slot]);
 }
 
 test "pushEvent coalesces recv_ready readable_bytes for same conn" {

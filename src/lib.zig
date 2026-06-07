@@ -108,6 +108,14 @@ pub const tcp_table = @import("session/tcp_table.zig");
 /// @internal
 pub const udp_table = @import("session/udp_table.zig");
 
+// ─── 共享引擎类型 (Phase 2+) — 由 zlstack 共享引擎使用 ─────────────────
+/// 共享流缓存查找结果，包含连接句柄及其所属 shard
+pub const SharedFlowResult = engine.SharedFlowResult;
+/// 跨 shard 流缓存查找回调
+pub const SharedFlowLookupFn = engine.SharedFlowLookupFn;
+/// 跨 shard 会话查找回调
+pub const SharedSessionLookupFn = engine.SharedSessionLookupFn;
+
 test "critical close event is preserved when queue is full" {
     const testing = @import("std").testing;
     const session_api = @import("core/engine_session_api.zig");

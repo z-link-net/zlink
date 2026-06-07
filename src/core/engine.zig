@@ -87,6 +87,40 @@ pub const Deadline = deadline_mod.Deadline;
 pub const SessionTable = session_table_mod.SessionTable;
 pub const Timer = timer_mod.Timer;
 
+// ─── 共享流缓存回调 (Phase 2+) ──────────────────────────────────────────────
+/// 共享流缓存查找结果 (Phase 2+ 增强)
+/// 包含连接句柄及其所属 shard，用于跨 shard 安全读取
+pub const SharedFlowResult = struct {
+    conn: ConnHandle,
+    shard_idx: usize,
+};
+
+/// 跨 shard 流缓存查找回调 (Phase 2+)
+/// 当本地 TcpRxFlowCache/UdpRxFlowCache miss 时调用，
+/// 由 zlstack 运行时提供 SharedFlowCache 实现。
+/// 回调返回 ?SharedFlowResult: null 表示共享缓存也 miss。
+pub const SharedFlowLookupFn = *const fn (
+    ctx: *anyopaque,
+    src_ip: u32,
+    dst_ip: u32,
+    src_port: types.Port,
+    dst_port: types.Port,
+) ?SharedFlowResult;
+
+/// 跨 shard 会话查找回调 (Phase 3+)
+/// 当本地 SessionTable lookup miss 且 flow cache 也 miss 时调用，
+/// 由 zlstack 运行时遍历所有 shard 的 zlink Engine session table。
+/// 返回 ?SharedFlowResult: null 表示所有 shard 都 miss。
+pub const SharedSessionLookupFn = *const fn (
+    ctx: *anyopaque,
+    dst_ip: u32,
+    dst_port: types.Port,
+    src_ip: u32,
+    src_port: types.Port,
+    proto: u8,
+    flow_hash: u32,
+) ?SharedFlowResult;
+
 pub const PerfProbe = struct {
     process_frame_batch_ns: u64 = 0,
     process_frame_ns: u64 = 0,
@@ -522,6 +556,27 @@ pub const Engine = struct {
     routes: *route_mod.RouteTable,
     arp_cache: arp_mod.ArpCache,
     ndp_cache: icmpv6_mod.NeighborCache,
+
+    // ─── 共享模式字段 (由 zlstack 运行时注入，Engine 不拥有生命周期) ──────────
+    /// 共享网络状态视图 (Phase 1+) — 指向 zlstack 的 SharedNetCache
+    shared_net_view: ?*anyopaque = null,
+    /// 共享流缓存视图 (Phase 2+) — 指向 zlstack 的 SharedFlowCache
+    shared_flow_view: ?*anyopaque = null,
+    /// 共享会话表视图 (Phase 3+) — 指向 zlstack 的 SharedSessionTable
+    shared_session_view: ?*anyopaque = null,
+    /// 当前 shard 索引 (共享模式, 用于跨 shard 路由决策)
+    shard_idx: usize = 0,
+
+    // ─── 共享回调 (由 zlstack 注入，用于跨 shard 数据访问) ──────────────────
+    /// 跨 shard 流缓存查找回调 (Phase 2+)
+    shared_flow_lookup_fn: ?SharedFlowLookupFn = null,
+    /// 跨 shard 流缓存查找上下文
+    shared_flow_lookup_ctx: ?*anyopaque = null,
+    /// 跨 shard 会话查找回调 (Phase 3+)
+    shared_session_lookup_fn: ?SharedSessionLookupFn = null,
+    /// 跨 shard 会话查找上下文
+    shared_session_lookup_ctx: ?*anyopaque = null,
+
     timer: Timer,
     cc: traits_mod.CongestionControl,
     rx: RxRuntime,
@@ -540,6 +595,16 @@ pub const Engine = struct {
     /// 设置流控状态参数
     pub fn setFlowCtrl(self: *Engine, ctrl: *const flow_ctrl_mod.FlowCtrlState) void {
         self.flow_ctrl = ctrl;
+    }
+
+    /// 跨 shard 会话查找：按 TCP 五元组在本引擎内查找连接 (Phase 3)
+    /// 返回 SharedFlowResult (含 ConnHandle + shard_idx)，用于回调场景
+    /// 仅在本地 SessionTable miss 后调用，作为兜底
+    pub fn findSessionByTuple(self: *const Engine, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, flow_hash: u32) ?SharedFlowResult {
+        if (self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash)) |entry| {
+            return .{ .conn = entry.connHandle(), .shard_idx = self.shard_idx };
+        }
+        return null;
     }
 
     /// 预触内存页：强制内核在初始化时分配物理页，消除热路径中的 page fault
@@ -720,6 +785,14 @@ pub const Engine = struct {
         out.syn_cookie_key = syn_cookie_key;
         out.gc_udp_index = 0;
         out.flow_ctrl = &flow_ctrl_mod.default_state;
+        out.shared_net_view = null;
+        out.shared_flow_view = null;
+        out.shared_session_view = null;
+        out.shard_idx = 0;
+        out.shared_flow_lookup_fn = null;
+        out.shared_flow_lookup_ctx = null;
+        out.shared_session_lookup_fn = null;
+        out.shared_session_lookup_ctx = null;
     }
 
     fn deinitCachesAndPool(self: *Engine) void {
@@ -767,6 +840,45 @@ pub const Engine = struct {
         }
 
         populateEngine(out, allocator, cfg, platform, sessions, routes, arp_cache, ndp_cache, timer, cc, runtime_state, tx_ring, pool, syn_cookie_key);
+    }
+
+    /// 使用共享视图初始化 Engine（共享模式 — 由 zlstack 运行时调用）
+    ///
+    /// 在标准初始化的基础上注入共享视图，Engine 不拥有这些视图的生命周期。
+    /// 共享视图用于 Phase 1-3 的跨 shard 数据访问。
+    ///
+    /// - `shared_net_view`    : 指向 zlstack 的 SharedNetCache (Phase 1)
+    /// - `shared_flow_view`   : 指向 zlstack 的 SharedFlowCache (Phase 2)
+    /// - `shared_session_view`: 指向 zlstack 的 SharedSessionTable (Phase 3)
+    /// - `shard_idx`          : 当前 shard 索引
+    pub fn initWithFullIntoFromShared(
+        out: *Engine,
+        allocator: std.mem.Allocator,
+        cfg: Config,
+        cc: traits_mod.CongestionControl,
+        platform: traits_mod.Platform,
+        shared_net_view: ?*anyopaque,
+        shared_flow_view: ?*anyopaque,
+        shared_session_view: ?*anyopaque,
+        shard_idx: usize,
+        /// Phase 2: 共享流缓存查找回调 (null 表示不启用)
+        shared_flow_lookup_fn: ?SharedFlowLookupFn,
+        /// Phase 2: 共享流缓存查找上下文
+        shared_flow_lookup_ctx: ?*anyopaque,
+        /// Phase 3: 共享会话查找回调 (null 表示不启用)
+        shared_session_lookup_fn: ?SharedSessionLookupFn,
+        /// Phase 3: 共享会话查找上下文
+        shared_session_lookup_ctx: ?*anyopaque,
+    ) types.Error!void {
+        try initWithFullInto(out, allocator, cfg, cc, platform);
+        out.shared_net_view = shared_net_view;
+        out.shared_flow_view = shared_flow_view;
+        out.shared_session_view = shared_session_view;
+        out.shard_idx = shard_idx;
+        out.shared_flow_lookup_fn = shared_flow_lookup_fn;
+        out.shared_flow_lookup_ctx = shared_flow_lookup_ctx;
+        out.shared_session_lookup_fn = shared_session_lookup_fn;
+        out.shared_session_lookup_ctx = shared_session_lookup_ctx;
     }
 
     /// 释放协议引擎资源
@@ -993,8 +1105,27 @@ pub const Engine = struct {
                         self.stats.udp_flow_cache_hits += 1;
                         break :blk self.sessions.getByUdpConnHandle(cached_conn);
                     } else blk: {
-                        self.stats.udp_flow_cache_misses += 1;
-                        break :blk self.sessions.findUdpByTupleFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4);
+                        // 本地 miss → 尝试共享流缓存 (Phase 2+)
+                        const shared_result = if (self.shared_flow_lookup_fn) |fn_ptr|
+                            fn_ptr(self.shared_flow_lookup_ctx.?, m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port)
+                        else
+                            null;
+
+                        if (shared_result) |res| {
+                            if (res.shard_idx == self.shard_idx) {
+                                // 同 shard 命中 — 可直接使用 ConnHandle
+                                self.stats.udp_flow_cache_hits += 1;
+                                self.rx.udp_rx_flow_cache.insert(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, res.conn);
+                                break :blk self.sessions.getByUdpConnHandle(res.conn);
+                            } else {
+                                // 异 shard 命中 — 不能直接使用 ConnHandle, 回退本地 session 查找
+                                self.stats.udp_flow_cache_misses += 1;
+                                break :blk self.sessions.findUdpByTupleFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4);
+                            }
+                        } else {
+                            self.stats.udp_flow_cache_misses += 1;
+                            break :blk self.sessions.findUdpByTupleFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4);
+                        }
                     };
                 } else {
                     udp_ptrs[idx] = null;
@@ -1028,15 +1159,81 @@ pub const Engine = struct {
                             self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
                             if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                         } else {
-                            self.stats.tcp_flow_cache_misses += 1;
-                            const table_probe_t0 = self.probeNow(debug_mode);
-                            tcp_ptrs[idx] = self.sessions.findTcpConnForPacketFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
-                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
-                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
-                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, cache_lookup_t0);
-                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_miss_calls += 1;
-                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
-                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
+                            // 本地 miss → 尝试共享流缓存 (Phase 2+)
+                            const shared_result = if (self.shared_flow_lookup_fn) |fn_ptr|
+                                fn_ptr(self.shared_flow_lookup_ctx.?, m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port)
+                            else
+                                null;
+
+                            if (shared_result) |res| {
+                                if (res.shard_idx == self.shard_idx) {
+                                    // 同 shard 命中 — 可直接使用 ConnHandle
+                                    self.stats.tcp_flow_cache_hits += 1;
+                                    self.rx.tcp_rx_flow_cache.insert(m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port, res.conn);
+                                    self.rx.last_flow_conn = res.conn;
+                                    self.rx.last_flow_src_ip = m.src_ip;
+                                    self.rx.last_flow_dst_ip = m.dst_ip;
+                                    self.rx.last_flow_src_port = m.meta.src_port;
+                                    self.rx.last_flow_dst_port = m.meta.dst_port;
+                                    tcp_ptrs[idx] = self.sessions.getByConnHandle(res.conn);
+                                    self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hit_ns, cache_lookup_t0);
+                                    if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
+                                    self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
+                                    if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
+                                } else {
+                                    // 异 shard 命中 — 不能直接使用 ConnHandle，回退本地 session 查找
+                                    self.stats.tcp_flow_cache_misses += 1;
+                                    const table_probe_t0 = self.probeNow(debug_mode);
+                                    tcp_ptrs[idx] = blk3: {
+                                        const local = self.sessions.findTcpConnForPacketFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
+                                        if (local) |s| break :blk3 s;
+                                        // Phase 3: 共享会话查找兜底
+                                        if (self.shared_session_lookup_fn) |fn_ptr| {
+                                            if (fn_ptr(self.shared_session_lookup_ctx.?, m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, 6, m.meta.flow_hash)) |ss_result| {
+                                                if (ss_result.shard_idx == self.shard_idx) {
+                                                    self.stats.tcp_flow_cache_hits += 1;
+                                                    self.rx.tcp_rx_flow_cache.insert(m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port, ss_result.conn);
+                                                    if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk3 s;
+                                                }
+                                                self.stats.tcp_flow_cache_misses += 1;
+                                            }
+                                        }
+                                        break :blk3 null;
+                                    };
+                                    self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
+                                    if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
+                                    self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, cache_lookup_t0);
+                                    if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_miss_calls += 1;
+                                    self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
+                                    if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
+                                }
+                            } else {
+                                // 共享也 miss → 回退到 session table
+                                self.stats.tcp_flow_cache_misses += 1;
+                                const table_probe_t0 = self.probeNow(debug_mode);
+                                tcp_ptrs[idx] = blk4: {
+                                    const local = self.sessions.findTcpConnForPacketFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
+                                    if (local) |s| break :blk4 s;
+                                    // Phase 3: 共享会话查找兜底
+                                    if (self.shared_session_lookup_fn) |fn_ptr| {
+                                        if (fn_ptr(self.shared_session_lookup_ctx.?, m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, 6, m.meta.flow_hash)) |ss_result| {
+                                            if (ss_result.shard_idx == self.shard_idx) {
+                                                self.stats.tcp_flow_cache_hits += 1;
+                                                self.rx.tcp_rx_flow_cache.insert(m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port, ss_result.conn);
+                                                if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk4 s;
+                                            }
+                                            self.stats.tcp_flow_cache_misses += 1;
+                                        }
+                                    }
+                                    break :blk4 null;
+                                };
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, cache_lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_miss_calls += 1;
+                                self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
+                                if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
+                            }
                         }
                     }
                 }
@@ -1086,6 +1283,7 @@ pub const Engine = struct {
                         pkt.data_len = udp_payload_len;
 
                         if (self.cfg.zero_copy) {
+                            self.pool.ref(pkt);
                             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch {
                                 self.stats.dropped_frames += 1;
                                 self.pool.free(pkt);
@@ -1363,9 +1561,54 @@ pub const Engine = struct {
                                     if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                                     break :blk self.sessions.getByConnHandle(cached_conn);
                                 }
+                                // 本地 miss → 尝试共享流缓存 (Phase 2+)
+                                {
+                                    const shared_result = if (self.shared_flow_lookup_fn) |fn_ptr|
+                                        fn_ptr(self.shared_flow_lookup_ctx.?, src_ip, dst_ip, src_port, dst_port)
+                                    else
+                                        null;
+                                    if (shared_result) |res| {
+                                        if (res.shard_idx == self.shard_idx) {
+                                            self.stats.tcp_flow_cache_hits += 1;
+                                            self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, src_port, dst_port, res.conn);
+                                            self.rx.last_flow_conn = res.conn;
+                                            self.rx.last_flow_src_ip = src_ip;
+                                            self.rx.last_flow_dst_ip = dst_ip;
+                                            self.rx.last_flow_src_port = src_port;
+                                            self.rx.last_flow_dst_port = dst_port;
+                                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hit_ns, cache_lookup_t0);
+                                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
+                                            self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
+                                            if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
+                                            break :blk self.sessions.getByConnHandle(res.conn);
+                                        }
+                                        // 异 shard 命中 → 回退本地 session 查找
+                                    }
+                                }
                                 self.stats.tcp_flow_cache_misses += 1;
                                 const table_probe_t0 = self.probeNow(debug_mode);
-                                const found = self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash);
+                                const found = blk2: {
+                                    const local = self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash);
+                                    if (local) |s| break :blk2 s;
+                                    // Phase 3: 共享会话查找兜底 — 本地 miss 时尝试跨 shard 查找
+                                    if (self.shared_session_lookup_fn) |fn_ptr| {
+                                        if (fn_ptr(self.shared_session_lookup_ctx.?, dst_ip, dst_port, src_ip, src_port, 6, flow_hash)) |res| {
+                                            if (res.shard_idx == self.shard_idx) {
+                                                self.stats.tcp_flow_cache_hits += 1;
+                                                self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, src_port, dst_port, res.conn);
+                                                self.rx.last_flow_conn = res.conn;
+                                                self.rx.last_flow_src_ip = src_ip;
+                                                self.rx.last_flow_dst_ip = dst_ip;
+                                                self.rx.last_flow_src_port = src_port;
+                                                self.rx.last_flow_dst_port = dst_port;
+                                                if (self.sessions.getByConnHandle(res.conn)) |s| break :blk2 s;
+                                            }
+                                            // 异 shard 命中 — 无法直接使用
+                                            self.stats.tcp_flow_cache_misses += 1;
+                                        }
+                                    }
+                                    break :blk2 null;
+                                };
                                 self.probeAdd(debug_mode, &self.perf_probe.session_lookup_table_probe_ns, table_probe_t0);
                                 if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_table_probe_calls += 1;
                                 self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_miss_ns, cache_lookup_t0);
@@ -2017,6 +2260,7 @@ pub const Engine = struct {
             buf.data_len = result.payload_len;
 
             if (self.cfg.zero_copy) {
+                self.pool.ref(buf);
                 if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf)) |_| {
                     free_buf = false;
                 } else |_| {

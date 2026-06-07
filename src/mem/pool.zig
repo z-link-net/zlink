@@ -465,6 +465,19 @@ pub const Pool = struct {
         /// 批量归还缓冲区到空闲链表
     pub fn freeBatch(self: *Pool, bufs: []const *buffer.Buffer) void {
         for (bufs) |buf| {
+            if (buf.refcnt == 0) continue;
+            if (buf.refcnt > 1) {
+                buf.refcnt -= 1;
+                continue;
+            }
+
+            if (buf.free_cb) |cb| {
+                cb(buf);
+                continue;
+            }
+
+            buf.refcnt = 0;
+
             const slab_size = buf.buf_len;
             if (slab_size == BUFFER_SIZE_2048) {
                 self.slab_2048.free(buf);
@@ -472,6 +485,8 @@ pub const Pool = struct {
                 self.slab_512.free(buf);
             } else if (slab_size == BUFFER_SIZE_256) {
                 self.slab_256.free(buf);
+            } else {
+                unreachable;
             }
         }
     }

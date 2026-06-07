@@ -531,6 +531,26 @@ test "engine ingestFrame can attach tcp listener on matching local port" {
     try testing.expectEqual(listener.slot, ev.listener.?.slot);
 }
 
+test "engine ingestFrame tolerates oversized max_pending_accepts config" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_pending_accepts = 65536;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    try simulateInboundHandshake(&engine, 8080);
+
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.accept_ready, ev.typ);
+    try testing.expect(ev.listener != null);
+    try testing.expectEqual(listener.slot, ev.listener.?.slot);
+}
+
 // 测试引擎能识别已存在连接的 TCP SYN-ACK 报文
 test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
     const testing = std.testing;

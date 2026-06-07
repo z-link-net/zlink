@@ -48,6 +48,10 @@ pub const FP_BIT_NO_SACK: u32 = 1 << 2;
 pub const FP_BIT_NO_RTX: u32 = 1 << 3;
 pub const FP_MASK_STABLE: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_SACK | FP_BIT_NO_RTX;
 
+inline fn pendingAcceptLimit(cfg_limit: u32) u16 {
+    return @intCast(@min(cfg_limit, std.math.maxInt(u16)));
+}
+
 /// Called after any state change that could affect the fast path.
 /// Cost: 4 compares + 4 bitops — far cheaper than 10+ serial checks per packet.
 pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tcp_ctrl: *const session_table_mod.TcpSession) void {
@@ -1271,7 +1275,6 @@ pub fn handleTcpRx(
             self.perf_probe.tcp_syn_rx_tx_meta_build_ns += result.syn_rx_tx_meta_build_ns;
             self.perf_probe.tcp_syn_rx_tx_meta_build_calls += 1;
         }
-
         if (result.event_type == .accept_ready) {
             const accept_ready_total_t0 = probeNow(self.platform, debug_mode);
             defer {
@@ -1297,7 +1300,7 @@ pub fn handleTcpRx(
                         .remote_port = tcp.hdr.src_port,
                         .rcv_nxt = tcp.seq_num,
                         .peer_mac = peer_mac,
-                    }, @as(u16, @intCast(self.cfg.tables.max_pending_accepts)));
+                    }, pendingAcceptLimit(self.cfg.tables.max_pending_accepts));
                     probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
                     if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
                     // 队满时不提前 return：继续发 SYN-ACK（cookie 编码在 seq），
@@ -1507,7 +1510,7 @@ pub fn handleTcpRx(
                     .remote_port = tcp.hdr.src_port,
                     .rcv_nxt = tcp.seq_num,
                     .peer_mac = peer_mac,
-                }, @as(u16, @intCast(self.cfg.tables.max_pending_accepts)));
+                }, pendingAcceptLimit(self.cfg.tables.max_pending_accepts));
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
                 if (!enqueue_ok) {

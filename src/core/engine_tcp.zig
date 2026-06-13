@@ -465,6 +465,7 @@ pub fn enqueueTemplatedAck(
             const tcp_off = 14 + 20;
             std.mem.writeInt(u32, frame[tcp_off + 4 ..][0..4], seq_num, .big);
             std.mem.writeInt(u32, frame[tcp_off + 8 ..][0..4], ack_num, .big);
+            std.mem.writeInt(u16, frame[tcp_off + 14 ..][0..2], @intCast(@min(tcp_ctrl.rcv_wnd, 65535)), .big);
 
             if (!self.cfg.offload.tx_tcp_checksum) {
                 std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
@@ -753,7 +754,7 @@ const SessionRxOutcome = struct {
 };
 
 inline fn shouldFlushAckNow(tcp_ctrl: *const session_table_mod.TcpSession, force_immediate: bool) bool {
-    return force_immediate or tcp_ctrl.unacked_pkts >= 4 or tcp_ctrl.rcv_wnd == 0;
+    return force_immediate or tcp_ctrl.unacked_pkts >= 2 or tcp_ctrl.rcv_wnd == 0;
 }
 
 inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Session, l3_proto: EventL3Proto, force_immediate: bool) void {
@@ -880,8 +881,8 @@ fn processMatchedSession(
 
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
-            self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len);
-            noteDeliveredDataAck(self, session, l3_proto, false);
+            self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len) * 2048;
+            noteDeliveredDataAck(self, session, l3_proto, true);
         }
 
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
@@ -942,8 +943,8 @@ fn processMatchedSession(
             outcome.free_buf = true;
         }
 
-        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn));
-        noteDeliveredDataAck(self, session, l3_proto, false);
+        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
+        noteDeliveredDataAck(self, session, l3_proto, true);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         if (outcome.delivered > 0) outcome.event_type = .recv_ready;
@@ -1034,7 +1035,6 @@ fn processMatchedSession(
 
     if (has_payload) {
         const ring_t0 = probeNow(self.platform, debug_mode);
-        const expected_seq = self.sessions.getTcpCtrl(session).rcv_nxt;
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
         const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
@@ -1052,8 +1052,8 @@ fn processMatchedSession(
             self.cfg.tcp.ooo_mode,
         );
         outcome.free_buf = true;
-        self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn));
-        noteDeliveredDataAck(self, session, l3_proto, tcp.seq_num != expected_seq);
+        self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
+        noteDeliveredDataAck(self, session, l3_proto, true);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         if (outcome.delivered > 0) {
             outcome.event_type = .recv_ready;

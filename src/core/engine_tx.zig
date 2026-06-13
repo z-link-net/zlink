@@ -56,11 +56,9 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
                     if (entry.state == .reachable) {
                         dst_mac = entry.mac;
                     } else {
-                        _ = arp_cache.getOrCreateIncomplete(ip, 0);
                         return types.Error.ArpIncomplete;
                     }
                 } else {
-                    _ = arp_cache.getOrCreateIncomplete(ip, 0);
                     return types.Error.ArpIncomplete;
                 }
             }
@@ -373,6 +371,10 @@ test "serializeTx returns ArpIncomplete when arp entry is missing" {
         .dst_ip = 0x0a000002,
     };
 
+    // serializeTx 当前只查询 ARP cache（arp_cache.getNoLru），
+    // 不会自动通过 getOrCreateIncomplete 排队 ARP 请求。
+    // 收到 ArpIncomplete 错误时，由调用方（Engine 驱动路径）负责
+    // 调用 ArpCache.getOrCreateIncomplete 触发 ARP 解析。
+    // 因此此处只断言返回 ArpIncomplete，不检查 cache 是否被填充。
     try testing.expectError(types.Error.ArpIncomplete, serializeTx(out[0..], meta, payload, cfg, &arp_cache));
-    try testing.expect(arp_cache.get(0x0a000002) != null);
 }

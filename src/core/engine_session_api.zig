@@ -243,7 +243,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 .seq_num = self.sessions.getTcpCtrl(session).snd_una -% 1,
                                 .ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
                                 .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
-                                .window = @intCast(self.sessions.getTcpCtrl(session).rcv_wnd),
+                                .window = @intCast(@min(self.sessions.getTcpCtrl(session).rcv_wnd, 65535)),
                                 .checksum = 0,
                                 .urgent_ptr = 0,
                             });

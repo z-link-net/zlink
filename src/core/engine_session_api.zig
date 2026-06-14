@@ -231,7 +231,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         } else {
                             const l3_proto = sessionL3Proto(session);
 
-                            var probe_buf = self.getPool().alloc(0, 0) catch {
+                            var probe_buf = self.getPool().alloc(self.getPool().owner_core, 0) catch {
                                 self.stats.pool_alloc_failures += 1;
                                 return types.Error.NoMem;
                             };

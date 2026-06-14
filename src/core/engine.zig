@@ -718,7 +718,9 @@ pub const Engine = struct {
 
     fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
         const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
-        const stable = try pool.alloc(0, pkt.data_len);
+        // 使用 pool.owner_core 而非 0，确保克隆缓冲区的 owner_core 与所属 shard 一致。
+        // 若使用 0，releaseZcBuffer 会错误路由到 shard 0 的 pool 释放，导致 free out of bounds。
+        const stable = try pool.alloc(pool.owner_core, pkt.data_len);
         errdefer pool.free(stable);
         try buffer_mod.copyFrom(stable, payload);
         stable.l2_len = pkt.l2_len;
@@ -1785,7 +1787,7 @@ pub const Engine = struct {
                 if (arp_hdr.oper == arp_mod.ARP_OP_REQUEST) {
                     if (arp_hdr.tpa == self.cfg.iface.ip) {
                         // 发送 ARP Reply
-                        const reply = self.pool.alloc(0, 0) catch {
+                        const reply = self.pool.alloc(self.pool.owner_core, 0) catch {
                             self.pool.free(l2_buf);
                             return;
                         };
@@ -2182,7 +2184,7 @@ pub const Engine = struct {
 
     /// 发送 ICMP Port Unreachable
     fn sendIcmpUnreachable(self: *Engine, target_ip: types.Ipv4Addr, local_ip: types.Ipv4Addr, target_mac: types.MacAddr, original_pkt: *buffer_mod.PacketBuf) void {
-        const reply = self.pool.alloc(0, 0) catch return;
+        const reply = self.pool.alloc(self.pool.owner_core, 0) catch return;
         reply.data_off = self.cfg.memory.packet_headroom;
         reply.data_len = 0;
 

@@ -287,7 +287,19 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             for (bufs) |buf| {
                 buf.refcnt = 0;
                 const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
-                const offset = @intFromPtr(slot_ptr) - @intFromPtr(self.buffers.ptr);
+                const slot_addr = @intFromPtr(slot_ptr);
+                const base_addr = @intFromPtr(self.buffers.ptr);
+                const end_addr = base_addr + self.buffers.len * @sizeOf(BufferSlot);
+                if (slot_addr < base_addr or slot_addr >= end_addr) {
+                    const cb_addr = if (buf.free_cb) |cb| @intFromPtr(cb) else 0;
+                    const ctx_addr = if (buf.free_ctx) |ctx| @intFromPtr(ctx) else 0;
+                    std.log.err("freeBatch out of bounds: slot_addr=0x{x} base_addr=0x{x} end_addr=0x{x} len={} size={} pool_owner={} buf_owner={} | buf_addr=0x{x} buf_len={} data_off={} data_len={} refcnt={} owner_core={} free_cb=0x{x} free_ctx=0x{x}", .{
+                        slot_addr, base_addr, end_addr, self.buffers.len, size, self.owner_core, buf.owner_core,
+                        @intFromPtr(buf.buf_addr), buf.buf_len, buf.data_off, buf.data_len, buf.refcnt, buf.owner_core, cb_addr, ctx_addr
+                    });
+                    continue;
+                }
+                const offset = slot_addr - base_addr;
                 const idx = offset / @sizeOf(BufferSlot);
 
                 const slot = &self.buffers[idx];
@@ -301,7 +313,19 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         pub fn free(self: *Self, buf: *buffer.Buffer) void {
             if (!self.initialized) return;
             const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
-            const offset = @intFromPtr(slot_ptr) - @intFromPtr(self.buffers.ptr);
+            const slot_addr = @intFromPtr(slot_ptr);
+            const base_addr = @intFromPtr(self.buffers.ptr);
+            const end_addr = base_addr + self.buffers.len * @sizeOf(BufferSlot);
+            if (slot_addr < base_addr or slot_addr >= end_addr) {
+                const cb_addr = if (buf.free_cb) |cb| @intFromPtr(cb) else 0;
+                const ctx_addr = if (buf.free_ctx) |ctx| @intFromPtr(ctx) else 0;
+                std.log.err("free out of bounds: slot_addr=0x{x} base_addr=0x{x} end_addr=0x{x} len={} size={} pool_owner={} buf_owner={} | buf_addr=0x{x} buf_len={} data_off={} data_len={} refcnt={} owner_core={} free_cb=0x{x} free_ctx=0x{x}", .{
+                    slot_addr, base_addr, end_addr, self.buffers.len, size, self.owner_core, buf.owner_core,
+                    @intFromPtr(buf.buf_addr), buf.buf_len, buf.data_off, buf.data_len, buf.refcnt, buf.owner_core, cb_addr, ctx_addr
+                });
+                return;
+            }
+            const offset = slot_addr - base_addr;
             const idx = offset / @sizeOf(BufferSlot);
 
             const slot = &self.buffers[idx];

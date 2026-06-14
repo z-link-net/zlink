@@ -77,7 +77,9 @@ inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) vo
 /// 确保交付队列中的数据在原始缓冲区释放后仍然有效。
 fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
     const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
-    const stable = try pool.alloc(0, pkt.data_len);
+    // 使用 pool.owner_core 而非 0，确保克隆缓冲区的 owner_core 与所属 shard 一致。
+    // 若使用 0，releaseZcBuffer 会错误路由到 shard 0 的 pool 释放，导致 free out of bounds。
+    const stable = try pool.alloc(pool.owner_core, pkt.data_len);
     errdefer pool.free(stable);
     try buffer_mod.copyFrom(stable, payload);
     stable.l2_len = pkt.l2_len;
@@ -127,7 +129,7 @@ pub fn generateSynAck(
     const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
 
-    var syn_ack = ctx.pool.alloc(0, 0) catch return null;
+    var syn_ack = ctx.pool.alloc(ctx.pool.owner_core, 0) catch return null;
     syn_ack.data_off = packet_headroom;
     syn_ack.data_len = 0;
 
@@ -357,7 +359,7 @@ pub fn buildTcpControlPacket(
     flags: u8,
     packet_headroom: u16,
 ) ?*buffer_mod.PacketBuf {
-    var ctrl = pool.alloc(0, 0) catch return null;
+    var ctrl = pool.alloc(pool.owner_core, 0) catch return null;
     ctrl.data_off = packet_headroom;
     ctrl.data_len = 0;
 

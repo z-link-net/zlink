@@ -16,9 +16,9 @@ const buffer = @import("buffer.zig");
 const linux = std.os.linux;
 
 /// 内存池配置常量
-pub const POOL_SIZE_2048 = 131072; // 默认数据包缓冲池大小
-pub const POOL_SIZE_512 = 131072; // 小包缓冲池大小
-pub const POOL_SIZE_256 = 131072; // 控制报文缓冲池大小
+pub const POOL_SIZE_2048 = 8192; // 默认数据包缓冲池大小（匹配 MAX_SESSIONS）
+pub const POOL_SIZE_512 = 8192; // 小包缓冲池大小
+pub const POOL_SIZE_256 = 8192; // 控制报文缓冲池大小
 
 pub const BUFFER_SIZE_2048 = 2048;
 pub const BUFFER_SIZE_512 = 512;

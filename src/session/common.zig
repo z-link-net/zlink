@@ -18,9 +18,9 @@ const core = @import("../core/types.zig");
 const types = @import("types.zig");
 
 /// 默认哈希表大小
-pub const TABLE_SIZE = 131072;
+pub const TABLE_SIZE = 16384;
 /// 最大会话数
-pub const MAX_SESSIONS = 65536;
+pub const MAX_SESSIONS = 8192;
 /// 无效索引标记
 pub const INVALID_IDX = 0xFFFFFFFF;
 /// 墓碑标记（用于开放寻址哈希表删除）

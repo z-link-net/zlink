@@ -168,6 +168,30 @@ pub const TcpSession = struct {
     /// ACK 模板头部预留空间
     ack_template_headroom: u16 = 0,
 
+    /// 仅清零复用旧槽位时必须重置的指针与标志字段，避免全量 memset。
+    /// 标量字段由 createAcceptedTcpHandle / connectTcpHandle 及首次数据包路径覆盖写入。
+    pub fn reset(self: *TcpSession) void {
+        self.rtx_list = null;
+        self.rtx_tail = null;
+        self.ooo_list = null;
+        self.ooo_bytes = 0;
+        self.recv_sack_blocks_len = 0;
+        @memset(std.mem.asBytes(&self.ooo_slots), 0);
+        self.ooo_bitmap = 0;
+        self.ooo_bitmap_base = 0;
+        @memset(std.mem.asBytes(&self.ooo_bitmap_slots), 0);
+        self.pending_accept_len = 0;
+        self.pending_valid = false;
+        self.ack_template_valid = false;
+        self.fast_retx_sent = false;
+        self.sack_permitted = false;
+        self.ts_enabled = false;
+        self.wscale_ok = false;
+        self.dup_ack_cnt = 0;
+        self.retrans_count = 0;
+        self.keepalive_probe_count = 0;
+    }
+
     /// 将待接受连接信息入队（用于 listen 场景回调通知）
     pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
         const limit = @min(max_limit, MAX_PENDING_ACCEPTS);

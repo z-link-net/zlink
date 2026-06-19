@@ -105,12 +105,14 @@ fn defaultRandom(ctx: *anyopaque, buf: []u8) void {
     _ = std.os.linux.getrandom(buf.ptr, buf.len, 0);
 }
 
-/// 默认时间实现：使用 Linux clock_gettime(MONOTONIC) 获取单调时间
+/// 默认时间实现：使用 libc clock_gettime(MONOTONIC) 获取单调时间
 /// 单调时间不受系统时间调整影响，适合用于超时计算
+/// 使用 vDSO 加速（std.c.clock_gettime），避免 raw syscall 的 entry/exit 开销
 fn defaultGetTimeNs(ctx: *anyopaque) u64 {
     _ = ctx;
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    if (rc != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 

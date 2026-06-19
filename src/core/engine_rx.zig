@@ -35,9 +35,10 @@ pub const EventL4Proto = event_mod.EventL4Proto;
 pub const EventType = event_mod.EventType;
 
 inline fn monotonicNowNs() u64 {
-    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
-    const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    return if (std.os.linux.errno(rc) == .SUCCESS)
+    // 使用 vDSO 加速（std.c.clock_gettime），避免 raw syscall 的 entry/exit 开销
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return if (rc == 0)
         @intCast(@as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)))
     else
         0;

@@ -288,7 +288,21 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
             self.hot[idx].in_use = true;
             self.hot[idx].next = INVALID_IDX;
-            @memset(std.mem.asBytes(&self.cold[idx]), 0);
+
+            // 优化：若 TCold 提供 reset() 方法，使用类型感知的部分清零替代全量 memset。
+            // 对 TCP 而言，这意味着只清零指针字段与少量关键标志/计数，避免 ~1KB 的冷数据全清零。
+            // 若不存在 reset()，回退到之前的 pending_accepts 分段清零或全量 memset。
+            if (@hasDecl(TCold, "reset")) {
+                self.cold[idx].reset();
+            } else if (@hasField(TCold, "pending_accepts")) {
+                const cold_bytes = std.mem.asBytes(&self.cold[idx]);
+                const pa_offset = @offsetOf(TCold, "pending_accepts");
+                const pa_end = pa_offset + @sizeOf(@FieldType(TCold, "pending_accepts"));
+                @memset(cold_bytes[0..pa_offset], 0);
+                @memset(cold_bytes[pa_end..], 0);
+            } else {
+                @memset(std.mem.asBytes(&self.cold[idx]), 0);
+            }
             return idx;
         }
 

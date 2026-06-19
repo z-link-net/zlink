@@ -37,7 +37,12 @@ pub const AdvanceResult = struct {
 /// - `timer`: 协议定时器——调用方确保生命周期覆盖调用期
 /// - `now_ns`: 当前时间戳（纳秒）
 pub fn poll(timer: *timer_mod.Timer, now_ns: u64) AdvanceResult {
-    var result = AdvanceResult{ .new_deadline = undefined };
+    // 不使用 `AdvanceResult{ .new_deadline = undefined }` 初始化，否则 Zig 会生成 memset
+    // 清零整个 AdvanceResult（约 1-2 KB，含 [16]Event 与 [16]timer_mod.Event 数组）。
+    // 改为 undefined + 仅初始化必要字段，让数组保持未初始化状态。
+    var result: AdvanceResult = undefined;
+    result.event_count = 0;
+    result.raw_event_count = 0;
 
     var raw_evs: [16]timer_mod.Event = undefined;
     const count = timer.poll(now_ns, raw_evs[0..]);

@@ -610,6 +610,14 @@ pub const Engine = struct {
         return null;
     }
 
+    /// 返回指定 TCP 连接的 rx_queue_id（收到 SYN 的 AF_XDP queue）。
+    /// 用于 TX aggregation 路由。
+    pub fn getTcpRxQueueId(self: *const Engine, conn: ConnHandle) ?u16 {
+        const s = self.sessions.getByConnHandle(conn) orelse return null;
+        const ctrl = self.sessions.getTcpCtrl(s);
+        return ctrl.rx_queue_id;
+    }
+
     /// 预触内存页：强制内核在初始化时分配物理页，消除热路径中的 page fault
     /// 每 4096 字节（一页）读写一次，触发 page fault 提前发生
     inline fn prefaultSlice(bytes: []u8) void {

@@ -69,6 +69,8 @@ pub const TcpSession = struct {
         remote_port: u16 = 0,
         rcv_nxt: u32 = 0,
         peer_mac: [6]u8 = [_]u8{0} ** 6,
+        /// 收到该 SYN 的 AF_XDP queue id，用于 accept 时设置 session.rx_queue_id
+        rx_queue_id: u16 = 0,
     };
     /// 最大等待接受连接数
     pub const MAX_PENDING_ACCEPTS: u16 = 256;
@@ -167,6 +169,8 @@ pub const TcpSession = struct {
     ack_template_valid: bool = false,
     /// ACK 模板头部预留空间
     ack_template_headroom: u16 = 0,
+    /// 该连接首次收到 SYN 的 AF_XDP queue id，用于 TX aggregation 路由
+    rx_queue_id: u16 = 0,
 
     /// 仅清零复用旧槽位时必须重置的指针与标志字段，避免全量 memset。
     /// 标量字段由 createAcceptedTcpHandle / connectTcpHandle 及首次数据包路径覆盖写入。
@@ -241,7 +245,7 @@ pub const TcpProtocolTableV6 = struct {
         return @as(u32, @intCast(h.final() & self.mask));
     }
 
-        /// 绑定 TCP 会话到哈希表，建立五元组索引
+    /// 绑定 TCP 会话到哈希表，建立五元组索引
     pub fn bind(self: *TcpProtocolTableV6, hot: []TcpSessionEntry, session: *TcpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
         const h1 = self.hashKey(key, seed);
         const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(TcpSessionEntry)));
@@ -257,7 +261,7 @@ pub const TcpProtocolTableV6 = struct {
         self.buckets[h1] = slot_idx;
     }
 
-        /// 从哈希表中解绑 TCP 会话，移除五元组索引
+    /// 从哈希表中解绑 TCP 会话，移除五元组索引
     pub fn unbind(self: *TcpProtocolTableV6, hot: []TcpSessionEntry, session: *TcpSessionEntry, key: types.PcbKeyV6, seed: [16]u8) void {
         const h1 = self.hashKey(key, seed);
         const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(hot.ptr)) / @sizeOf(TcpSessionEntry)));
@@ -274,7 +278,7 @@ pub const TcpProtocolTableV6 = struct {
         session.next = common.INVALID_IDX;
     }
 
-        /// 根据五元组查找 TCP 会话
+    /// 根据五元组查找 TCP 会话
     pub fn find(self: *const TcpProtocolTableV6, hot: []TcpSessionEntry, cold: []TcpSession, key: types.PcbKeyV6, seed: [16]u8) ?*TcpSessionEntry {
         const h1 = self.hashKey(key, seed);
         var idx = self.buckets[h1];
@@ -288,7 +292,7 @@ pub const TcpProtocolTableV6 = struct {
         return null;
     }
 
-        /// 获取最大冲突链长度（哈希碰撞统计）
+    /// 获取最大冲突链长度（哈希碰撞统计）
     pub fn getMaxCollisionChainLength(self: *const TcpProtocolTableV6, hot: []TcpSessionEntry) u32 {
         var max_chain: u32 = 0;
         for (self.buckets) |head_idx| {
@@ -305,7 +309,7 @@ pub const TcpProtocolTableV6 = struct {
         return max_chain;
     }
 
-        /// 获取哈希桶平均深度 × 100（用于负载因子监控）
+    /// 获取哈希桶平均深度 × 100（用于负载因子监控）
     pub fn getAverageBucketDepthX100(self: *const TcpProtocolTableV6, hot: []TcpSessionEntry) u32 {
         var total_depth: u64 = 0;
         var non_empty: u64 = 0;
@@ -339,47 +343,47 @@ pub const TcpTable = struct {
         };
     }
 
-        /// 释放 UDP 会话表占用的所有内存
+    /// 释放 UDP 会话表占用的所有内存
     pub fn deinit(self: *TcpTable) void {
         self.inner.deinit();
     }
 
-        /// 获取指定索引的 UDP 会话条目
+    /// 获取指定索引的 UDP 会话条目
     pub fn getEntry(self: *TcpTable, idx: u32) *TcpSessionEntry {
         return &self.inner.hot[idx];
     }
 
-        /// 获取指定索引的 UDP 会话控制块
+    /// 获取指定索引的 UDP 会话控制块
     pub fn getCtrl(self: *TcpTable, idx: u32) *TcpSession {
         return &self.inner.cold[idx];
     }
 
-        /// 根据四元组查找 UDP 会话
+    /// 根据四元组查找 UDP 会话
     pub fn find(self: *const TcpTable, key: types.PcbKey, seed: [16]u8) ?*TcpSessionEntry {
         return self.inner.find(key, seed);
     }
 
-        /// 分配新的 UDP 会话槽位
+    /// 分配新的 UDP 会话槽位
     pub fn alloc(self: *TcpTable) !u32 {
         return self.inner.alloc();
     }
 
-        /// 释放 UDP 会话槽位
+    /// 释放 UDP 会话槽位
     pub fn free(self: *TcpTable, idx: u32) void {
         self.inner.free(idx);
     }
 
-        /// 绑定 UDP 会话到哈希表
+    /// 绑定 UDP 会话到哈希表
     pub fn bind(self: *TcpTable, session: *TcpSessionEntry, h1: u32) void {
         self.inner.bind(session, h1);
     }
 
-        /// 计算 UDP 会话键的哈希值
+    /// 计算 UDP 会话键的哈希值
     pub fn hashKey(self: *const TcpTable, key: types.PcbKey, seed: [16]u8) u32 {
         return self.inner.hashKey(key, seed);
     }
 
-        /// 根据连接句柄查找 UDP 会话
+    /// 根据连接句柄查找 UDP 会话
     pub fn getByConnHandle(self: *const TcpTable, conn: types.ConnHandle) ?*TcpSessionEntry {
         if (conn.slot == 0 or conn.slot > common.MAX_SESSIONS) return null;
         const s = &self.inner.hot[conn.slot - 1];
@@ -387,7 +391,7 @@ pub const TcpTable = struct {
         return null;
     }
 
-        /// 根据监听器句柄查找监听器会话
+    /// 根据监听器句柄查找监听器会话
     pub fn getByListenerHandle(self: *const TcpTable, listener: types.ListenerHandle) ?*TcpSessionEntry {
         if (listener.slot == 0 or listener.slot > common.MAX_SESSIONS) return null;
         const s = &self.inner.hot[listener.slot - 1];

@@ -1302,6 +1302,7 @@ pub fn handleTcpRx(
                         .remote_port = tcp.hdr.src_port,
                         .rcv_nxt = tcp.seq_num,
                         .peer_mac = peer_mac,
+                        .rx_queue_id = self.current_rx_queue_id,
                     }, pendingAcceptLimit(self.cfg.tables.max_pending_accepts));
                     probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
                     if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
@@ -1512,6 +1513,7 @@ pub fn handleTcpRx(
                     .remote_port = tcp.hdr.src_port,
                     .rcv_nxt = tcp.seq_num,
                     .peer_mac = peer_mac,
+                    .rx_queue_id = self.current_rx_queue_id,
                 }, pendingAcceptLimit(self.cfg.tables.max_pending_accepts));
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;

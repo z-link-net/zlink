@@ -82,7 +82,9 @@ pub fn listen6(self: anytype, local_port: types.Port) types.Error!ListenerHandle
 /// 分配一个新的 TCP 连接句柄，用于存储从监听器 accept 的连接。
 pub fn createAcceptedTcp(self: anytype, local_port: types.Port) types.Error!ConnHandle {
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
-    return self.sessions.createAcceptedTcpHandle(local_port);
+    // 外部显式预创建 accepted conn 时无 queue 上下文，使用 0 作为默认值；
+    // 实际 RX 路径的 queue id 在 accept() 从 PendingAccept 取出后写入。
+    return self.sessions.createAcceptedTcpHandle(local_port, 0);
 }
 
 /// 设置 TCP 接收序列号（rcv_nxt）
@@ -283,8 +285,8 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     const listener_ctrl = self.sessions.getTcpCtrl(session);
     const pending = listener_ctrl.popPendingAccept() orelse return types.Error.NotFound;
     const conn = switch (session.addr_family) {
-        .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port),
-        .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port),
+        .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
+        .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
     };
 
     const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;

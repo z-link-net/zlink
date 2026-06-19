@@ -566,6 +566,9 @@ pub const Engine = struct {
     shared_session_view: ?*anyopaque = null,
     /// 当前 shard 索引 (共享模式, 用于跨 shard 路由决策)
     shard_idx: usize = 0,
+    /// 当前 ingest 包的来源 AF_XDP queue id，由 zlstack 在 fan-out 后设置，
+    /// 用于 SYN 路径记录 session.rx_queue_id。
+    current_rx_queue_id: u16 = 0,
 
     // ─── 共享回调 (由 zlstack 注入，用于跨 shard 数据访问) ──────────────────
     /// 跨 shard 流缓存查找回调 (Phase 2+)

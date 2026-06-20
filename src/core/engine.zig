@@ -614,7 +614,7 @@ pub const Engine = struct {
     /// 用于 TX aggregation 路由。
     pub fn getTcpRxQueueId(self: *const Engine, conn: ConnHandle) ?u16 {
         const s = self.sessions.getByConnHandle(conn) orelse return null;
-        const ctrl = self.sessions.getTcpCtrl(s);
+        const ctrl = self.sessions.getTcpCtrlConst(s);
         return ctrl.rx_queue_id;
     }
 

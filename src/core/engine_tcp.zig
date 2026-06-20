@@ -1332,6 +1332,7 @@ pub fn handleTcpRx(
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_synack_branch_total_calls += 1;
             }
             const synack_build_t0 = probeNow(self.platform, debug_mode);
+            std.log.err("ZLINK SYN received: local_port={}, remote_ip=0x{x}:{}, pending_enqueued={}", .{ tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, pending_enqueued });
             if (generateSynAckFast(
                 tcp_ctx,
                 src_ip,
@@ -1342,50 +1343,21 @@ pub fn handleTcpRx(
                 tcp.seq_num + 1,
                 packet_headroom,
             )) |syn_ack| {
-                if (debug_mode and probeEnabled()) {
-                    std.log.info("ZLINK synack built src_port={} dst_port={} peer_mac={x}:{x}:{x}:{x}:{x}:{x} ack={} packet_headroom={}", .{
-                        tcp.hdr.dst_port,
-                        tcp.hdr.src_port,
-                        peer_mac[0],
-                        peer_mac[1],
-                        peer_mac[2],
-                        peer_mac[3],
-                        peer_mac[4],
-                        peer_mac[5],
-                        tcp.seq_num + 1,
-                        packet_headroom,
-                    });
-                }
+                std.log.err("ZLINK SYN-ACK generated successfully. Pushing to tx_ring...", .{});
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
                 const synack_push_t0 = probeNow(self.platform, debug_mode);
                 if (!self.tx.tx_ring.push(syn_ack)) {
-                    if (debug_mode and probeEnabled()) {
-                        std.log.warn("ZLINK synack tx_ring.push failed src_port={} dst_port={}", .{ tcp.hdr.dst_port, tcp.hdr.src_port });
-                    }
+                    std.log.err("ZLINK SYN-ACK tx_ring.push failed!", .{});
                     self.pool.free(syn_ack);
                 } else {
-                    if (debug_mode and probeEnabled()) {
-                        std.log.info("ZLINK synack queued src_port={} dst_port={} tx_frames={}", .{ tcp.hdr.dst_port, tcp.hdr.src_port, self.stats.tx_frames + 1 });
-                    }
+                    std.log.err("ZLINK SYN-ACK successfully pushed to tx_ring.", .{});
                     self.stats.tx_frames += 1;
                 }
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_tx_ring_push_ns, synack_push_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_tx_ring_push_calls += 1;
             } else {
-                if (debug_mode and probeEnabled()) {
-                    std.log.warn("ZLINK synack build returned null src_port={} dst_port={} peer_mac={x}:{x}:{x}:{x}:{x}:{x} ack={}", .{
-                        tcp.hdr.dst_port,
-                        tcp.hdr.src_port,
-                        peer_mac[0],
-                        peer_mac[1],
-                        peer_mac[2],
-                        peer_mac[3],
-                        peer_mac[4],
-                        peer_mac[5],
-                        tcp.seq_num + 1,
-                    });
-                }
+                std.log.err("ZLINK generateSynAckFast returned null! src_port={} dst_port={} headroom={}", .{ tcp.hdr.dst_port, tcp.hdr.src_port, packet_headroom });
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
             }

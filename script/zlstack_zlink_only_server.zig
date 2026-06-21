@@ -373,7 +373,8 @@ pub fn main() !void {
     }
 
     while (true) {
-        const wait_timeout: i32 = if (active_len == 0 or idle_loops > 0) 1 else 0;
+        const had_activity = active_len > 0 or idle_loops == 0;
+        const wait_timeout: i32 = if (!had_activity) 1 else 0;
         _ = zlstack.abi.zig_api.wait(wait_timeout) catch 0;
 
         const prev_accept = stats.accept_ok;
@@ -384,13 +385,29 @@ pub fn main() !void {
         acceptBatch(listener, conns, free_list, &free_len, active_list, &active_len, &stats);
         processBatch(conns, active_list, &active_len, free_list, &free_len, &rr_cursor, &stats);
 
-        if (stats.accept_ok == prev_accept and
-            stats.recv_ok == prev_recv and
-            stats.send_ok == prev_send and
-            stats.close_ok == prev_close)
+        const curr_accept = stats.accept_ok;
+        const curr_recv = stats.recv_ok;
+        const curr_send = stats.send_ok;
+        const curr_close = stats.close_ok;
+
+        if (curr_accept == prev_accept and
+            curr_recv == prev_recv and
+            curr_send == prev_send and
+            curr_close == prev_close)
         {
             idle_loops += 1;
-            std.Thread.yield() catch {};
+            const backoff_ms = switch (idle_loops) {
+                1..10 => 0,
+                11..50 => 1,
+                51..200 => 5,
+                201..1000 => 10,
+                else => 20,
+            };
+            if (backoff_ms > 0) {
+                std.Thread.sleep(backoff_ms);
+            } else {
+                std.Thread.yield() catch {};
+            }
         } else {
             idle_loops = 0;
         }

@@ -1258,8 +1258,15 @@ pub fn handleTcpRx(
         }
 
         if (ack_only_candidate) {
-            self.pool.free(buf);
-            return;
+            // P0 fix: Don't drop pure ACKs that may be completing the 3-way handshake
+            // on a listener port. These ACKs must reach the SYN cookie verification path
+            // to create the pending accept entry before data packets arrive.
+            const has_listener_for_port = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family) != null;
+            if (!has_listener_for_port) {
+                self.pool.free(buf);
+                return;
+            }
+            // else: let this ACK fall through to SYN cookie verification path
         }
     }
 
@@ -1476,6 +1483,72 @@ pub fn handleTcpRx(
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
             if (syn_cookie_ok) {
+                // P0 fix: when data arrives before accept() (e.g. HTTP GET in same RX batch as 3-way handshake),
+                // create the zlink connection inline and deliver the data directly.
+                if (has_payload) {
+                    const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch {
+                        self.pool.free(buf);
+                        return;
+                    };
+                    if (self.sessions.getByConnHandle(conn)) |accepted_session| {
+                        const tcp_ctrl = self.sessions.getTcpCtrl(accepted_session);
+                        accepted_session.last_rx_ns = self.last_now_ns;
+                        tcp_ctrl.rcv_nxt = tcp.seq_num + tcp.payload_len;
+                        tcp_ctrl.dst_mac = peer_mac;
+                        accepted_session.key.remote_ip = src_ip;
+                        accepted_session.key.remote_port = tcp.hdr.src_port;
+                        self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
+                        const outcome = processMatchedSession(
+                            self,
+                            accepted_session,
+                            conn,
+                            l3_proto,
+                            family,
+                            src_ip,
+                            dst_ip,
+                            peer_mac,
+                            tcp,
+                            buf,
+                            debug_mode,
+                            has_payload,
+                            has_ack,
+                            max_ooo_bytes,
+                            persist_interval_ns,
+                            false,
+                        ) catch {
+                            self.pool.free(buf);
+                            return;
+                        };
+                        if (outcome.free_buf) self.pool.free(buf);
+
+                        // Push .connected to create zlstack session
+                        try session_api.pushEvent(self, .{
+                            .typ = .connected,
+                            .conn = conn,
+                            .listener = listener_session_found.listenerHandle(),
+                            .l3_proto = l3_proto,
+                            .l4_proto = .tcp,
+                            .readable_bytes = 0,
+                        });
+
+                        // Push .recv_ready if data was delivered
+                        if (outcome.event_type == .recv_ready and outcome.delivered > 0) {
+                            try session_api.pushEvent(self, .{
+                                .typ = .recv_ready,
+                                .conn = conn,
+                                .listener = null,
+                                .l3_proto = l3_proto,
+                                .l4_proto = .tcp,
+                                .readable_bytes = outcome.delivered,
+                            });
+                        }
+                    } else {
+                        self.pool.free(buf);
+                    }
+                    return;
+                }
+
+                // Pure ACK (3-way handshake completion) - existing path: enqueue pending accept
                 const listener_ctrl = self.sessions.getTcpCtrl(listener_session_found);
                 const accept_enqueue_t0 = probeNow(self.platform, debug_mode);
                 const enqueue_ok = listener_ctrl.enqueuePendingAccept(.{

@@ -334,6 +334,18 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             self.allocated_count -= 1;
         }
 
+        /// 根据数据指针归还对应缓冲区
+        pub fn freeDataPtr(self: *Self, data_ptr: [*]u8) bool {
+            if (!self.initialized) return false;
+            const base_addr = @intFromPtr(self.buffers.ptr);
+            const data_addr = @intFromPtr(data_ptr);
+            const end_addr = base_addr + self.buffers.len * @sizeOf(BufferSlot);
+            if (data_addr < base_addr or data_addr >= end_addr) return false;
+            const idx = (data_addr - base_addr) / @sizeOf(BufferSlot);
+            self.free(&self.buffers[idx].meta);
+            return true;
+        }
+
         /// 获取内存池中当前可用缓冲区数量
         pub fn available(self: *const Self) u32 {
             if (!self.initialized) return @intCast(self.buffers.len);
@@ -347,6 +359,14 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             const base_ptr: usize = @intFromPtr(self.buffers.ptr);
             const end_ptr: usize = base_ptr + self.buffers.len * @sizeOf(BufferSlot);
             return buf_ptr >= base_ptr and buf_ptr < end_ptr;
+        }
+
+        pub fn containsDataPtr(self: *const Self, data_ptr: [*]const u8) bool {
+            if (!self.initialized) return false;
+            const data_addr: usize = @intFromPtr(data_ptr);
+            const base_ptr: usize = @intFromPtr(self.buffers.ptr);
+            const end_ptr: usize = base_ptr + self.buffers.len * @sizeOf(BufferSlot);
+            return data_addr >= base_ptr and data_addr < end_ptr;
         }
     };
 }
@@ -410,6 +430,19 @@ pub const Pool = struct {
         /// 检查缓冲区是否由本内存池分配
     pub fn contains(self: *const Pool, buf: *const buffer.Buffer) bool {
         return self.slab_2048.contains(buf) or self.slab_512.contains(buf) or self.slab_256.contains(buf);
+    }
+
+    /// 检查数据指针是否由本内存池管理
+    pub fn containsDataPtr(self: *const Pool, data_ptr: [*]const u8) bool {
+        return self.slab_2048.containsDataPtr(data_ptr) or self.slab_512.containsDataPtr(data_ptr) or self.slab_256.containsDataPtr(data_ptr);
+    }
+
+    /// 根据数据指针归还缓冲区
+    pub fn freeDataPtr(self: *Pool, data_ptr: [*]u8) bool {
+        if (self.slab_2048.containsDataPtr(data_ptr)) return self.slab_2048.freeDataPtr(data_ptr);
+        if (self.slab_512.containsDataPtr(data_ptr)) return self.slab_512.freeDataPtr(data_ptr);
+        if (self.slab_256.containsDataPtr(data_ptr)) return self.slab_256.freeDataPtr(data_ptr);
+        return false;
     }
 
     fn ownsDataInSlab(comptime size: u16, slab: *const SlabAllocator(size, 1), buf: *const buffer.Buffer) bool {

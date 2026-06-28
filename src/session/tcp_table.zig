@@ -73,7 +73,7 @@ pub const TcpSession = struct {
         rx_queue_id: u16 = 0,
     };
     /// 最大等待接受连接数 (单连接维度的backlog槽位数, 1即足够 - 每个连接同时只接受一个)
-    pub const MAX_PENDING_ACCEPTS: u16 = 1;
+    pub const MAX_PENDING_ACCEPTS: u16 = 128;
 
     /// 未确认的最小序列号（最老的未确认字节）
     snd_una: u32 = 0,

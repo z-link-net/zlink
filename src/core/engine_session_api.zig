@@ -147,7 +147,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
     switch (raw_event) {
         .tcp_retransmit => |pcb_id| {
             if (self.sessions.getByPcb(pcb_id)) |session| {
+                // 诊断日志：记录 TCP 重传超时的详细信息
+                std.log.warn("handleRawTimerEvent: tcp_retransmit pcb_id={} tcp_state={} retrans_count={} max_retrans={}", .{ pcb_id, session.tcp_state, self.sessions.getTcpCtrl(session).retrans_count, self.cfg.tcp.max_retrans });
                 if (session.tcp_state == .syn_sent) {
+                    std.log.err("handleRawTimerEvent: SYN_SENT timeout, pushing .err event for pcb_id={}", .{pcb_id});
                     try pushEvent(self, .{
                         .typ = .err,
                         .conn = session.connHandle(),
@@ -159,6 +162,7 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                 } else if (session.tcp_state == .established or session.tcp_state == .fin_wait_1 or session.tcp_state == .closing or session.tcp_state == .last_ack) {
                     const tcp_ctrl = self.sessions.getTcpCtrl(session);
                     if (tcp_ctrl.retrans_count >= self.cfg.tcp.max_retrans) {
+                        std.log.err("handleRawTimerEvent: ESTABLISHED timeout (retrans_count={} >= max_retrans={}), pushing .err event for pcb_id={}", .{ tcp_ctrl.retrans_count, self.cfg.tcp.max_retrans, pcb_id });
                         try pushEvent(self, .{
                             .typ = .err,
                             .conn = session.connHandle(),
@@ -293,11 +297,20 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     accepted.last_rx_ns = self.last_now_ns;
     accepted.key.remote_port = pending.remote_port;
     self.sessions.getTcpCtrl(accepted).rcv_nxt = pending.rcv_nxt +% 1;
+    // 从 PendingAccept 恢复发送序列号（SYN Cookie 验证时保存）
+    self.sessions.getTcpCtrl(accepted).snd_nxt = pending.snd_nxt;
+    self.sessions.getTcpCtrl(accepted).snd_una = pending.snd_nxt;
     self.sessions.getTcpCtrl(accepted).dst_mac = pending.peer_mac;
     switch (session.addr_family) {
         .ipv4 => {
             accepted.key.remote_ip = pending.remote_ip;
             self.sessions.bindPendingTcpConnTuple(accepted, pending.local_ip, pending.remote_ip, pending.remote_port);
+            
+            accepted.state = .established;
+            accepted.tcp_state = .established;
+            self.sessions.promotePendingTcpConnTuple(accepted);
+            tcp_impl.updateFastPathMask(accepted, self.sessions.getTcpCtrl(accepted));
+            tcp_impl.buildAckTemplate(self, accepted, .ipv4);
         },
         .ipv6 => {
             self.sessions.getTcpCtrl(accepted).remote_ip6 = pending.remote_ip6;

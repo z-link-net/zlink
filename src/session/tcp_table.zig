@@ -68,6 +68,8 @@ pub const TcpSession = struct {
         remote_ip6: [16]u8 = [_]u8{0} ** 16,
         remote_port: u16 = 0,
         rcv_nxt: u32 = 0,
+        /// 服务器的发送序列号（ISN + 1），从 SYN Cookie ACK 的 ack_num 恢复
+        snd_nxt: u32 = 0,
         peer_mac: [6]u8 = [_]u8{0} ** 6,
         /// 收到该 SYN 的 AF_XDP queue id，用于 accept 时设置 session.rx_queue_id
         rx_queue_id: u16 = 0,
@@ -200,6 +202,19 @@ pub const TcpSession = struct {
     pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
         const limit = @min(max_limit, MAX_PENDING_ACCEPTS);
         if (self.pending_accept_len >= limit) return false;
+        
+        // 避免重复入队
+        var i: u16 = 0;
+        while (i < self.pending_accept_len) : (i += 1) {
+            const idx = (self.pending_accept_head + i) % MAX_PENDING_ACCEPTS;
+            const p = self.pending_accepts[idx];
+            if (p.remote_port == pending.remote_port and p.local_ip == pending.local_ip and p.remote_ip == pending.remote_ip) {
+                if (std.mem.eql(u8, &p.remote_ip6, &pending.remote_ip6)) {
+                    return true;
+                }
+            }
+        }
+
         const idx = (self.pending_accept_head + self.pending_accept_len) % MAX_PENDING_ACCEPTS;
         self.pending_accepts[idx] = pending;
         self.pending_accept_len += 1;
@@ -215,6 +230,41 @@ pub const TcpSession = struct {
         self.pending_accept_len -= 1;
         if (self.pending_accept_len == 0) self.pending_accept_head = 0;
         return pending;
+    }
+
+    /// 搜索并移除特定的待接受连接信息，后续条目前移
+    pub fn removePendingAccept(self: *TcpSession, family: types.AddressFamily, local_ip: u32, remote_ip: u32, remote_ip6: [16]u8, remote_port: u16) bool {
+        if (self.pending_accept_len == 0) return false;
+        var i: u16 = 0;
+        while (i < self.pending_accept_len) : (i += 1) {
+            const idx = (self.pending_accept_head + i) % MAX_PENDING_ACCEPTS;
+            const p = self.pending_accepts[idx];
+            if (p.remote_port == remote_port) {
+                var match = false;
+                if (family == .ipv4) {
+                    if (p.local_ip == local_ip and p.remote_ip == remote_ip) {
+                        match = true;
+                    }
+                } else {
+                    if (std.mem.eql(u8, &p.remote_ip6, &remote_ip6)) {
+                        match = true;
+                    }
+                }
+                if (match) {
+                    // 找到了，后续元素前移
+                    var j = i;
+                    while (j + 1 < self.pending_accept_len) : (j += 1) {
+                        const curr = (self.pending_accept_head + j) % MAX_PENDING_ACCEPTS;
+                        const next = (self.pending_accept_head + j + 1) % MAX_PENDING_ACCEPTS;
+                        self.pending_accepts[curr] = self.pending_accepts[next];
+                    }
+                    self.pending_accept_len -= 1;
+                    if (self.pending_accept_len == 0) self.pending_accept_head = 0;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 };
 

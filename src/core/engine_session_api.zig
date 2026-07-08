@@ -948,6 +948,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
     switch (ev.typ) {
         .recv_ready => self.perf_probe.push_event_recv_ready_calls += 1,
         .send_ready => self.perf_probe.push_event_send_ready_calls += 1,
+        .connected => self.perf_probe.push_event_connected_calls += 1,
         else => {},
     }
     const invalid_idx = std.math.maxInt(u32);

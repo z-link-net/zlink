@@ -202,6 +202,8 @@ pub const PerfProbe = struct {
     queue_tx_frame_calls: u64 = 0,
     push_event_recv_ready_calls: u64 = 0,
     push_event_send_ready_calls: u64 = 0,
+    push_event_connected_calls: u64 = 0,
+    poll_event_connected_calls: u64 = 0,
     last_flow_hash: u32 = 0,
     last_conn_handle: ConnHandle = ConnHandle.invalid(),
 };

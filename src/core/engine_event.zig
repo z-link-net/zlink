@@ -17,6 +17,9 @@ pub fn pollEvent(engine: anytype, comptime max_pending_events: usize) ?@TypeOf(e
             }
         }
     }
+    if (ev.typ == .connected) {
+        engine.perf_probe.poll_event_connected_calls += 1;
+    }
     return ev;
 }
 
@@ -45,6 +48,9 @@ pub fn pollEventDynamic(engine: anytype) ?@TypeOf(engine.events.pending_events[0
                 engine.events.recv_ready_event_idx[conn.slot] = invalid_idx;
             }
         }
+    }
+    if (ev.typ == .connected) {
+        engine.perf_probe.poll_event_connected_calls += 1;
     }
     return ev;
 }

@@ -819,6 +819,26 @@ pub const SessionTable = struct {
         return conn;
     }
 
+    /// 完成已接受 TCP 连接的会话态初始化（绑定五元组、状态推进、ACK 模板准备）。
+    pub fn finalizeAcceptedTcpConn(self: *SessionTable, session: *TcpSessionEntry, pending: tcp_table_mod.TcpSession.PendingAccept, now_ns: u64) void {
+        session.last_rx_ns = now_ns;
+        session.key.remote_port = pending.remote_port;
+        const tcp_ctrl = self.getTcpCtrl(session);
+        tcp_ctrl.rcv_nxt = pending.rcv_nxt +% 1;
+        tcp_ctrl.snd_nxt = pending.snd_nxt;
+        tcp_ctrl.snd_una = pending.snd_nxt;
+        tcp_ctrl.dst_mac = pending.peer_mac;
+        if (session.addr_family == .ipv4) {
+            session.key.remote_ip = pending.remote_ip;
+            self.bindPendingTcpConnTuple(session, pending.local_ip, pending.remote_ip, pending.remote_port);
+            session.state = .established;
+            session.tcp_state = .established;
+            self.promotePendingTcpConnTuple(session);
+        } else {
+            tcp_ctrl.remote_ip6 = pending.remote_ip6;
+        }
+    }
+
     /// 创建主动打开 TCP 连接句柄（IPv4）
     pub fn connectTcpHandle(self: *SessionTable, remote_ip: core.Ipv4Addr, remote_port: core.Port) core.Error!types.ConnHandle {
         const local_port = self.next_ephemeral_port;

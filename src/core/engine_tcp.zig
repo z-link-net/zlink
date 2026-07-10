@@ -1560,9 +1560,7 @@ pub fn handleTcpRx(
                 }
 
                 // Pure ACK (3-way handshake completion) - existing path: enqueue pending accept
-                const listener_ctrl = self.sessions.getTcpCtrl(listener_session_found);
-                const accept_enqueue_t0 = probeNow(self.platform, debug_mode);
-                const enqueue_ok = listener_ctrl.enqueuePendingAccept(.{
+                if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
                     .local_ip = dst_ip,
                     .remote_ip = src_ip,
                     .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
@@ -1573,26 +1571,12 @@ pub fn handleTcpRx(
                     .snd_nxt = tcp.ack_num,
                     .peer_mac = peer_mac,
                     .rx_queue_id = self.current_rx_queue_id,
-                }, pendingAcceptLimit(self.cfg.tables.max_pending_accepts));
-                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_accept_enqueue_ns, accept_enqueue_t0);
-                if (probeEnabled() and debug_mode) self.perf_probe.tcp_accept_enqueue_calls += 1;
-                if (!enqueue_ok) {
+                }, l3_proto)) {
                     self.pool.free(buf);
                     return;
                 }
 
                 self.pool.free(buf);
-                const accept_event_emit_t0 = probeNow(self.platform, debug_mode);
-                try session_api.pushEvent(self, .{
-                    .typ = .accept_ready,
-                    .conn = null,
-                    .listener = listener_session_found.listenerHandle(),
-                    .l3_proto = l3_proto,
-                    .l4_proto = .tcp,
-                    .readable_bytes = 0,
-                });
-                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_event_emit_ns, accept_event_emit_t0);
-                if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_accept_event_emit_calls += 1;
                 return;
             }
 

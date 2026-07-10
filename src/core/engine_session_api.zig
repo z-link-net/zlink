@@ -9,6 +9,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");
 const session_types = @import("../session/types.zig");
+const tcp_table = @import("../session/tcp_table.zig");
 const event_mod = @import("event.zig");
 const send_impl = @import("engine_send.zig");
 const stats_impl = @import("engine_stats.zig");
@@ -280,7 +281,36 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
     }
 }
 
-/// 接受连接（从监听器的 pending accept 队列取出一个连接）
+pub fn queuePendingAccept(self: anytype, listener: ListenerHandle, pending: tcp_table.TcpSession.PendingAccept) bool {
+    const session = self.sessions.getByListenerHandle(listener) orelse return false;
+    const listener_ctrl = self.sessions.getTcpCtrl(session);
+    const limit: u16 = @min(@as(u16, @intCast(self.cfg.tables.max_pending_accepts)), tcp_table.TcpSession.MAX_PENDING_ACCEPTS);
+    return listener_ctrl.enqueuePendingAccept(pending, limit);
+}
+
+/// 将监听器上的 pending accept 入队，并推送 accept_ready 事件。
+pub fn queuePendingAcceptAndNotify(self: anytype, listener: ListenerHandle, pending: tcp_table.TcpSession.PendingAccept, l3_proto: EventL3Proto) bool {
+    if (!queuePendingAccept(self, listener, pending)) return false;
+    pushEvent(self, .{
+        .typ = .accept_ready,
+        .conn = null,
+        .listener = listener,
+        .l3_proto = l3_proto,
+        .l4_proto = .tcp,
+        .readable_bytes = 0,
+    }) catch return false;
+    return true;
+}
+
+
+fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.TcpSession.PendingAccept, family: session_types.AddressFamily) void {
+    self.sessions.finalizeAcceptedTcpConn(accepted, pending, self.last_now_ns);
+    if (family == .ipv4) {
+        tcp_impl.updateFastPathMask(accepted, self.sessions.getTcpCtrl(accepted));
+        tcp_impl.buildAckTemplate(self, accepted, .ipv4);
+    }
+}
+
 /// 从监听器中弹出最早的 pending accept 请求，分配 TCP 连接句柄并设置连接参数。
 /// 如果监听器没有 pending 连接或 TCP 连接已达上限，返回错误。
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
@@ -294,31 +324,11 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     };
 
     const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-    accepted.last_rx_ns = self.last_now_ns;
-    accepted.key.remote_port = pending.remote_port;
-    self.sessions.getTcpCtrl(accepted).rcv_nxt = pending.rcv_nxt +% 1;
-    // 从 PendingAccept 恢复发送序列号（SYN Cookie 验证时保存）
-    self.sessions.getTcpCtrl(accepted).snd_nxt = pending.snd_nxt;
-    self.sessions.getTcpCtrl(accepted).snd_una = pending.snd_nxt;
-    self.sessions.getTcpCtrl(accepted).dst_mac = pending.peer_mac;
-    switch (session.addr_family) {
-        .ipv4 => {
-            accepted.key.remote_ip = pending.remote_ip;
-            self.sessions.bindPendingTcpConnTuple(accepted, pending.local_ip, pending.remote_ip, pending.remote_port);
-            
-            accepted.state = .established;
-            accepted.tcp_state = .established;
-            self.sessions.promotePendingTcpConnTuple(accepted);
-            tcp_impl.updateFastPathMask(accepted, self.sessions.getTcpCtrl(accepted));
-            tcp_impl.buildAckTemplate(self, accepted, .ipv4);
-        },
-        .ipv6 => {
-            self.sessions.getTcpCtrl(accepted).remote_ip6 = pending.remote_ip6;
-        },
-    }
+    finalizeAcceptedConn(self, accepted, pending, session.addr_family);
 
     return conn;
 }
+
 
 /// 发起 TCP 连接（IPv4）
 /// 主动打开一个 TCP 连接到指定的远程 IP 和端口。

@@ -824,7 +824,7 @@ pub const SessionTable = struct {
         session.last_rx_ns = now_ns;
         session.key.remote_port = pending.remote_port;
         const tcp_ctrl = self.getTcpCtrl(session);
-        tcp_ctrl.rcv_nxt = pending.rcv_nxt +% 1;
+        tcp_ctrl.rcv_nxt = pending.rcv_nxt;
         tcp_ctrl.snd_nxt = pending.snd_nxt;
         tcp_ctrl.snd_una = pending.snd_nxt;
         tcp_ctrl.dst_mac = pending.peer_mac;
@@ -836,6 +836,10 @@ pub const SessionTable = struct {
             self.promotePendingTcpConnTuple(session);
         } else {
             tcp_ctrl.remote_ip6 = pending.remote_ip6;
+            self.unbindTcpV6Wildcard(session);
+            self.bindTcpV6Exact(session, pending.local_ip6, pending.remote_ip6, pending.remote_port) catch unreachable;
+            session.state = .established;
+            session.tcp_state = .established;
         }
     }
 

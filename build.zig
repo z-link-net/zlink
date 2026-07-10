@@ -61,6 +61,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/integration_test.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     integration_test_root.addImport("zlink", zlink_mod);
 

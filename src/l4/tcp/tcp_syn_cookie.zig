@@ -56,6 +56,19 @@ pub const SynCookie = struct {
         return std.mem.readInt(u32, hash_result[0..4], .little);
     }
 
+    pub fn generateV6(self: *const SynCookie, src_ip: [16]u8, dst_ip: [16]u8, src_port: u16, dst_port: u16, slot: u32) u32 {
+        var hasher = SipHash.init(&self.secret_key);
+        hasher.update(&src_ip);
+        hasher.update(&dst_ip);
+        hasher.update(std.mem.asBytes(&src_port));
+        hasher.update(std.mem.asBytes(&dst_port));
+        hasher.update(std.mem.asBytes(&slot));
+
+        var hash_result: [16]u8 = undefined;
+        hasher.final(&hash_result);
+        return std.mem.readInt(u32, hash_result[0..4], .little);
+    }
+
     /// 验证 ACK_NUM - 1 是否是合法的 SYN Cookie
     /// 当前仅接受当前时间槽和前一个时间槽，避免过宽的重放窗口。
     pub fn verify(self: *const SynCookie, ack_num: u32, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, now_ns: u64) bool {
@@ -65,6 +78,20 @@ pub const SynCookie = struct {
         var slot_offset: u32 = 0;
         while (slot_offset < self.accepted_slots) : (slot_offset += 1) {
             if (current_slot >= slot_offset and self.generate(src_ip, dst_ip, src_port, dst_port, current_slot - slot_offset) == isn) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    pub fn verifyV6(self: *const SynCookie, ack_num: u32, src_ip: [16]u8, dst_ip: [16]u8, src_port: u16, dst_port: u16, now_ns: u64) bool {
+        const isn = ack_num -% 1;
+        const current_slot = self.getTimestampSlot(now_ns);
+
+        var slot_offset: u32 = 0;
+        while (slot_offset < self.accepted_slots) : (slot_offset += 1) {
+            if (current_slot >= slot_offset and self.generateV6(src_ip, dst_ip, src_port, dst_port, current_slot - slot_offset) == isn) {
                 return true;
             }
         }

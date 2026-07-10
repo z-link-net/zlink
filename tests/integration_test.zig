@@ -155,6 +155,76 @@ fn makeIpv4TcpFrame(
     return makeIpv4TcpFrameEx(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, 1, 2, flags, payload);
 }
 
+fn makeIpv4HandshakeAck(syn: []const u8, syn_ack: []const u8, payload: []const u8) ![160]u8 {
+    if (syn.len < 54 or syn_ack.len < 54) return error.Invalid;
+
+    var src_mac: zlink.MacAddr = undefined;
+    var dst_mac: zlink.MacAddr = undefined;
+    @memcpy(&src_mac, syn[6..12]);
+    @memcpy(&dst_mac, syn[0..6]);
+
+    return makeIpv4TcpFrameEx(
+        src_mac,
+        dst_mac,
+        std.mem.readInt(u32, syn[26..30], .big),
+        std.mem.readInt(u32, syn[30..34], .big),
+        std.mem.readInt(u16, syn[34..36], .big),
+        std.mem.readInt(u16, syn[36..38], .big),
+        std.mem.readInt(u32, syn[38..42], .big) +% 1,
+        std.mem.readInt(u32, syn_ack[38..42], .big) +% 1,
+        zlink.tcp.TCP_FLAG_ACK,
+        payload,
+    );
+}
+
+fn makeIpv6HandshakeAck(syn: []const u8, syn_ack: []const u8) ![160]u8 {
+    if (syn.len < 74 or syn_ack.len < 74) return error.Invalid;
+
+    var storage: [160]u8 = [_]u8{0} ** 160;
+    var buf = zlink.buffer.Buffer{
+        .buf_addr = storage[0..].ptr,
+        .data_off = @intCast(storage.len),
+        .data_len = 0,
+        .buf_len = @intCast(storage.len),
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+        .tx_time_ns = 0,
+    };
+
+    var src_ip: zlink.Ipv6Addr = undefined;
+    var dst_ip: zlink.Ipv6Addr = undefined;
+    var src_mac: zlink.MacAddr = undefined;
+    var dst_mac: zlink.MacAddr = undefined;
+    @memcpy(&src_ip, syn[22..38]);
+    @memcpy(&dst_ip, syn[38..54]);
+    @memcpy(&src_mac, syn[6..12]);
+    @memcpy(&dst_mac, syn[0..6]);
+
+    try zlink.tcp.write(&buf, .{
+        .src_port = std.mem.readInt(u16, syn[54..56], .big),
+        .dst_port = std.mem.readInt(u16, syn[56..58], .big),
+        .seq_num = std.mem.readInt(u32, syn[58..62], .big) +% 1,
+        .ack_num = std.mem.readInt(u32, syn_ack[58..62], .big) +% 1,
+        .data_offset_flags = zlink.tcp.buildOffsetFlags(5, zlink.tcp.TCP_FLAG_ACK),
+        .window = 65535,
+        .checksum = 0,
+        .urgent_ptr = 0,
+    });
+    try zlink.ipv6.write(&buf, zlink.ipv6.buildHeader(src_ip, dst_ip, zlink.ipv6.IPV6_NEXT_TCP, zlink.tcp.TCP_HDR_MIN_SIZE));
+    try zlink.ethernet.buildFrame(&buf, dst_mac, src_mac, zlink.ethernet.ETHER_TYPE_IPV6);
+
+    var out: [160]u8 = [_]u8{0} ** 160;
+    const frame = zlink.buffer.sliceConst(&buf);
+    @memcpy(out[0..frame.len], frame);
+    return out;
+}
+
 // 集成测试：引擎接收 IPv4 UDP 报文并附加到已打开的 UDP 句柄，验证 sendTo 到多个目标
 test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
     const testing = std.testing;
@@ -196,10 +266,14 @@ test "integration: engine ingests ipv4 udp and attaches opened udp handle" {
 test "integration: tcp three-way handshake" {
     const testing = std.testing;
 
-    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var server_cfg = zlink.defaultConfig();
+    server_cfg.iface.ip = 0xC0A80101;
+    var server = try zlink.Engine.init(testing.allocator, server_cfg);
     defer server.deinit();
 
-    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var client_cfg = zlink.defaultConfig();
+    client_cfg.iface.ip = 0xC0A80102;
+    var client = try zlink.Engine.init(testing.allocator, client_cfg);
     defer client.deinit();
 
     seedArp(&client, 0xC0A80101, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 });
@@ -216,12 +290,7 @@ test "integration: tcp three-way handshake" {
     try testing.expect(syn_frame_len > 0);
 
     try ingestOne(&server, client_tx[0..syn_frame_len]);
-
-    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
-    try testing.expectEqual(listener, accept_ready_ev.listener);
-
-    const server_conn = try server.accept(listener);
+    try testing.expect(server.pollEvent() == null);
 
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
@@ -233,24 +302,30 @@ test "integration: tcp three-way handshake" {
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
     try testing.expectEqual(conn, connect_ev.conn);
 
-    const ack_frame_len = try client.writeNextTx(&client_tx);
-    try testing.expect(ack_frame_len > 0);
+    const ack_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], "");
+    try ingestOne(&server, ack_frame[0..54]);
 
-    try ingestOne(&server, client_tx[0..ack_frame_len]);
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
 
-    const ack_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.connected, ack_ev.typ);
-    try testing.expectEqual(server_conn, ack_ev.conn);
+    const server_conn = try server.accept(listener);
+    const server_session = server.sessions.getByConnHandle(server_conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.TcpState.established, server_session.tcp_state);
 }
 
 // 集成测试：ACK + 载荷在同一报文中，被接受连接应依次产生 connected 和 recv_ready 事件
 test "integration: tcp ack+payload same packet yields connected then recv_ready on accepted conn" {
     const testing = std.testing;
 
-    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var server_cfg = zlink.defaultConfig();
+    server_cfg.iface.ip = 0xC0A80102;
+    var server = try zlink.Engine.init(testing.allocator, server_cfg);
     defer server.deinit();
 
-    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var client_cfg = zlink.defaultConfig();
+    client_cfg.iface.ip = 0xC0A80101;
+    var client = try zlink.Engine.init(testing.allocator, client_cfg);
     defer client.deinit();
 
     seedArp(&client, 0xC0A80101, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 });
@@ -265,12 +340,7 @@ test "integration: tcp ack+payload same packet yields connected then recv_ready 
     const syn_frame_len = try client.writeNextTx(&client_tx);
     try testing.expect(syn_frame_len > 0);
     try ingestOne(&server, client_tx[0..syn_frame_len]);
-
-    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
-    try testing.expectEqual(listener, accept_ready_ev.listener);
-
-    const server_conn = try server.accept(listener);
+    try testing.expect(server.pollEvent() == null);
 
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
@@ -280,49 +350,25 @@ test "integration: tcp ack+payload same packet yields connected then recv_ready 
     const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
 
-    // Get the ACK to knowing sequence numbers and ports
-    const ack_only_len = try client.writeNextTx(&client_tx);
-    var ack_pkt = try client.pool.alloc(0, @intCast(ack_only_len));
-    defer client.pool.free(ack_pkt);
-    ack_pkt.data_off = 128;
-    @memcpy(ack_pkt.buf_addr[ack_pkt.data_off .. ack_pkt.data_off + ack_only_len], client_tx[0..ack_only_len]);
-    ack_pkt.data_len = @intCast(ack_only_len);
+    const ack_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], "");
+    try ingestOne(&server, ack_frame[0..54]);
 
-    const eth = try zlink.ethernet.parse(ack_pkt);
-    ack_pkt.data_off += eth.payload_offset;
-    ack_pkt.data_len = eth.payload_len;
-    const ip4 = try zlink.ipv4.parse(ack_pkt);
-    ack_pkt.data_off += ip4.payload_offset;
-    ack_pkt.data_len = ip4.payload_len;
-    const tcp = try zlink.tcp.parse(ack_pkt);
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+
+    const server_conn = try server.accept(listener);
+    const server_session = server.sessions.getByConnHandle(server_conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.TcpState.established, server_session.tcp_state);
 
     const payload = "GET / HTTP";
-    const ack_payload_frame = try makeIpv4TcpFrameEx(
-        eth.hdr.src,
-        eth.hdr.dst,
-        ip4.hdr.src,
-        ip4.hdr.dst,
-        tcp.hdr.src_port,
-        tcp.hdr.dst_port,
-        tcp.seq_num,
-        tcp.ack_num,
-        zlink.tcp.TCP_FLAG_ACK,
-        payload,
-    );
+    const ack_payload_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], payload);
     try ingestOne(&server, ack_payload_frame[0 .. 14 + 20 + 20 + payload.len]);
 
-    const ev1 = server.pollEvent() orelse return error.TestUnexpectedResult;
-
-    if (ev1.typ == .connected) {
-        const ev2 = server.pollEvent() orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(zlink.EventType.recv_ready, ev2.typ);
-        try testing.expectEqual(server_conn, ev2.conn);
-        try testing.expectEqual(@as(u32, payload.len), ev2.readable_bytes);
-    } else {
-        try testing.expectEqual(zlink.EventType.recv_ready, ev1.typ);
-        try testing.expectEqual(server_conn, ev1.conn);
-        try testing.expectEqual(@as(u32, payload.len), ev1.readable_bytes);
-    }
+    const recv_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.recv_ready, recv_ev.typ);
+    try testing.expectEqual(server_conn, recv_ev.conn);
+    try testing.expectEqual(@as(u32, payload.len), recv_ev.readable_bytes);
 
     var out: [64]u8 = undefined;
     const n = try recvInto(&server, server_conn, &out);
@@ -334,10 +380,14 @@ test "integration: tcp ack+payload same packet yields connected then recv_ready 
 test "integration: tcp bare payload drops on unaccepted listener" {
     const testing = std.testing;
 
-    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var server_cfg = zlink.defaultConfig();
+    server_cfg.iface.ip = 0xC0A80102;
+    var server = try zlink.Engine.init(testing.allocator, server_cfg);
     defer server.deinit();
 
-    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var client_cfg = zlink.defaultConfig();
+    client_cfg.iface.ip = 0xC0A80101;
+    var client = try zlink.Engine.init(testing.allocator, client_cfg);
     defer client.deinit();
 
     seedArp(&client, 0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02 });
@@ -350,10 +400,7 @@ test "integration: tcp bare payload drops on unaccepted listener" {
     const syn_frame_len = try client.writeNextTx(&client_tx);
     try testing.expect(syn_frame_len > 0);
     try ingestOne(&server, client_tx[0..syn_frame_len]);
-
-    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
-    try testing.expectEqual(listener, accept_ready_ev.listener);
+    try testing.expect(server.pollEvent() == null);
 
     // DONT accept the connection on the server.
     // Instead, let the client get a SYN-ACK manually (we force server to send it)
@@ -365,35 +412,24 @@ test "integration: tcp bare payload drops on unaccepted listener" {
     const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
 
-    // Get the ACK packet to extract correct seq/ack
-    const ack_only_len = try client.writeNextTx(&client_tx);
-    var ack_pkt = try client.pool.alloc(0, @intCast(ack_only_len));
-    defer client.pool.free(ack_pkt);
-    ack_pkt.data_off = 128;
-    @memcpy(ack_pkt.buf_addr[ack_pkt.data_off .. ack_pkt.data_off + ack_only_len], client_tx[0..ack_only_len]);
-    ack_pkt.data_len = @intCast(ack_only_len);
+    const ack_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], "");
+    try ingestOne(&server, ack_frame[0..54]);
 
-    const eth = try zlink.ethernet.parse(ack_pkt);
-    ack_pkt.data_off += eth.payload_offset;
-    ack_pkt.data_len = eth.payload_len;
-    const ip4 = try zlink.ipv4.parse(ack_pkt);
-    ack_pkt.data_off += ip4.payload_offset;
-    ack_pkt.data_len = ip4.payload_len;
-    const tcp = try zlink.tcp.parse(ack_pkt);
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
 
     const payload = "GET / HTTP";
-    const ack_payload_frame = try makeIpv4TcpFrameEx(
-        eth.hdr.src,
-        eth.hdr.dst,
-        ip4.hdr.src,
-        ip4.hdr.dst,
-        tcp.hdr.src_port,
-        tcp.hdr.dst_port,
-        tcp.seq_num,
-        tcp.ack_num,
-        zlink.tcp.TCP_FLAG_ACK,
-        payload,
+    var ack_payload_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], payload);
+    std.mem.writeInt(u32, ack_payload_frame[42..46], 0, .big);
+    std.mem.writeInt(u16, ack_payload_frame[50..52], 0, .big);
+    const tcp_checksum = zlink.tcp.checksumIpv4(
+        std.mem.readInt(u32, ack_payload_frame[26..30], .big),
+        std.mem.readInt(u32, ack_payload_frame[30..34], .big),
+        zlink.tcp.TCP_HDR_MIN_SIZE + @as(u16, @intCast(payload.len)),
+        ack_payload_frame[34 .. 54 + payload.len],
     );
+    std.mem.writeInt(u16, ack_payload_frame[50..52], tcp_checksum, .big);
 
     // Server has a listener, but NO accepted conn.
     // We send an ACK+Payload packet to the server.
@@ -413,8 +449,10 @@ test "integration: ipv6 tcp three-way handshake" {
     const testing = std.testing;
 
     var server_cfg = zlink.defaultConfig();
+    server_cfg.iface.ip = 0xC0A80102;
     server_cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
     var client_cfg = zlink.defaultConfig();
+    client_cfg.iface.ip = 0xC0A80101;
     client_cfg.ipv6_addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
     var server = try zlink.Engine.init(testing.allocator, server_cfg);
@@ -429,12 +467,7 @@ test "integration: ipv6 tcp three-way handshake" {
     const syn_frame_len = try client.writeNextTx(&client_tx);
     try testing.expect(syn_frame_len > 0);
     try ingestOne(&server, client_tx[0..syn_frame_len]);
-
-    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
-    try testing.expectEqual(listener, accept_ready_ev.listener);
-
-    const server_conn = try server.accept(listener);
+    try testing.expect(server.pollEvent() == null);
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
     try testing.expect(syn_ack_frame_len > 0);
@@ -448,6 +481,17 @@ test "integration: ipv6 tcp three-way handshake" {
         }
     }
     try testing.expect(connect_ev != null);
+
+    const ack_frame = try makeIpv6HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len]);
+    try ingestOne(&server, ack_frame[0..74]);
+
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+
+    const server_conn = try server.accept(listener);
+    const server_session = server.sessions.getByConnHandle(server_conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.TcpState.established, server_session.tcp_state);
     try testing.expect(server.sessions.getByConnHandle(server_conn) != null);
 }
 
@@ -455,10 +499,14 @@ test "integration: ipv6 tcp three-way handshake" {
 test "integration: tcp state machine basic transitions" {
     const testing = std.testing;
 
-    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var server_cfg = zlink.defaultConfig();
+    server_cfg.iface.ip = 0xC0A80101;
+    var server = try zlink.Engine.init(testing.allocator, server_cfg);
     defer server.deinit();
 
-    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var client_cfg = zlink.defaultConfig();
+    client_cfg.iface.ip = 0xC0A80102;
+    var client = try zlink.Engine.init(testing.allocator, client_cfg);
     defer client.deinit();
 
     seedArp(&client, 0xC0A80101, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 });
@@ -485,17 +533,7 @@ test "integration: tcp state machine basic transitions" {
 
     // Server recv SYN -> sends SYN-ACK
     try ingestOne(&server, client_tx[0..syn_frame_len]);
-
-    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
-
-    // Server: SYN_RECEIVED (Implicitly after accept in this simplified model, or handled via SYN cookie)
-    const server_conn = try server.accept(listener);
-    if (server.sessions.getByConnHandle(server_conn)) |session| {
-        try testing.expectEqual(zlink.TcpState.syn_received, session.tcp_state);
-    } else {
-        return error.TestUnexpectedResult;
-    }
+    try testing.expect(server.pollEvent() == null);
 
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
@@ -509,16 +547,23 @@ test "integration: tcp state machine basic transitions" {
     const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
 
-    const ack_frame_len = try client.writeNextTx(&client_tx);
+    // The client engine also queued its local ACK; the test injects the
+    // wire-derived cookie ACK below, so discard the engine-generated one.
+    _ = try client.writeNextTx(&client_tx);
 
-    // Server recv ACK -> ESTABLISHED
-    try ingestOne(&server, client_tx[0..ack_frame_len]);
+    // Server verifies ACK, then exposes an already established passive connection.
+    const ack_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], "");
+    try ingestOne(&server, ack_frame[0..54]);
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+
+    const server_conn = try server.accept(listener);
     if (server.sessions.getByConnHandle(server_conn)) |session| {
         try testing.expectEqual(zlink.TcpState.established, session.tcp_state);
+    } else {
+        return error.TestUnexpectedResult;
     }
-
-    const ack_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(zlink.EventType.connected, ack_ev.typ);
 
     // --- CLOSING PHASE ---
 
@@ -572,10 +617,14 @@ test "integration: tcp state machine basic transitions" {
 test "integration: tcp connection close" {
     const testing = std.testing;
 
-    var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var server_cfg = zlink.defaultConfig();
+    server_cfg.iface.ip = 0xC0A80101;
+    var server = try zlink.Engine.init(testing.allocator, server_cfg);
     defer server.deinit();
 
-    var client = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
+    var client_cfg = zlink.defaultConfig();
+    client_cfg.iface.ip = 0xC0A80102;
+    var client = try zlink.Engine.init(testing.allocator, client_cfg);
     defer client.deinit();
 
     seedArp(&client, 0xC0A80101, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 });
@@ -587,18 +636,22 @@ test "integration: tcp connection close" {
     var client_tx: [1518]u8 = undefined;
     const syn_frame_len = try client.writeNextTx(&client_tx);
     try ingestOne(&server, client_tx[0..syn_frame_len]);
-
-    _ = server.pollEvent();
-    _ = try server.accept(listener);
+    try testing.expect(server.pollEvent() == null);
 
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
     try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
 
     _ = client.pollEvent();
-    const ack_frame_len = try client.writeNextTx(&client_tx);
-    try ingestOne(&server, client_tx[0..ack_frame_len]);
-    _ = server.pollEvent();
+    _ = try client.writeNextTx(&client_tx);
+    const ack_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], "");
+    try ingestOne(&server, ack_frame[0..54]);
+    const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.EventType.accept_ready, accept_ready_ev.typ);
+    try testing.expectEqual(listener, accept_ready_ev.listener);
+    const server_conn = try server.accept(listener);
+    const server_session = server.sessions.getByConnHandle(server_conn) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(zlink.TcpState.established, server_session.tcp_state);
 
     try client.close(client_conn);
 
@@ -915,7 +968,8 @@ test "memory: tcp connection lifecycle no leak" {
 
     var iter: usize = 0;
     while (iter < 100) : (iter += 1) {
-        const listener = try engine.listen(8080);
+        const port: zlink.Port = @intCast(8080 + iter);
+        const listener = try engine.listen(port);
 
         var syn_frame = try makeIpv4TcpFrame(
             .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
@@ -923,22 +977,25 @@ test "memory: tcp connection lifecycle no leak" {
             0xC0A80001,
             0xC0A80002,
             54321,
-            8080,
+            port,
             zlink.tcp.TCP_FLAG_SYN,
             "",
         );
 
         try ingestOne(&engine, syn_frame[0..54]);
 
-        const accept_ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
-        if (accept_ev.typ == .accept_ready) {
-            _ = try engine.accept(listener);
-        }
-
-        while (engine.pollEvent()) |_| {}
-
         var tx_buf: [1500]u8 = undefined;
-        _ = engine.writeNextTx(&tx_buf) catch {};
+        const syn_ack_len = try engine.writeNextTx(&tx_buf);
+        const ack_frame = try makeIpv4HandshakeAck(syn_frame[0..54], tx_buf[0..syn_ack_len], "");
+        try ingestOne(&engine, ack_frame[0..54]);
+
+        const accept_ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(zlink.EventType.accept_ready, accept_ev.typ);
+        try testing.expectEqual(listener, accept_ev.listener);
+
+        const conn = try engine.accept(listener);
+        const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(zlink.TcpState.established, session.tcp_state);
     }
 }
 

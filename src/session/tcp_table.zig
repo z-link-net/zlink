@@ -64,6 +64,7 @@ pub const TcpSession = struct {
     /// 等待接受连接的回调信息
     pub const PendingAccept = struct {
         local_ip: u32 = 0,
+        local_ip6: [16]u8 = [_]u8{0} ** 16,
         remote_ip: u32 = 0,
         remote_ip6: [16]u8 = [_]u8{0} ** 16,
         remote_port: u16 = 0,
@@ -202,7 +203,7 @@ pub const TcpSession = struct {
     pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
         const limit = @min(max_limit, MAX_PENDING_ACCEPTS);
         if (self.pending_accept_len >= limit) return false;
-        
+
         // 避免重复入队
         var i: u16 = 0;
         while (i < self.pending_accept_len) : (i += 1) {

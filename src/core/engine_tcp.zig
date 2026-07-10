@@ -226,6 +226,55 @@ pub fn generateSynAckFast(
     return syn_ack;
 }
 
+fn generateSynAckV6Fast(
+    ctx: TcpCtx,
+    src_ip: types.Ipv6Addr,
+    dst_ip: types.Ipv6Addr,
+    src_port: types.Port,
+    dst_port: types.Port,
+    peer_mac: types.MacAddr,
+    tcp_ack: u32,
+    packet_headroom: u16,
+) ?*buffer_mod.PacketBuf {
+    const frame_len = ethernet.ETH_HDR_SIZE + ipv6_mod.IPV6_HDR_SIZE + tcp_mod.TCP_HDR_MIN_SIZE;
+    if (packet_headroom < frame_len) return null;
+
+    const cookie = @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
+    const isn = cookie.generateV6(src_ip, dst_ip, src_port, dst_port, cookie.getTimestampSlot(ctx.last_now_ns));
+    const syn_ack = ctx.pool.allocFast(frame_len) catch return null;
+    syn_ack.data_off = packet_headroom - frame_len;
+    syn_ack.data_len = frame_len;
+    syn_ack.next = null;
+
+    var frame: [frame_len]u8 = undefined;
+    @memcpy(frame[0..6], peer_mac[0..6]);
+    @memcpy(frame[6..12], ctx.cfg.iface.mac[0..6]);
+    std.mem.writeInt(u16, frame[12..14], ethernet.ETHER_TYPE_IPV6, .big);
+    frame[14] = 0x60;
+    frame[15] = 0;
+    frame[16] = 0;
+    frame[17] = 0;
+    std.mem.writeInt(u16, frame[18..20], tcp_mod.TCP_HDR_MIN_SIZE, .big);
+    frame[20] = ipv6_mod.IPV6_NEXT_TCP;
+    frame[21] = 64;
+    @memcpy(frame[22..38], dst_ip[0..]);
+    @memcpy(frame[38..54], src_ip[0..]);
+    const tcp_off = 54;
+    std.mem.writeInt(u16, frame[tcp_off .. tcp_off + 2], dst_port, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 2 .. tcp_off + 4], src_port, .big);
+    std.mem.writeInt(u32, frame[tcp_off + 4 .. tcp_off + 8], isn, .big);
+    std.mem.writeInt(u32, frame[tcp_off + 8 .. tcp_off + 12], tcp_ack, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK), .big);
+    std.mem.writeInt(u16, frame[tcp_off + 14 .. tcp_off + 16], ctx.cfg.tcp.default_ctrl_window, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], 0, .big);
+    std.mem.writeInt(u16, frame[tcp_off + 18 .. tcp_off + 20], 0, .big);
+    if (!ctx.cfg.offload.tx_tcp_checksum) {
+        std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], tcp_mod.checksumIpv6(dst_ip, src_ip, tcp_mod.TCP_HDR_MIN_SIZE, frame[tcp_off..]), .big);
+    }
+    @memcpy(syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + frame_len], &frame);
+    return syn_ack;
+}
+
 /// 验证 SYN Cookie ACK
 /// 使用 SYN Cookie 验证传入的 ACK 是否是对之前发出的 SYN-ACK 的合法响应。
 /// 通过 Cookie 携带的加密信息确认对端确实收到了 SYN-ACK 并正确回应。
@@ -1137,7 +1186,6 @@ pub fn handleTcpRx(
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
     };
-    _ = dst_ip6;
 
     var tcp: tcp_mod.TcpView = undefined;
     var fast_session: ?*session_table_mod.Session = provided_session;
@@ -1222,7 +1270,7 @@ pub fn handleTcpRx(
 
     if (rx_fastpath_enabled and !has_control_flags) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
-        const matched_fast = if (fast_session) |s| s else blk: {
+        var matched_fast = if (fast_session) |s| s else blk: {
             const flow_hash = if (meta) |m| m.flow_hash else null;
             if (family == .ipv4) {
                 const flow_cache_t0 = probeNow(self.platform, debug_mode);
@@ -1243,6 +1291,9 @@ pub fn handleTcpRx(
             if (probeEnabled() and debug_mode) self.perf_probe.tcp_session_lookup_unified_calls += 1;
             break :blk unified;
         };
+        if (matched_fast) |session| {
+            if (session.state == .listening) matched_fast = null;
+        }
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
 
         if (matched_fast) |session| {
@@ -1329,23 +1380,18 @@ pub fn handleTcpRx(
             }
             const synack_build_t0 = probeNow(self.platform, debug_mode);
             std.log.debug("ZLINK SYN received: local_port={}, remote_ip=0x{x}:{}, pending_enqueued={}", .{ tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, pending_enqueued });
-            if (generateSynAckFast(
-                tcp_ctx,
-                src_ip,
-                dst_ip,
-                tcp.hdr.src_port,
-                tcp.hdr.dst_port,
-                peer_mac,
-                tcp.seq_num + 1,
-                packet_headroom,
-            )) |syn_ack| {
+            const syn_ack = if (family == .ipv4)
+                generateSynAckFast(tcp_ctx, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom)
+            else
+                generateSynAckV6Fast(tcp_ctx, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom);
+            if (syn_ack) |syn_ack_buf| {
                 std.log.debug("ZLINK SYN-ACK generated successfully. Pushing to tx_ring...", .{});
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
                 const synack_push_t0 = probeNow(self.platform, debug_mode);
-                if (!self.tx.tx_ring.push(syn_ack)) {
+                if (!self.tx.tx_ring.push(syn_ack_buf)) {
                     std.log.err("ZLINK SYN-ACK tx_ring.push failed!", .{});
-                    self.pool.free(syn_ack);
+                    self.pool.free(syn_ack_buf);
                 } else {
                     std.log.debug("ZLINK SYN-ACK successfully pushed to tx_ring.", .{});
                     self.stats.tx_frames += 1;
@@ -1413,10 +1459,15 @@ pub fn handleTcpRx(
 
     const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
     var matched_conn = result.matched_conn;
+    if (matched_conn) |conn| {
+        if (self.sessions.getByConnHandle(conn)) |session| {
+            if (session.state == .listening) matched_conn = null;
+        }
+    }
     if (family == .ipv4 and matched_conn != null and !has_control_flags) {
         self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, matched_conn.?);
     }
-    if (matched_conn == null and result.event_type != .accept_ready) {
+    if (matched_conn == null) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
         const flow_hash = if (meta) |m| m.flow_hash else null;
         if (family == .ipv4) {
@@ -1448,7 +1499,10 @@ pub fn handleTcpRx(
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
     }
 
-    if (result.event_type == .accept_ready) {
+    // A listener match on the third handshake ACK is only a classification
+    // result. Let it reach SYN-cookie verification below; only SYN itself is
+    // handled by the listener fast path above.
+    if (result.event_type == .accept_ready and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
         self.pool.free(buf);
         return;
     }
@@ -1465,9 +1519,12 @@ pub fn handleTcpRx(
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_listener_syn_cookie_branch_total_calls += 1;
             }
             var syn_cookie_ok = false;
-            if (has_ack and family == .ipv4) {
+            if (has_ack) {
                 const syn_cookie_t0 = probeNow(self.platform, debug_mode);
-                syn_cookie_ok = verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns);
+                syn_cookie_ok = if (family == .ipv4)
+                    verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns)
+                else
+                    @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
@@ -1562,6 +1619,7 @@ pub fn handleTcpRx(
                 // Pure ACK (3-way handshake completion) - existing path: enqueue pending accept
                 if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
                     .local_ip = dst_ip,
+                    .local_ip6 = dst_ip6 orelse [_]u8{0} ** 16,
                     .remote_ip = src_ip,
                     .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
                     .remote_port = tcp.hdr.src_port,

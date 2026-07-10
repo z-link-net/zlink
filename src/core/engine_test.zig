@@ -20,6 +20,7 @@ const deliver_mod = @import("../session/deliver.zig");
 const session_types_mod = @import("../session/types.zig");
 const traits_mod = @import("traits.zig");
 const session_api = @import("engine_session_api.zig");
+const syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
 
 const helpers = @import("engine_helpers.zig");
 
@@ -80,39 +81,76 @@ fn enqueueOwnedPacketForTest(engine: *Engine, conn: ConnHandle, payload: []const
     try deliver_mod.enqueuePacketToConn(engine.rx.conn_rx_queues, conn, pkt);
 }
 
-fn simulateInboundHandshake(engine: *Engine, port: u16) !void {
+fn simulateInboundHandshakeFrom(engine: *Engine, port: u16, client_port: u16, client_seq: u32) !void {
     var frame = [_]u8{
-        0x00,                          0x11,                     0x22, 0x33, 0x44, 0x55,
-        0x66,                          0x77,                     0x88, 0x99, 0xaa, 0xbb,
-        0x08,                          0x00,                     0x45, 0x00, 0x00, 0x28,
-        0x00,                          0x00,                     0x00, 0x00, 0x40, 0x06,
-        0x00,                          0x00,                     0xc0, 0xa8, 0x01, 0x01,
-        0xc0,                          0xa8,                     0x01, 0x02, 0x12, 0x34,
-        @as(u8, @truncate(port >> 8)), @as(u8, @truncate(port)), 0x00, 0x00, 0x00, 0x01,
-        0x00,                          0x00,                     0x00, 0x00, 0x50, 0x02,
-        0xff,                          0xff,                     0x00, 0x00, 0x00, 0x00,
+        0x00,                          0x11,                     0x22,                                 0x33,                                 0x44,                                 0x55,
+        0x66,                          0x77,                     0x88,                                 0x99,                                 0xaa,                                 0xbb,
+        0x08,                          0x00,                     0x45,                                 0x00,                                 0x00,                                 0x28,
+        0x00,                          0x00,                     0x00,                                 0x00,                                 0x40,                                 0x06,
+        0x00,                          0x00,                     0xc0,                                 0xa8,                                 0x01,                                 0x01,
+        0xc0,                          0xa8,                     0x01,                                 0x02,                                 @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        @as(u8, @truncate(port >> 8)), @as(u8, @truncate(port)), @as(u8, @truncate(client_seq >> 24)), @as(u8, @truncate(client_seq >> 16)), @as(u8, @truncate(client_seq >> 8)),  @as(u8, @truncate(client_seq)),
+        0x00,                          0x00,                     0x00,                                 0x00,                                 0x50,                                 0x02,
+        0xff,                          0xff,                     0x00,                                 0x00,                                 0x00,                                 0x00,
     };
     try ingestOneForTest(engine, frame[0..]);
+
+    const cookie = syn_cookie.SynCookie.init(
+        engine.syn_cookie_key,
+        engine.cfg.tcp.syn_cookie_slot_seconds,
+        engine.cfg.tcp.syn_cookie_accepted_slots,
+    );
+    const slot = cookie.getTimestampSlot(engine.last_now_ns);
+    const isn = cookie.generate(0xC0A80101, 0xC0A80102, client_port, port, slot);
+    frame[47] = tcp_mod.TCP_FLAG_ACK;
+    const ack_seq = client_seq +% 1;
+    frame[38] = @truncate(ack_seq >> 24);
+    frame[39] = @truncate(ack_seq >> 16);
+    frame[40] = @truncate(ack_seq >> 8);
+    frame[41] = @truncate(ack_seq);
+    const ack_num = isn +% 1;
+    frame[42] = @truncate(ack_num >> 24);
+    frame[43] = @truncate(ack_num >> 16);
+    frame[44] = @truncate(ack_num >> 8);
+    frame[45] = @truncate(ack_num);
+    try ingestOneForTest(engine, frame[0..]);
+}
+
+fn simulateInboundHandshake(engine: *Engine, port: u16) !void {
+    try simulateInboundHandshakeFrom(engine, port, 0x1234, 1);
 }
 
 fn simulateInboundHandshakeV6(engine: *Engine, port: u16) !void {
     var frame = [_]u8{
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
-        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x86, 0xdd,
-        0x60, 0x00, 0x00, 0x00, 0x00, 0x14,
-        0x06, 0x40,
-        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
-        0x12, 0x34,
-        @as(u8, @truncate(port >> 8)), @as(u8, @truncate(port)),
-        0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x00,
-        0x50, 0x02, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x11, 0x22,                          0x33,                     0x44, 0x55,
+        0x66, 0x77, 0x88,                          0x99,                     0xaa, 0xbb,
+        0x86, 0xdd, 0x60,                          0x00,                     0x00, 0x00,
+        0x00, 0x14, 0x06,                          0x40,                     0x20, 0x01,
+        0x0d, 0xb8, 0x00,                          0x00,                     0x00, 0x00,
+        0x00, 0x00, 0x00,                          0x00,                     0x00, 0x00,
+        0x00, 0x01, 0x20,                          0x01,                     0x0d, 0xb8,
+        0x00, 0x00, 0x00,                          0x00,                     0x00, 0x00,
+        0x00, 0x00, 0x00,                          0x00,                     0x00, 0x02,
+        0x12, 0x34, @as(u8, @truncate(port >> 8)), @as(u8, @truncate(port)), 0x00, 0x00,
+        0x00, 0x01, 0x00,                          0x00,                     0x00, 0x00,
+        0x50, 0x02, 0xff,                          0xff,                     0x00, 0x00,
+        0x00, 0x00,
     };
+    try ingestOneForTest(engine, frame[0..]);
+
+    var src_ip: types.Ipv6Addr = undefined;
+    var dst_ip: types.Ipv6Addr = undefined;
+    @memcpy(&src_ip, frame[22..38]);
+    @memcpy(&dst_ip, frame[38..54]);
+    const cookie = syn_cookie.SynCookie.init(
+        engine.syn_cookie_key,
+        engine.cfg.tcp.syn_cookie_slot_seconds,
+        engine.cfg.tcp.syn_cookie_accepted_slots,
+    );
+    const isn = cookie.generateV6(src_ip, dst_ip, 0x1234, port, cookie.getTimestampSlot(engine.last_now_ns));
+    std.mem.writeInt(u32, frame[58..62], 2, .big);
+    std.mem.writeInt(u32, frame[62..66], isn +% 1, .big);
+    frame[67] = tcp_mod.TCP_FLAG_ACK;
     try ingestOneForTest(engine, frame[0..]);
 }
 
@@ -511,19 +549,7 @@ test "engine ingestFrame can attach tcp listener on matching local port" {
     const listener = try engine.listen(8080);
     _ = engine.pollEvent();
 
-    const frame = [_]u8{
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
-        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
-        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
-        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
-        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
-    };
-
-    try ingestOneForTest(&engine, frame[0..]);
+    try simulateInboundHandshake(&engine, 8080);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);
@@ -551,8 +577,8 @@ test "engine ingestFrame tolerates oversized max_pending_accepts config" {
     try testing.expectEqual(listener.slot, ev.listener.?.slot);
 }
 
-// 测试引擎能识别已存在连接的 TCP SYN-ACK 报文
-test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
+// 被动 accept 在第三次握手 ACK 后已建立，后续 SYN-ACK 不应重新报告 connected。
+test "engine ignores tcp syn-ack for an established passive connection" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -578,10 +604,7 @@ test "engine ingestFrame can classify tcp syn-ack for an existing connection" {
 
     try ingestOneForTest(&engine, frame[0..]);
 
-    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(EventType.connected, ev.typ);
-    try testing.expect(ev.conn != null);
-    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expect(engine.pollEvent() == null);
 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(session_types_mod.TcpState.established, session.tcp_state);
@@ -620,17 +643,17 @@ test "engine listener preserves multiple pending accepts without overwriting pee
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
 
-    try ingestOneForTest(&engine, syn1[0..]);
-    try ingestOneForTest(&engine, syn2[0..]);
+    _ = syn1;
+    _ = syn2;
+    try simulateInboundHandshakeFrom(&engine, 8080, 0x1234, 1);
+    try simulateInboundHandshakeFrom(&engine, 8080, 0x2345, 2);
 
     const ev1 = engine.pollEvent() orelse return error.TestUnexpectedResult;
     const ev2 = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev1.typ);
     try testing.expectEqual(EventType.accept_ready, ev2.typ);
 
-    try simulateInboundHandshake(&engine, 8080);
     const conn1 = try engine.accept(listener);
-    try simulateInboundHandshake(&engine, 8080);
     const conn2 = try engine.accept(listener);
 
     const session1 = engine.sessions.getByConnHandle(conn1) orelse return error.TestUnexpectedResult;
@@ -652,19 +675,7 @@ test "engine listen reuses listener for same port" {
     try testing.expectEqual(listener1.slot, listener2.slot);
     try testing.expectEqual(listener1.generation, listener2.generation);
 
-    const frame = [_]u8{
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
-        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
-        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
-        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x00, 0x50, 0x02,
-        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
-    };
-
-    try ingestOneForTest(&engine, frame[0..]);
+    try simulateInboundHandshake(&engine, 8080);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);
@@ -818,11 +829,7 @@ test "engine ingestFrame ignores ack-only tcp packet for an existing connection"
 
     try ingestOneForTest(&engine, frame[0..]);
 
-    // The ACK completes the handshake, transitioning syn_received -> established
-    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(EventType.connected, ev.typ);
-    try testing.expect(ev.conn != null);
-    try testing.expectEqual(conn.slot, ev.conn.?.slot);
+    try testing.expect(engine.pollEvent() == null);
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(session_types_mod.TcpState.established, session.tcp_state);
 }
@@ -854,10 +861,9 @@ test "engine ingestFrame can classify tcp fin for an existing connection" {
 
     try ingestOneForTest(&engine, frame[0..]);
 
-    // FIN|ACK in syn_received: the ACK completes the handshake,
-    // producing a .connected event. The session transitions to close_wait.
+    // FIN|ACK on an established accepted connection emits the terminal event.
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(EventType.connected, ev.typ);
+    try testing.expectEqual(EventType.closed, ev.typ);
     try testing.expect(ev.conn != null);
 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
@@ -914,21 +920,7 @@ test "engine ingestFrame can attach ipv6 tcp listener on matching local port" {
     const listener = try engine.listen6(8080);
     _ = engine.pollEvent();
 
-    var frame: [14 + 40 + 20]u8 = [_]u8{0} ** (14 + 40 + 20);
-    frame[12] = 0x86;
-    frame[13] = 0xdd;
-    frame[14] = 0x60;
-    frame[18] = 0x00;
-    frame[19] = 0x14;
-    frame[20] = 6;
-    frame[54] = 0x12;
-    frame[55] = 0x34;
-    frame[56] = 0x1f;
-    frame[57] = 0x90;
-    frame[66] = 0x50;
-    frame[67] = 0x02;
-
-    try ingestOneForTest(&engine, frame[0..]);
+    try simulateInboundHandshakeV6(&engine, 8080);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);

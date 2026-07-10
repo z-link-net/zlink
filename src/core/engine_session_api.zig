@@ -284,7 +284,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
 pub fn queuePendingAccept(self: anytype, listener: ListenerHandle, pending: tcp_table.TcpSession.PendingAccept) bool {
     const session = self.sessions.getByListenerHandle(listener) orelse return false;
     const listener_ctrl = self.sessions.getTcpCtrl(session);
-    const limit: u16 = @min(@as(u16, @intCast(self.cfg.tables.max_pending_accepts)), tcp_table.TcpSession.MAX_PENDING_ACCEPTS);
+    const limit: u16 = @intCast(@min(
+        self.cfg.tables.max_pending_accepts,
+        @as(u32, tcp_table.TcpSession.MAX_PENDING_ACCEPTS),
+    ));
     return listener_ctrl.enqueuePendingAccept(pending, limit);
 }
 
@@ -301,7 +304,6 @@ pub fn queuePendingAcceptAndNotify(self: anytype, listener: ListenerHandle, pend
     }) catch return false;
     return true;
 }
-
 
 fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.TcpSession.PendingAccept, family: session_types.AddressFamily) void {
     self.sessions.finalizeAcceptedTcpConn(accepted, pending, self.last_now_ns);
@@ -328,7 +330,6 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
 
     return conn;
 }
-
 
 /// 发起 TCP 连接（IPv4）
 /// 主动打开一个 TCP 连接到指定的远程 IP 和端口。

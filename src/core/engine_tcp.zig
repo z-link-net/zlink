@@ -1239,6 +1239,12 @@ pub fn handleTcpRx(
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_parse_ns, parse_t0);
     }
 
+    if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
+        std.log.err("DIAG handleTcpRx: worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{
+            self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len
+        });
+    }
+
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
     const has_payload = tcp.payload_len > 0;
     const has_ack = (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0;

@@ -1799,6 +1799,9 @@ pub const Engine = struct {
 
                 if (arp_hdr.oper == arp_mod.ARP_OP_REQUEST) {
                     if (arp_hdr.tpa == self.cfg.iface.ip) {
+                        // 从 ARP request 直接学习对端 MAC，避免后续 TCP/SYN-ACK 因缺少邻居项而悬挂。
+                        self.arp_cache.insert(arp_hdr.spa, arp_hdr.sha, self.last_now_ns);
+
                         // 发送 ARP Reply
                         const reply = self.pool.alloc(self.pool.owner_core, 0) catch {
                             self.pool.free(l2_buf);
@@ -1829,6 +1832,7 @@ pub const Engine = struct {
                         }
 
                         _ = self.tx.tx_ring.push(reply);
+                        self.replayArpPending(arp_hdr.spa, arp_hdr.sha);
                     }
                 } else if (arp_hdr.oper == arp_mod.ARP_OP_REPLY) {
                     // 更新 ARP 缓存

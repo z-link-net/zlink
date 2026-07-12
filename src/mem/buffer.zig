@@ -142,6 +142,8 @@ pub const OL_TX_TSO: u64 = 1 << 2;
 pub const OL_TX_IP_CSUM: u64 = 1 << 3;
 pub const OL_TX_TCP_CSUM: u64 = 1 << 4;
 pub const OL_TX_UDP_CSUM: u64 = 1 << 5;
+/// RX 包为 ARP 协议（由接收路径或分发路径设置，避免重复解析以太网头部）
+pub const OL_RX_ARP: u64 = 1 << 6;
 
 pub const OL_META_TCP_PAYLOAD_LEN_SHIFT: u6 = 16;
 pub const OL_META_TCP_PAYLOAD_LEN_MASK: u64 = @as(u64, 0xFFFF) << OL_META_TCP_PAYLOAD_LEN_SHIFT;

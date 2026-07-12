@@ -1666,6 +1666,10 @@ pub fn handleTcpRx(
             }
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
             if (outcome.free_buf) self.pool.free(buf);
+            // 事件合并逻辑：
+            // - 如果 processMatchedSession 产生了事件（如 recv_ready），优先使用它
+            // - 否则，如果 handleTcpParsed 分类为 closed/reset，使用该事件
+            // - 关键修复：当 data+FIN 同时到达时，先推送 recv_ready，再推送 closed
             const effective_event_type = outcome.event_type orelse switch (result.event_type) {
                 .closed, .reset => result.event_type,
                 else => null,
@@ -1692,6 +1696,21 @@ pub fn handleTcpRx(
                     .l4_proto = .tcp,
                     .readable_bytes = if (outcome.delivered > 0) outcome.delivered else result.payload_len,
                 });
+                // 关键修复：当 outcome 产生了 recv_ready 但 result 分类为 closed/reset 时，
+                // 需要额外推送 closed/reset 事件，确保应用层知道连接已半关闭。
+                // 这解决了 FIN+data 包导致 .closed 事件丢失的问题。
+                if (outcome.event_type) |oe| {
+                    if (oe == .recv_ready and (result.event_type == .closed or result.event_type == .reset)) {
+                        try session_api.pushEvent(self, .{
+                            .typ = result.event_type,
+                            .conn = conn,
+                            .listener = result.matched_listener,
+                            .l3_proto = l3_proto,
+                            .l4_proto = .tcp,
+                            .readable_bytes = 0,
+                        });
+                    }
+                }
             }
             return;
         }

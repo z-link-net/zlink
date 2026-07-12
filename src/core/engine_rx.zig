@@ -238,7 +238,7 @@ pub fn handleTcpParsed(
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
         const listener_lookup_t0 = if (probe_enabled) monotonicNowNs() else 0;
         const listener_session = ctx.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
-        std.log.err("DIAG handleTcpParsed: SYN listener lookup for port {} returned listener_session={}, family={any}", .{
+        std.log.debug("DIAG handleTcpParsed: SYN listener lookup for port {} returned listener_session={}, family={any}", .{
             tcp.hdr.dst_port, listener_session != null, family
         });
         if (probe_enabled) {

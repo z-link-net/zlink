@@ -1240,7 +1240,7 @@ pub fn handleTcpRx(
     }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
-        std.log.err("DIAG handleTcpRx: worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{
+        std.log.debug("DIAG handleTcpRx: worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{
             self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len
         });
     }

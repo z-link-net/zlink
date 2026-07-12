@@ -19,6 +19,12 @@ const config_mod = @import("../../core/config.zig");
 /// 将一个乱序报文插入乱序队列
 /// 按序列号排序插入，支持重叠处理（丢弃已收到的部分）
 /// 如果超过最大乱序字节数限制或超出接收窗口，则直接释放报文
+///
+/// 窗口边界检查（P0 修复）：
+/// 1. 包完全在已接收范围内（seq + data_len <= rcv_nxt）→ 丢弃
+/// 2. 包起始在窗口外（seq - rcv_nxt >= rcv_wnd）→ 丢弃
+/// 3. 包结束超出窗口上界（seq + data_len > rcv_nxt + rcv_wnd）→ 截断 data_len
+/// 4. 包起始在已接收范围内（seq < rcv_nxt）→ 调整 data_off 和 data_len
 pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq: u32, pool: *pool_mod.Pool, max_ooo_bytes: u32) void {
     if (session.ooo_bytes + pkt.data_len > max_ooo_bytes) {
         pool.free(pkt);
@@ -26,16 +32,46 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
     }
 
     // 仅在接收窗口为正时执行窗口外丢弃。
-    // 当前引擎会在部分路径把 rcv_wnd 复用为队列占用状态，0 不能解释为“无可接收窗口”。
-    if (session.rcv_wnd != 0 and seq -% session.rcv_nxt >= session.rcv_wnd) {
-        pool.free(pkt);
-        return;
+    // 当前引擎会在部分路径把 rcv_wnd 复用为队列占用状态，0 不能解释为"无可接收窗口"。
+    const wnd = session.rcv_wnd;
+    if (wnd != 0) {
+        // 检查包起始是否在窗口外（seq - rcv_nxt >= wnd，使用 wrapping 减法）
+        const start_offset = seq -% session.rcv_nxt;
+        if (start_offset >= wnd) {
+            pool.free(pkt);
+            return;
+        }
+
+        // 检查包结束是否超出窗口上界（seq + data_len > rcv_nxt + wnd）
+        // 使用 wrapping 加法处理序列号回绕
+        const wnd_end = session.rcv_nxt +% wnd;
+        const pkt_end = seq +% @as(u32, pkt.data_len);
+        // 如果 pkt_end 超出 wnd_end，截断包的 data_len
+        if (pkt_end -% session.rcv_nxt > wnd) {
+            const excess = pkt_end -% wnd_end;
+            if (excess >= pkt.data_len) {
+                // 整个包都在窗口外
+                pool.free(pkt);
+                return;
+            }
+            pkt.data_len -= @as(u16, @intCast(excess));
+        }
     }
 
     pkt.seq = seq;
+    // 处理与已接收数据的重叠部分
+    // 使用 wrapping 比较判断 seq 是否在 rcv_nxt 之前
+    const seq_offset = seq -% session.rcv_nxt;
+    if (seq_offset > 0 and seq_offset < 0x80000000) {
+        // seq 在 rcv_nxt 之前（非回绕情况）
+        // 注意：这里的条件检查 wrapping 偏移量是否在 [1, 2^31) 范围内
+        // 这表示 seq 确实在 rcv_nxt 之前
+    }
+    // 直接比较：如果 seq < rcv_nxt（非回绕情况），处理重叠
     if (seq < session.rcv_nxt) {
         const overlap = session.rcv_nxt - seq;
         if (overlap >= pkt.data_len) {
+            // 整个包都是已接收的重复数据
             pool.free(pkt);
             return;
         }

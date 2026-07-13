@@ -46,6 +46,13 @@ pub fn initWithCc(
     cc: CongestionControl,
 ) Error!Engine
 
+pub fn initWithFull(
+    allocator: std.mem.Allocator,
+    cfg: Config,
+    cc: CongestionControl,
+    platform: Platform,
+) Error!Engine
+
 pub fn deinit(self: *Engine) void
 pub fn advance(self: *Engine, now_ns: u64) Error!void
 pub fn pollEvent(self: *Engine) ?Event
@@ -351,20 +358,22 @@ pub fn pollEvents(self: *Engine, out: []Event) usize
 
 ## Frame Processing
 
-### ingestFrame
+### ingestBatch
 
-Receive and process a network frame.
+Receive and process a batch of network frames. Used with high-performance drivers (DPDK, AF_XDP).
 
 ```zig
-pub fn ingestFrame(self: *Engine, frame: Frame) Error!void
+pub fn ingestBatch(self: *Engine, frames: []const *PacketBuf, now_ns: u64) void
 ```
 
 **Parameters**:
-- `frame`: network frame data
+- `frames`: array of `*PacketBuf` pointers
+- `now_ns`: current nanosecond timestamp
 
 **Notes**:
-- The current RX path drops fragmented IPv4 packets and returns `NotSupported`.
-- Unsupported IPv4 protocol numbers or unsupported IPv6 next-header values also return `NotSupported`.
+- `PacketBuf` should be allocated from `Engine.pool` or via `allocPacket()`.
+- Ownership of each `PacketBuf` is transferred to the engine; do not free after calling.
+- Unsupported IPv4 protocol numbers or unsupported IPv6 next-header values return `NotSupported`.
 
 **Stability**: `STABLE`
 
@@ -415,6 +424,7 @@ pub const Config = struct {
     timers: TimerConfig = .{},
     tcp: TcpConfig = .{},
     reassembly: ReassemblyConfig = .{},
+    hash_seed: ?[16]u8 = null,
     enable_stats: bool = true,
     debug_mode: bool = false,
     single_threaded: bool = true,
@@ -440,10 +450,14 @@ pub const Error = error{
     Invalid,
     NoMem,
     NotFound,
-    WouldBlock,
-    NotSupported,
-    Closed,
+    AlreadyExists,
     Timeout,
+    Closed,
+    Reset,
+    NotSupported,
+    ArpIncomplete,
+    QueueFull,
+    WouldBlock,
 };
 ```
 

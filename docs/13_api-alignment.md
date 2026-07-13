@@ -6,12 +6,12 @@
 
 | 接口 | 签名 | 说明 | 调用方 |
 |------|------|------|--------|
-| `Engine.init` | `init(allocator, cfg, cc) !Engine` | 初始化引擎实例 | zlstack runtime |
+| `Engine.init` | `init(allocator, cfg) !Engine` | 初始化引擎实例 | zlstack runtime |
 | `Engine.deinit` | `deinit()` | 释放引擎资源 | zlstack runtime |
 | `Engine.ingestBatch` | `ingestBatch(frames, now) void` | 批量接收网络帧 | zlstack worker |
 | `Engine.advance` | `advance(now) !void` | 推进协议状态机 | zlstack worker |
 | `Engine.flushTx` | `flushTx(out) usize` | 获取待发送帧 | zlstack worker |
-| `Engine.peekTx` | `peekTx() ?PacketView` | 查看下一个 TX 帧 | zlstack worker |
+| `Engine.peekTx` | `peekTx() ?TxFrameMeta` | 查看下一个 TX 帧 | zlstack worker |
 | `Engine.pollEvents` | `pollEvents(out) usize` | 批量轮询引擎事件 | zlstack worker |
 | `Engine.listen` | `listen(port) !ListenerHandle` | 监听 TCP 端口 | zlstack ABI |
 | `Engine.accept` | `accept(listener) !ConnHandle` | 接受 TCP 连接 | zlstack ABI |
@@ -25,17 +25,19 @@
 
 | 接口 | 方向 | 数据类型 | 说明 |
 |------|------|----------|------|
-| `ingestBatch` | Backend → Engine | `[]PacketView` | 后端将接收到的帧批量送入引擎 |
-| `flushTx` | Engine → Backend | `[]PacketView` | 引擎将待发送帧批量输出给后端 |
-| `peekTx` | Engine → Backend | `?PacketView` | 后端查询是否有待发送帧 |
+| `ingestBatch` | Backend → Engine | `[]*PacketBuf` | 后端将接收到的帧批量送入引擎 |
+| `flushTx` | Engine → Backend | `[]*PacketBuf` | 引擎将待发送帧批量输出给后端 |
+| `peekTx` | Engine → Backend | `?TxFrameMeta` | 后端查询是否有待发送帧 |
 
-**PacketView 结构：**
+**TxFrameMeta 结构：**
 ```zig
-pub const PacketView = struct {
-    buf: *Buffer,       // 数据包缓冲区
-    meta: PacketMeta,   // 元数据（源/目的地址、端口等）
+pub const TxFrameMeta = struct {
+    data: []const u8,
+    // ...additional metadata fields
 };
 ```
+
+注意：`PacketBuf` 是核心缓冲类型，参见 `mem/buffer.zig`。
 
 ### 1.3 与 Session 表的交互接口
 
@@ -85,7 +87,7 @@ pub const PacketView = struct {
 | `session/tcp_table.zig` | `TcpTable` | TCP 会话表 |
 | `session/udp_table.zig` | `UdpTable` | UDP 会话表 |
 | `session/deliver.zig` | `deliver()` | 数据包投递到连接 |
-| `timer/wheel.zig` | `TimerWheel` | 定时器轮 |
+| `timer/timer.zig` | `Timer` | 定时器管理 |
 
 ## 3. 数据类型对齐
 

@@ -35,6 +35,7 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `tables.max_pending_tx`
   - `tables.max_events`
   - `tables.max_rx_frames_per_conn`
+  - `tables.default_ring_capacity`
 - Buffer limits
   - `tables.max_ooo_bytes` (per-connection out-of-order buffer)
 
@@ -44,6 +45,16 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
 - On `NoMem` or queue overflow, drop lower-priority data packets first.
 - Use shorter `SockOpt.keepalive_*` values to reclaim zombie connections sooner.
 - Keep `timers.tcp_tw_reuse = true` for high-rate short-lived TCP workloads.
+
+## Current Implementation Boundaries
+
+### Protocol Capability Boundaries
+
+- IPv4 reassembly is integrated into the main RX path with basic fragment reassembly, overlap discard, and timeout GC.
+  - `Stats.reassembly_dropped` can be used to observe reassembly-related drops.
+- ICMPv4 currently covers basic Echo Request / Echo Reply handling with rate limiting.
+- ICMPv6 should be treated as **partial support**.
+- TCP ACK / Delayed ACK and congestion-control interaction are still being refined.
 
 ## Integration Recommendations
 

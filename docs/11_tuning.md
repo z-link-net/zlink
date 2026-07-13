@@ -51,6 +51,8 @@
   - `tx_inline_payload_cap`
   - `icmp_rate_window_frames`
   - `icmp_rate_budget_frames`
+  - `syn_cookie_slot_seconds`
+  - `syn_cookie_accepted_slots`
 - `OffloadConfig.*`
   - `rx_checksum`
   - `tx_ip_checksum`

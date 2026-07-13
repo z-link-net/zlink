@@ -451,10 +451,14 @@ pub const Error = error{
     Invalid,
     NoMem,
     NotFound,
-    WouldBlock,
-    NotSupported,
-    Closed,
+    AlreadyExists,
     Timeout,
+    Closed,
+    Reset,
+    NotSupported,
+    ArpIncomplete,
+    QueueFull,
+    WouldBlock,
 };
 ```
 

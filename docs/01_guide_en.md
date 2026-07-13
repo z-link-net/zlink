@@ -39,7 +39,7 @@ pub fn main() !void {
     var engine = try zlink.Engine.initWithCc(
         allocator,
         zlink.defaultConfig(),
-        zlink.noopCongestionControl(),
+        zlink.traits.noop(),
     );
     defer engine.deinit();
 
@@ -86,7 +86,7 @@ pub fn udpServer(allocator: std.mem.Allocator, port: u16) !void {
     var engine = try zlink.Engine.initWithCc(
         allocator,
         zlink.defaultConfig(),
-        zlink.noopCongestionControl(),
+        zlink.traits.noop(),
     );
     defer engine.deinit();
 
@@ -99,9 +99,9 @@ pub fn udpServer(allocator: std.mem.Allocator, port: u16) !void {
         while (engine.pollEvent()) |ev| {
             switch (ev.typ) {
                 .recv_ready => {
-                    var buf: [1500]u8 = undefined;
-                    const len = try engine.recv(ev.conn.?, &buf);
-                    _ = try engine.send(ev.conn.?, buf[0..len]);
+                    const pkt = try engine.recvPacket(ev.conn.?);
+                    defer engine.releaseRxPacket(pkt);
+                    _ = try engine.send(ev.conn.?, pkt.buf_addr[pkt.data_off..pkt.data_off + pkt.data_len]);
                 },
                 else => {},
             }
@@ -120,7 +120,7 @@ pub fn udpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16)
     var engine = try zlink.Engine.initWithCc(
         allocator,
         zlink.defaultConfig(),
-        zlink.noopCongestionControl(),
+        zlink.traits.noop(),
     );
     defer engine.deinit();
 
@@ -133,9 +133,10 @@ pub fn udpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16)
         while (engine.pollEvent()) |ev| {
             switch (ev.typ) {
                 .recv_ready => {
-                    var buf: [1500]u8 = undefined;
-                    const len = try engine.recv(ev.conn.?, &buf);
-                    std.log.info("received {s}", .{buf[0..len]});
+                    const pkt = try engine.recvPacket(ev.conn.?);
+                    defer engine.releaseRxPacket(pkt);
+                    const payload = pkt.buf_addr[pkt.data_off..pkt.data_off + pkt.data_len];
+                    std.log.info("received {s}", .{payload});
                     return;
                 },
                 else => {},
@@ -157,7 +158,7 @@ pub fn tcpServer(allocator: std.mem.Allocator, port: u16) !void {
     var engine = try zlink.Engine.initWithCc(
         allocator,
         zlink.defaultConfig(),
-        zlink.noopCongestionControl(),
+        zlink.traits.noop(),
     );
     defer engine.deinit();
 
@@ -173,9 +174,9 @@ pub fn tcpServer(allocator: std.mem.Allocator, port: u16) !void {
                     _ = conn;
                 },
                 .recv_ready => {
-                    var buf: [1500]u8 = undefined;
-                    const len = try engine.recv(ev.conn.?, &buf);
-                    _ = try engine.send(ev.conn.?, buf[0..len]);
+                    const pkt = try engine.recvPacket(ev.conn.?);
+                    defer engine.releaseRxPacket(pkt);
+                    _ = try engine.send(ev.conn.?, pkt.buf_addr[pkt.data_off..pkt.data_off + pkt.data_len]);
                 },
                 else => {},
             }
@@ -194,7 +195,7 @@ pub fn tcpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16)
     var engine = try zlink.Engine.initWithCc(
         allocator,
         zlink.defaultConfig(),
-        zlink.noopCongestionControl(),
+        zlink.traits.noop(),
     );
     defer engine.deinit();
 
@@ -207,9 +208,9 @@ pub fn tcpClient(allocator: std.mem.Allocator, server_ip: u32, server_port: u16)
             switch (ev.typ) {
                 .connected => _ = try engine.send(conn, "GET / HTTP/1.1\r\n\r\n"),
                 .recv_ready => {
-                    var buf: [4096]u8 = undefined;
-                    const len = try engine.recv(conn, &buf);
-                    std.log.info("received {s}", .{buf[0..len]});
+                    const pkt = try engine.recvPacket(conn);
+                    defer engine.releaseRxPacket(pkt);
+                    std.log.info("received {s}", .{pkt.buf_addr[pkt.data_off..pkt.data_off + pkt.data_len]});
                 },
                 .closed, .err => return,
                 else => {},
@@ -230,7 +231,7 @@ cfg.ipv6_addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 var engine = try zlink.Engine.initWithCc(
     allocator,
     cfg,
-    zlink.noopCongestionControl(),
+    zlink.traits.noop(),
 );
 defer engine.deinit();
 
@@ -247,7 +248,7 @@ cfg.ipv6_addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 var engine = try zlink.Engine.initWithCc(
     allocator,
     cfg,
-    zlink.noopCongestionControl(),
+    zlink.traits.noop(),
 );
 defer engine.deinit();
 

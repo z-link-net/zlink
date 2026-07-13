@@ -209,7 +209,7 @@ while (running) {
 
 ```zig
 var cfg = zlink.defaultConfig();
-cfg.hash_seed = 0x12345678; // 手动指定哈希种子（可选）
+cfg.hash_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // 手动指定哈希种子（可选）
 cfg.tables.max_pending_tx = 8192; // 2 的幂
 cfg.tables.default_ring_capacity = 2048; // 2 的幂
 cfg.timers.tcp_init_rto_ms = 300;
@@ -221,9 +221,9 @@ cfg.tcp.tx_inline_payload_cap = 1400; // <= 1500
 | 类别 | 参数 | 默认值 | 约束/说明 |
 |---|---|---:|---|
 | `iface` | `iface.mtu` | `1500` | `64..9000` |
-| `tables` | `max_tcp_conn` | `MAX_SESSIONS` | `>0` 且 `<= MAX_SESSIONS` |
-| `tables` | `max_udp_sessions` | `MAX_SESSIONS` | `>0` 且 `<= MAX_SESSIONS` |
-| `tables` | `max_listeners` | `1024` | `>0` 且 `<= MAX_SESSIONS` |
+| `tables` | `max_tcp_conn` | `MAX_SESSIONS` | `>0` 且 `<= 1048576` |
+| `tables` | `max_udp_sessions` | `MAX_SESSIONS` | `>0` 且 `<= 1048576` |
+| `tables` | `max_listeners` | `1024` | `>0` 且 `<= 65536` |
 | `tables` | `max_pending_tx` | `4096` | 必须是 2 的幂；真实驱动 TX ring 容量与发送背压上限 |
 | `tables` | `max_ooo_bytes` | `1048576` | `>0` |
 | `tables` | `max_rx_frames_per_conn` | `1024` | 必须是 2 的幂；真实驱动每连接 software RX queue 容量 |
@@ -242,10 +242,10 @@ cfg.tcp.tx_inline_payload_cap = 1400; // <= 1500
 | `tcp` | `max_retrans` | `5` | 最大重传次数 |
 | `tcp` | `default_ctrl_window` | `65535` | 必须 `>0` |
 | `tcp` | `rx_fastpath_enabled` | `true` | RX 快路径开关 |
-| `tcp` | `tx_inline_payload_cap` | `1500` | `1..1500` |
+| `tcp` | `tx_inline_payload_cap` | `1500` | `1..9000` |
 | `tcp` | `icmp_rate_window_frames` | `1024` | 必须 `>0` |
 | `tcp` | `icmp_rate_budget_frames` | `512` | `<= window_frames` |
-| `common` | `hash_seed` | `0` | `0` 表示由平台自动生成随机种子 |
+| `common` | `hash_seed` | `null` | `null` 表示由平台自动生成随机种子 |
 | `common` | `enable_stats` | `true` | 统计开关 |
 | `common` | `debug_mode` | `false` | 调试/性能探针开关 |
 
@@ -354,7 +354,7 @@ cfg.debug_mode = true;
 - `max_pending_tx`、`default_ring_capacity`、`max_rx_frames_per_conn`、`max_events` 必须是 2 的幂
 - `default_ring_capacity` 不能超过 `max_rx_frames_per_conn`
 - `max_events` 当前实际运行时容量受 `MAX_PENDING_EVENTS = 8192` 钳制
-- `tx_inline_payload_cap` 必须 `<= 1500`
+- `tx_inline_payload_cap` 必须 `<= 9000`（支持巨帧）
 - `icmp_rate_budget_frames` 必须 `<= icmp_rate_window_frames`
 - 压测时至少记录 `p50/p99 延迟 + 丢包率 + CPU`，再决定最终 profile
 

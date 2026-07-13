@@ -6,12 +6,12 @@
 
 | Interface | Signature | Description | Caller |
 |------|------|------|--------|
-| `Engine.init` | `init(allocator, cfg, cc) !Engine` | Initialize engine instance | zlstack runtime |
+| `Engine.init` | `init(allocator, cfg) !Engine` | Initialize engine instance | zlstack runtime |
 | `Engine.deinit` | `deinit()` | Release engine resources | zlstack runtime |
 | `Engine.ingestBatch` | `ingestBatch(frames, now) void` | Batch receive network frames | zlstack worker |
 | `Engine.advance` | `advance(now) !void` | Advance protocol state machine | zlstack worker |
 | `Engine.flushTx` | `flushTx(out) usize` | Get pending TX frames | zlstack worker |
-| `Engine.peekTx` | `peekTx() ?PacketView` | Peek next TX frame | zlstack worker |
+| `Engine.peekTx` | `peekTx() ?TxFrameMeta` | Peek next TX frame | zlstack worker |
 | `Engine.pollEvents` | `pollEvents(out) usize` | Batch poll engine events | zlstack worker |
 | `Engine.listen` | `listen(port) !ListenerHandle` | Listen on TCP port | zlstack ABI |
 | `Engine.accept` | `accept(listener) !ConnHandle` | Accept TCP connection | zlstack ABI |
@@ -25,17 +25,19 @@
 
 | Interface | Direction | Data Type | Description |
 |------|------|----------|------|
-| `ingestBatch` | Backend → Engine | `[]PacketView` | Backend feeds batch received frames into engine |
-| `flushTx` | Engine → Backend | `[]PacketView` | Engine outputs batch pending TX frames to backend |
-| `peekTx` | Engine → Backend | `?PacketView` | Backend queries if there are pending TX frames |
+| `ingestBatch` | Backend → Engine | `[]*PacketBuf` | Backend feeds batch received frames into engine |
+| `flushTx` | Engine → Backend | `[]*PacketBuf` | Engine outputs batch pending TX frames to backend |
+| `peekTx` | Engine → Backend | `?TxFrameMeta` | Backend queries if there are pending TX frames |
 
-**PacketView Structure:**
+**TxFrameMeta Structure:**
 ```zig
-pub const PacketView = struct {
-    buf: *Buffer,       // Packet buffer
-    meta: PacketMeta,   // Metadata (src/dst addresses, ports, etc.)
+pub const TxFrameMeta = struct {
+    data: []const u8,
+    // ...additional metadata fields
 };
 ```
+
+Note: `PacketBuf` is the core buffer type; see `mem/buffer.zig`.
 
 ### 1.3 Interaction Interfaces with Session Table
 
@@ -85,7 +87,7 @@ pub const PacketView = struct {
 | `session/tcp_table.zig` | `TcpTable` | TCP session table |
 | `session/udp_table.zig` | `UdpTable` | UDP session table |
 | `session/deliver.zig` | `deliver()` | Deliver packet to connection |
-| `timer/wheel.zig` | `TimerWheel` | Timer wheel |
+| `timer/timer.zig` | `Timer` | Timer management |
 
 ## 3. Data Type Alignment
 

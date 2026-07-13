@@ -72,7 +72,7 @@
 `Engine` 不启动自己的线程或事件循环，完全由调用方驱动：
 
 - 调用 `advance(now_ns)` 推进时间
-- 调用 `ingestFrame(...)` 注入收到的帧
+- 调用 `ingestBatch(...)` 批量注入收到的帧
 - 调用 `pollEvent()` / `pollEvents(...)` 消费事件
 - 调用 `peekTx()` / `writeNextTx()` 或直接消费待发送缓冲
 
@@ -205,7 +205,7 @@
 
 ### L4
 
-- `src/tcp/`
+- `src/l4/tcp/`
 - `src/udp/`
 
 其中：

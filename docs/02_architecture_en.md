@@ -72,7 +72,7 @@ The current version explicitly does **not** provide:
 `Engine` does not start its own thread or event loop. The caller drives it by:
 
 - calling `advance(now_ns)` to advance time
-- calling `ingestFrame(...)` to inject received frames
+- calling `ingestBatch(...)` to inject batch received frames
 - calling `pollEvent()` / `pollEvents(...)` to consume events
 - calling `peekTx()` / `writeNextTx()` or consuming pending buffers directly
 
@@ -204,7 +204,7 @@ Defines:
 
 ### L4
 
-- `src/tcp/`
+- `src/l4/tcp/`
 - `src/udp/`
 
 Current capability notes:
@@ -287,7 +287,7 @@ A single `Engine` is not currently safe for concurrent multi-threaded calls. The
 
 ### 7.2 Protocol Boundary
 
-- IPv4 reassembly is not implemented yet; fragmented RX packets are dropped and return `NotSupported`
+- IPv4 reassembly is integrated into the main RX path with basic fragment reassembly, overlap discard, and timeout GC
 - ICMPv6 is partial support and should not be described as fully supported
 - `writeNextTx()` is a compatibility serialization API better suited to tests and simple integrations
 - TCP ACK / Delayed ACK and congestion-control interaction are still being refined

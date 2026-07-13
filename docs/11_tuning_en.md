@@ -47,9 +47,12 @@ Source: [config.zig](file:///root/zlink/src/core/config.zig)
   - `max_retrans`
   - `default_ctrl_window`
   - `rx_fastpath_enabled`
+  - `ooo_mode`
   - `tx_inline_payload_cap`
   - `icmp_rate_window_frames`
   - `icmp_rate_budget_frames`
+  - `syn_cookie_slot_seconds`
+  - `syn_cookie_accepted_slots`
 
 ## 2) Export as Per-Connection Tuning (Conn-level)
 

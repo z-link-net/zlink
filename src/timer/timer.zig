@@ -195,6 +195,9 @@ pub const Timer = struct {
 
         self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
         const node = &self.wheel_nodes[entry_idx];
+        if (self.wheel.current_tick == 0) {
+            self.wheel.current_tick = nsToTickFloor(deadline_ns);
+        }
         node.expires = nsToTickCeil(deadline_ns);
         node.ctx = &self.wheel_ctx[entry_idx];
         node.next = null;
@@ -255,6 +258,11 @@ pub const Timer = struct {
             self.wheel_next_deadline_dirty = false;
             if (self.deadline_heap.items.len > 0) self.compactHeap();
             return 0;
+        }
+
+        if (now_tick > self.wheel.current_tick and now_tick - self.wheel.current_tick > 100000) {
+            std.log.warn("Timer wheel lagging excessively (current_tick={}, now_tick={}), fast-forwarding to prevent busy loop", .{ self.wheel.current_tick, now_tick });
+            self.wheel.current_tick = now_tick;
         }
 
         var count: usize = 0;

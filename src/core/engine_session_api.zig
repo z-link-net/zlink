@@ -519,16 +519,25 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 /// 返回：实际发送的字节数
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
     self.perf_probe.engine_send_calls += 1;
+    if (data.len > 0) {
+        std.log.info("engine.send: called with len={}", .{data.len});
+    }
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
     if (self.sessions.getByConnHandle(conn)) |session| {
         const tcp_ctrl = self.sessions.getTcpCtrl(session);
-        const chunk_size = @min(data.len, tcp_ctrl.snd_wnd);
-        if (chunk_size == 0) return types.Error.WouldBlock;
+        var chunk_size = @min(data.len, tcp_ctrl.snd_wnd);
 
-        const allowed = self.cc.cwnd(self.cc.ctx);
-        if (chunk_size > allowed) return types.Error.WouldBlock;
+        const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
+        const cwnd_val = self.cc.cwnd(self.cc.ctx);
+        const allowed = if (cwnd_val > inflight) cwnd_val - inflight else 0;
+
+        chunk_size = @min(chunk_size, allowed);
+
+        if (chunk_size == 0) {
+            return types.Error.WouldBlock;
+        }
 
         const payload_len: u16 = @intCast(chunk_size);
         const l3_proto = sessionL3Proto(session);
@@ -544,7 +553,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .dst_port = sessionRemotePort(session),
             .dst_ip = sessionRemoteIpv4(session),
             .dst_ip6 = sessionRemoteIpv6(self, session),
-            .tcp_flags = tcp_mod.TCP_FLAG_ACK,
+            .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
             .tcp_seq_num = tcp_ctrl.snd_nxt,
             .tcp_ack_num = tcp_ctrl.rcv_nxt,
             .tx_ol_flags = 0,
@@ -1109,6 +1118,7 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
     std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);
     std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
     std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
+    frame[47] = meta.tcp_flags;
 
     if (!self.cfg.offload.tx_tcp_checksum) {
         const tcp_off = 14 + 20;
@@ -1125,6 +1135,9 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
         const ip_hdr_len: u16 = @intCast((frame[14] & 0x0F) * 4);
         const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14 .. 14 + ip_hdr_len]);
         std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
+        if (payload.len > 0) {
+            std.log.info("tryBuildTemplatedTcpFrame: calculated IP checksum = 0x{X:0>4} for frame_len={}", .{ ip_checksum, meta.frame_len });
+        }
     }
 
     buf.data_off = 0;

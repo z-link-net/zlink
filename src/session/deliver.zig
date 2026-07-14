@@ -26,6 +26,7 @@ pub const RxQueue = struct {
     count: u16,
     dropped_no_mem: u64,
     cleared_packets: u64,
+    lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub const DEFAULT_RX_QUEUE_SIZE: u16 = 256;
 
@@ -51,11 +52,24 @@ pub const RxQueue = struct {
             .count = 0,
             .dropped_no_mem = 0,
             .cleared_packets = 0,
+            .lock = std.atomic.Value(bool).init(false),
         };
+    }
+
+    fn acquire(self: *const RxQueue) void {
+        while (@constCast(&self.lock).cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn release(self: *const RxQueue) void {
+        @constCast(&self.lock).store(false, .release);
     }
 
         /// 释放 RxQueue 占用的内存并清空队列
     pub fn deinit(self: *RxQueue) void {
+        self.acquire();
+        defer self.release();
         if (self.allocator) |allocator| {
             allocator.free(self.entries);
         }
@@ -71,6 +85,8 @@ pub const RxQueue = struct {
 
         /// 入队一个数据包到队列尾部（队列满时丢弃并返回 NoMem）
     pub fn pushOwned(self: *RxQueue, entry: RxEntry) core.Error!void {
+        self.acquire();
+        defer self.release();
         if (self.count >= self.capacity) {
             self.dropped_no_mem += 1;
             return core.Error.NoMem;
@@ -82,6 +98,8 @@ pub const RxQueue = struct {
 
         /// 从队列头部弹出一个数据包
     pub fn pop(self: *RxQueue) ?RxEntry {
+        self.acquire();
+        defer self.release();
         if (self.count == 0) return null;
         const entry = self.entries[self.head];
         self.head = (self.head + 1) % self.capacity;
@@ -91,24 +109,35 @@ pub const RxQueue = struct {
 
         /// 查看队列头部数据包（不移除）
     pub fn peek(self: *const RxQueue) ?*const RxEntry {
+        self.acquire();
+        defer self.release();
         if (self.count == 0) return null;
         return &self.entries[self.head];
     }
 
         /// 获取当前队列中的元素数量
     pub fn len(self: *const RxQueue) u16 {
+        self.acquire();
+        defer self.release();
         return self.count;
     }
 
         /// 检查队列是否为空
     pub fn isEmpty(self: *const RxQueue) bool {
+        self.acquire();
+        defer self.release();
         return self.count == 0;
     }
 
         /// 清空队列并释放所有数据包到内存池
     pub fn clear(self: *RxQueue, pool: anytype) void {
+        self.acquire();
+        defer self.release();
         var cleared: u64 = 0;
-        while (self.pop()) |entry| {
+        while (self.count > 0) {
+            const entry = self.entries[self.head];
+            self.head = (self.head + 1) % self.capacity;
+            self.count -= 1;
             pool.free(entry.pkt);
             cleared += 1;
         }

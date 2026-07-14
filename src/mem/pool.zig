@@ -118,6 +118,9 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         owner_core: core.CoreId,
         initialized: bool,
         mmap_size: usize,
+        // 诊断计数器：累积 alloc/free 总数，用于区分统计 bug 和真实 double-free
+        total_allocs: u64 = 0,
+        total_frees: u64 = 0,
 
         const BufferSlot = struct {
             meta: buffer.Buffer,
@@ -203,6 +206,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             const slot = &self.buffers[idx];
             self.free_head = slot.next_free;
             self.allocated_count += 1;
+            self.total_allocs += 1;
 
             slot.meta.buf_addr = @ptrCast(&slot.data);
             slot.meta.buf_len = size;
@@ -231,6 +235,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             const slot = &self.buffers[idx];
             self.free_head = slot.next_free;
             self.allocated_count += 1;
+            self.total_allocs += 1;
 
             slot.meta.buf_addr = @ptrCast(&slot.data);
             slot.meta.buf_len = size;
@@ -260,6 +265,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 const slot = &self.buffers[idx];
                 self.free_head = slot.next_free;
                 self.allocated_count += 1;
+                self.total_allocs += 1;
 
                 slot.meta.buf_addr = @ptrCast(&slot.data);
                 slot.meta.buf_len = size;
@@ -306,6 +312,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 slot.next_free = self.free_head;
                 self.free_head = @intCast(idx);
                 self.allocated_count -= 1;
+                self.total_frees += 1;
             }
         }
 
@@ -332,6 +339,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             slot.next_free = self.free_head;
             self.free_head = @intCast(idx);
             self.allocated_count -= 1;
+            self.total_frees += 1;
         }
 
         /// 根据数据指针归还对应缓冲区
@@ -599,6 +607,45 @@ pub const Pool = struct {
         /// 获取 256 字节 slab 层级的可用块数
     pub fn available256(self: *const Pool) u32 {
         return self.slab_256.available();
+    }
+
+    /// Slab 诊断信息
+    pub const SlabDiag = struct {
+        total_allocs: u64,
+        total_frees: u64,
+        live: u64,
+        available: u32,
+        pool_size: u32,
+    };
+
+    pub fn slabDiag2048(self: *const Pool) SlabDiag {
+        return .{
+            .total_allocs = self.slab_2048.total_allocs,
+            .total_frees = self.slab_2048.total_frees,
+            .live = self.slab_2048.total_allocs - self.slab_2048.total_frees,
+            .available = self.slab_2048.available(),
+            .pool_size = @intCast(self.slab_2048.buffers.len),
+        };
+    }
+
+    pub fn slabDiag512(self: *const Pool) SlabDiag {
+        return .{
+            .total_allocs = self.slab_512.total_allocs,
+            .total_frees = self.slab_512.total_frees,
+            .live = self.slab_512.total_allocs - self.slab_512.total_frees,
+            .available = self.slab_512.available(),
+            .pool_size = @intCast(self.slab_512.buffers.len),
+        };
+    }
+
+    pub fn slabDiag256(self: *const Pool) SlabDiag {
+        return .{
+            .total_allocs = self.slab_256.total_allocs,
+            .total_frees = self.slab_256.total_frees,
+            .live = self.slab_256.total_allocs - self.slab_256.total_frees,
+            .available = self.slab_256.available(),
+            .pool_size = @intCast(self.slab_256.buffers.len),
+        };
     }
 };
 

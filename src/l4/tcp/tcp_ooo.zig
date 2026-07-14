@@ -15,6 +15,7 @@ const table_mod = @import("../../session/table.zig");
 const deliver_mod = @import("../../session/deliver.zig");
 const pool_mod = @import("../../mem/pool.zig");
 const config_mod = @import("../../core/config.zig");
+const tcp_mod = @import("tcp.zig");
 
 /// 将一个乱序报文插入乱序队列
 /// 按序列号排序插入，支持重叠处理（丢弃已收到的部分）
@@ -60,16 +61,8 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
 
     pkt.seq = seq;
     // 处理与已接收数据的重叠部分
-    // 使用 wrapping 比较判断 seq 是否在 rcv_nxt 之前
-    const seq_offset = seq -% session.rcv_nxt;
-    if (seq_offset > 0 and seq_offset < 0x80000000) {
-        // seq 在 rcv_nxt 之前（非回绕情况）
-        // 注意：这里的条件检查 wrapping 偏移量是否在 [1, 2^31) 范围内
-        // 这表示 seq 确实在 rcv_nxt 之前
-    }
-    // 直接比较：如果 seq < rcv_nxt（非回绕情况），处理重叠
-    if (seq < session.rcv_nxt) {
-        const overlap = session.rcv_nxt - seq;
+    if (tcp_mod.seqLt(seq, session.rcv_nxt)) {
+        const overlap = session.rcv_nxt -% seq;
         if (overlap >= pkt.data_len) {
             // 整个包都是已接收的重复数据
             pool.free(pkt);
@@ -77,13 +70,13 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
         }
         pkt.data_off += @as(u16, @intCast(overlap));
         pkt.data_len -= @as(u16, @intCast(overlap));
-        pkt.seq += @as(u32, @intCast(overlap));
+        pkt.seq +%= overlap;
     }
 
     var curr_opt = session.ooo_list;
     var prev_opt: ?*buffer_mod.PacketBuf = null;
     while (curr_opt) |curr| {
-        if (pkt.seq < curr.seq) break;
+        if (tcp_mod.seqLt(pkt.seq, curr.seq)) break;
         prev_opt = curr;
         curr_opt = curr.next;
     }
@@ -102,17 +95,18 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
 pub fn deliverOoo(session: *table_mod.TcpSession, queue: *deliver_mod.RxQueue, pool: *pool_mod.Pool) u32 {
     var delivered: u32 = 0;
     while (session.ooo_list) |head| {
-        if (head.seq > session.rcv_nxt) break;
+        if (tcp_mod.seqGt(head.seq, session.rcv_nxt)) break;
 
-        if (head.seq < session.rcv_nxt) {
-            const overlap: u16 = @intCast(session.rcv_nxt - head.seq);
-            if (overlap >= head.data_len) {
+        if (tcp_mod.seqLt(head.seq, session.rcv_nxt)) {
+            const overlap_u32 = session.rcv_nxt -% head.seq;
+            if (overlap_u32 >= head.data_len) {
                 session.ooo_list = head.next;
                 head.next = null;
                 session.ooo_bytes -= head.data_len;
                 pool.free(head);
                 continue;
             }
+            const overlap: u16 = @intCast(overlap_u32);
             head.data_off += overlap;
             head.data_len -= overlap;
             head.seq = session.rcv_nxt;

@@ -244,6 +244,17 @@ pub const Stats = struct {
     tcp_last_flow_hits: u64 = 0,
     udp_flow_cache_hits: u64 = 0,
     udp_flow_cache_misses: u64 = 0,
+
+    // === 逐级诊断计数器 (Pipeline Stage Diagnostics) ===
+    // RX → TCP → Deliver → App → Send → TX → Complete
+    stage_rx_tcp_input: u64 = 0,        // TCP 段进入处理 (有 payload 的 TCP 包)
+    stage_rx_tcp_payload: u64 = 0,      // TCP 有效载荷包
+    stage_deliver_ok: u64 = 0,          // 成功 deliver 到 conn_rx_queue
+    stage_deliver_drop_clone: u64 = 0,  // clonePayloadToStableBuffer 失败
+    stage_deliver_drop_queue: u64 = 0,  // enqueuePacketToConn 失败 (队列满)
+    stage_tx_ring_push_ok: u64 = 0,     // tx_ring.push 成功
+    stage_tx_ring_push_fail: u64 = 0,   // tx_ring.push 失败 (队列满)
+    stage_send_wouldblock: u64 = 0,     // engine.send 返回 WouldBlock (cwnd/wnd=0)
 };
 
 /// TCP连接状态

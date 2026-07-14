@@ -917,10 +917,12 @@ fn processMatchedSession(
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
 
+        self.stats.stage_rx_tcp_payload += 1;
         if (self.cfg.zero_copy) {
             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
                 self.sessions.getTcpCtrl(session).rcv_wnd = 0;
                 self.stats.dropped_frames += 1;
+                self.stats.stage_deliver_drop_queue += 1;
                 outcome.free_buf = true;
                 probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -933,6 +935,7 @@ fn processMatchedSession(
             const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
                 self.sessions.getTcpCtrl(session).rcv_wnd = 0;
                 self.stats.dropped_frames += 1;
+                self.stats.stage_deliver_drop_clone += 1;
                 outcome.free_buf = true;
                 probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -942,6 +945,7 @@ fn processMatchedSession(
                 self.pool.free(stable_buf);
                 self.sessions.getTcpCtrl(session).rcv_wnd = 0;
                 self.stats.dropped_frames += 1;
+                self.stats.stage_deliver_drop_queue += 1;
                 outcome.free_buf = true;
                 probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -951,6 +955,7 @@ fn processMatchedSession(
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
         }
+        self.stats.stage_deliver_ok += 1;
 
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);

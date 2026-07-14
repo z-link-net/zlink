@@ -487,11 +487,13 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     if (!self.tx.tx_ring.push(hdr_buf)) {
         self.stats.tx_dropped_queue_full += 1;
+        self.stats.stage_tx_ring_push_fail += 1;
         self.getPool().free(hdr_buf);
         return types.Error.NoMem;
     }
 
     self.stats.tx_frames += 1;
+    self.stats.stage_tx_ring_push_ok += 1;
     if (l4_proto == .tcp and payload_len > 0) {
         const ctrl = tcp_ctrl.?;
         const is_first = ctrl.rtx_list == null;
@@ -519,9 +521,6 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 /// 返回：实际发送的字节数
 pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize {
     self.perf_probe.engine_send_calls += 1;
-    if (data.len > 0) {
-        std.log.info("engine.send: called with len={}", .{data.len});
-    }
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
@@ -536,6 +535,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         chunk_size = @min(chunk_size, allowed);
 
         if (chunk_size == 0) {
+            self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
         }
 
@@ -1070,10 +1070,12 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
     if (!self.tx.tx_ring.push(buf)) {
         self.getPool().free(buf);
         self.stats.tx_dropped_queue_full += 1;
+        self.stats.stage_tx_ring_push_fail += 1;
         return types.Error.NoMem;
     }
 
     self.stats.tx_frames += 1;
+    self.stats.stage_tx_ring_push_ok += 1;
     if (conn) |conn_handle| {
         if (meta.l4_proto == .tcp and meta.payload_len > 0) {
             if (self.sessions.getByConnHandle(conn_handle)) |session| {

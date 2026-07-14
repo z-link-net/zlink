@@ -967,7 +967,8 @@ pub const Engine = struct {
             valid_count += 1;
 
             if (valid_count == batch_mod.BATCH_SIZE) {
-                self.processFrameBatch(valid_frames[0..valid_count]) catch {
+                self.processFrameBatch(valid_frames[0..valid_count]) catch |err| {
+                    std.log.warn("ingestBatch: processFrameBatch failed (batch full), err={s}, dropping {d} frames", .{ @errorName(err), valid_count });
                     self.stats.dropped_frames += 1;
                 };
                 valid_count = 0;
@@ -975,7 +976,8 @@ pub const Engine = struct {
         }
 
         if (valid_count > 0) {
-            self.processFrameBatch(valid_frames[0..valid_count]) catch {
+            self.processFrameBatch(valid_frames[0..valid_count]) catch |err| {
+                std.log.warn("ingestBatch: processFrameBatch failed (tail), err={s}, dropping {d} frames", .{ @errorName(err), valid_count });
                 self.stats.dropped_frames += 1;
             };
         }
@@ -1299,18 +1301,21 @@ pub const Engine = struct {
 
                         if (self.cfg.zero_copy) {
                             self.pool.ref(pkt);
-                            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch {
+                            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch |err| {
+                                std.log.warn("processFrameBatch: enqueuePacketToConn (udp zc) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                                 self.stats.dropped_frames += 1;
                                 self.pool.free(pkt);
                                 continue;
                             };
                         } else {
-                            const stable_pkt = clonePayloadToStableBuffer(self.getPool(), pkt) catch {
+                            const stable_pkt = clonePayloadToStableBuffer(self.getPool(), pkt) catch |err| {
+                                std.log.warn("processFrameBatch: clonePayloadToStableBuffer (udp) failed, err={s}", .{@errorName(err)});
                                 self.stats.dropped_frames += 1;
                                 self.pool.free(pkt);
                                 continue;
                             };
-                            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), stable_pkt) catch {
+                            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), stable_pkt) catch |err| {
+                                std.log.warn("processFrameBatch: enqueuePacketToConn (udp copy) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                                 self.stats.dropped_frames += 1;
                                 self.pool.free(stable_pkt);
                                 self.pool.free(pkt);
@@ -1340,12 +1345,14 @@ pub const Engine = struct {
                 } else {
                     const m = &metas[j];
                     tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j], null, null) catch |err| {
+                        std.log.warn("processFrameBatch: handleTcpRx (batch tcp) failed, err={s}, dst_port={d}", .{ @errorName(err), m.meta.dst_port });
                         self.pool.free(pkt);
                         return err;
                     };
                 }
             } else {
-                self.processFrame(pkt) catch {
+                self.processFrame(pkt) catch |err| {
+                    std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
                     self.stats.dropped_frames += 1;
                 };
             }
@@ -1489,6 +1496,7 @@ pub const Engine = struct {
             if (FastParser.parseTcpIpv4AVX512(data_ptr, self.sessions.hash_seed)) |res| {
                 const l3_t0 = self.probeNow(debug_mode);
                 tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null, null, null) catch |err| {
+                    std.log.warn("processFrame: handleTcpRx (avx512 fast) failed, err={s}", .{@errorName(err)});
                     self.pool.free(l2_buf);
                     return err;
                 };
@@ -1634,6 +1642,7 @@ pub const Engine = struct {
                             };
 
                             tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, fast_session, null, null) catch |err| {
+                                std.log.warn("processFrame: handleTcpRx (generic fast) failed, err={s}, src_port={d} dst_port={d}", .{ @errorName(err), meta.src_port, meta.dst_port });
                                 self.pool.free(l2_buf);
                                 return err;
                             };
@@ -1654,6 +1663,7 @@ pub const Engine = struct {
                         l2_buf.data_len = ip_total_len - 20;
 
                         self.handleUdpRx(.ipv4, l2_buf) catch |err| {
+                            std.log.warn("processFrame: handleUdpRx (ipv4 fast) failed, err={s}", .{@errorName(err)});
                             self.pool.free(l2_buf);
                             return err;
                         };
@@ -1666,6 +1676,7 @@ pub const Engine = struct {
 
         const l2_t0 = self.probeNow(debug_mode);
         const eth_view = ethernet.parse(l2_buf) catch |err| {
+            std.log.warn("processFrame: ethernet.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
             self.pool.free(l2_buf);
             return err;
         };
@@ -1677,6 +1688,7 @@ pub const Engine = struct {
             ethernet.ETHER_TYPE_IPV4 => {
                 const l3_t0 = self.probeNow(debug_mode);
                 const ip4 = ipv4_mod.parse(l2_buf) catch |err| {
+                    std.log.warn("processFrame: ipv4_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
                     self.pool.free(l2_buf);
                     return err;
                 };
@@ -1693,6 +1705,7 @@ pub const Engine = struct {
                             return;
                         }
                     } else |err| {
+                        std.log.warn("processFrame: reassembly.addFragment failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         self.stats.rx_dropped_invalid_frame += 1;
                         return err;
@@ -1710,6 +1723,7 @@ pub const Engine = struct {
                         if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
                         self.handleTcpRx(.ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null, null, null, null) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
+                            std.log.warn("processFrame: handleTcpRx (ipv4 generic) failed, err={s}", .{@errorName(err)});
                             self.pool.free(l2_buf);
                             return err;
                         };
@@ -1717,6 +1731,7 @@ pub const Engine = struct {
                     },
                     @intFromEnum(types.Proto.udp) => {
                         self.validateUdpChecksumIpv4(l2_buf, ip4.hdr.src, ip4.hdr.dst) catch |err| {
+                            std.log.warn("processFrame: validateUdpChecksumIpv4 failed, err={s}", .{@errorName(err)});
                             self.pool.free(l2_buf);
                             return err;
                         };
@@ -1742,6 +1757,7 @@ pub const Engine = struct {
             ethernet.ETHER_TYPE_IPV6 => {
                 const t_start = self.probeNow(self.cfg.debug_mode);
                 const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
+                    std.log.warn("processFrame: ipv6_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
                     self.pool.free(l2_buf);
                     return err;
                 };
@@ -1757,6 +1773,7 @@ pub const Engine = struct {
                         if (probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
                         self.handleTcpRx(.ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null, ip6.hdr.src, ip6.hdr.dst) catch |err| {
                             // handleTcpRx 失败时需释放缓冲区（所有权未转移）
+                            std.log.warn("processFrame: handleTcpRx (ipv6) failed, err={s}", .{@errorName(err)});
                             self.pool.free(l2_buf);
                             return err;
                         };
@@ -1765,6 +1782,7 @@ pub const Engine = struct {
                     ipv6_mod.IPV6_NEXT_UDP => {
                         @branchHint(.likely);
                         self.validateUdpChecksumIpv6(l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                            std.log.warn("processFrame: validateUdpChecksumIpv6 failed, err={s}", .{@errorName(err)});
                             self.pool.free(l2_buf);
                             return err;
                         };
@@ -1773,6 +1791,7 @@ pub const Engine = struct {
                     ipv6_mod.IPV6_NEXT_ICMPV6 => {
                         @branchHint(.unlikely);
                         self.validateIcmpv6Checksum(l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                            std.log.warn("processFrame: validateIcmpv6Checksum failed, err={s}", .{@errorName(err)});
                             self.pool.free(l2_buf);
                             return err;
                         };

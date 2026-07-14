@@ -881,6 +881,24 @@ fn processMatchedSession(
     session.last_rx_ns = self.last_now_ns;
     maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
+    // RST 处理：立即清理会话所有资源，释放重传队列和乱序队列中的缓冲区。
+    // 不清理会导致 rtx_list 中的 PacketBuf 永久泄漏（slab live 计数持续增长）。
+    if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
+        if (debug_mode) std.log.info("[TCP_CLOSE] path=rst_received conn_slot={} tcp_state={any} flags=0x{x}", .{ conn.slot, session.tcp_state, tcp.flags });
+        session_api.releaseSessionTcpBuffers(self, session);
+        session_api.clearPartialRxSlot(self, conn.slot);
+        self.rx.tcp_rx_flow_cache.invalidate(conn);
+        if (conn.slot < self.rx.rx_rings.len) {
+            if (self.rx.rx_rings[conn.slot]) |ring| session_api.drainRing(self, ring);
+        }
+        deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
+        self.sessions.close(session.socket_id);
+        self.pool.free(buf);
+        probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+        outcome.free_buf = false;
+        return outcome;
+    }
+
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
         updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp);
         self.pool.free(buf);
@@ -1057,6 +1075,7 @@ fn processMatchedSession(
         const transition = handleFinWaitAck(session, tcp);
         if (transition.notify_closed) {
             if (debug_mode) std.log.info("[TCP_CLOSE] path=last_ack_ack conn_slot={} prev_state={any} new_state={any} flags=0x{x}", .{ conn.slot, prev_state, session.tcp_state, tcp.flags });
+            session_api.releaseSessionTcpBuffers(self, session);
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
             probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);

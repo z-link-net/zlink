@@ -970,6 +970,7 @@ pub const Engine = struct {
                 self.processFrameBatch(valid_frames[0..valid_count]) catch |err| {
                     std.log.warn("ingestBatch: processFrameBatch failed (batch full), err={s}, dropping {d} frames", .{ @errorName(err), valid_count });
                     self.stats.dropped_frames += 1;
+                    self.stats.rx_dropped_batch_fail += 1;
                 };
                 valid_count = 0;
             }
@@ -979,6 +980,7 @@ pub const Engine = struct {
             self.processFrameBatch(valid_frames[0..valid_count]) catch |err| {
                 std.log.warn("ingestBatch: processFrameBatch failed (tail), err={s}, dropping {d} frames", .{ @errorName(err), valid_count });
                 self.stats.dropped_frames += 1;
+                self.stats.rx_dropped_batch_fail += 1;
             };
         }
     }
@@ -1278,9 +1280,27 @@ pub const Engine = struct {
         }
 
         // 4. 批量执行阶段 (Stage 4: Execution & State Machine)
+        // 去重检测: 同一个 PacketBuf 指针不能在批次中出现多次
+        // handleTcpRx/processFrame 会修改 buf 的 data_off/data_len，后续引用会看到被修改的值
+        var skip_mask: u64 = 0;
+        {
+            var di: usize = 0;
+            while (di < count) : (di += 1) {
+                var dj: usize = di + 1;
+                while (dj < count) : (dj += 1) {
+                    if (frames[di] == frames[dj]) {
+                        skip_mask |= (@as(u64, 1) << @intCast(dj));
+                    }
+                }
+            }
+        }
         j = 0;
         while (j < count) : (j += 1) {
             const pkt = frames[j];
+            if ((skip_mask >> @as(u6, @intCast(j))) & 1 != 0) {
+                // 重复指针: 跳过，不处理（第一个引用已经处理了该 PacketBuf）
+                continue;
+            }
             if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
                 self.stats.rx_frames += 1;
                 if (probeEnabled() and debug_mode) self.perf_probe.packets += 1;
@@ -1304,6 +1324,7 @@ pub const Engine = struct {
                             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch |err| {
                                 std.log.warn("processFrameBatch: enqueuePacketToConn (udp zc) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                                 self.stats.dropped_frames += 1;
+                                self.stats.rx_dropped_udp_deliver += 1;
                                 self.pool.free(pkt);
                                 continue;
                             };
@@ -1311,12 +1332,14 @@ pub const Engine = struct {
                             const stable_pkt = clonePayloadToStableBuffer(self.getPool(), pkt) catch |err| {
                                 std.log.warn("processFrameBatch: clonePayloadToStableBuffer (udp) failed, err={s}", .{@errorName(err)});
                                 self.stats.dropped_frames += 1;
+                                self.stats.rx_dropped_udp_deliver += 1;
                                 self.pool.free(pkt);
                                 continue;
                             };
                             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), stable_pkt) catch |err| {
                                 std.log.warn("processFrameBatch: enqueuePacketToConn (udp copy) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                                 self.stats.dropped_frames += 1;
+                                self.stats.rx_dropped_udp_deliver += 1;
                                 self.pool.free(stable_pkt);
                                 self.pool.free(pkt);
                                 continue;
@@ -1351,9 +1374,13 @@ pub const Engine = struct {
                     };
                 }
             } else {
+                if (pkt.data_len < 34) {
+                    std.log.warn("DIAG processFrameBatch: tiny pkt in else branch! j={} data_len={} data_off={} buf_addr=0x{x} valid_mask=0x{x}", .{ j, pkt.data_len, pkt.data_off, @intFromPtr(pkt.buf_addr), valid_mask });
+                }
                 self.processFrame(pkt) catch |err| {
                     std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
                     self.stats.dropped_frames += 1;
+                    self.stats.rx_dropped_frame_fail += 1;
                 };
             }
         }
@@ -2303,10 +2330,12 @@ pub const Engine = struct {
                     free_buf = false;
                 } else |_| {
                     self.stats.dropped_frames += 1;
+                    self.stats.rx_dropped_udp_deliver += 1;
                 }
             } else {
                 const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
                     self.stats.dropped_frames += 1;
+                    self.stats.rx_dropped_udp_deliver += 1;
                     return;
                 };
                 if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf)) |_| {
@@ -2314,6 +2343,7 @@ pub const Engine = struct {
                 } else |_| {
                     self.pool.free(stable_buf);
                     self.stats.dropped_frames += 1;
+                    self.stats.rx_dropped_udp_deliver += 1;
                 }
             }
         }

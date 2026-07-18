@@ -700,6 +700,25 @@ fn perfNowNs(platform: traits.Platform) u64 {
     return platform.get_time_ns(platform.ctx);
 }
 
+/// Slow-path trace for handleTcpRx: 当 TCP 接收路径单次调用超过阈值时输出 SLOW 日志。
+/// 与 PerfProbe 不同，PerfProbe 只在 Debug 模式生效且累计 ns；
+/// SlowTrace 在 ReleaseFast 也生效，按单次调用粒度输出，携带 conn_id / tcp_state / packet_len。
+const SLOW_TCP_RX_THRESHOLD_NS: u64 = 1_000_000; // 1ms
+
+threadlocal var slow_tcp_rx_suppressed: u32 = 0;
+
+fn slowTcpRxLog(shard_idx: u16, conn_id: u64, tcp_state: u8, packet_len: u16, tcp_flags: u8, reason: []const u8, elapsed_ns: u64) void {
+    slow_tcp_rx_suppressed +%= 1;
+    if (slow_tcp_rx_suppressed > 1 and slow_tcp_rx_suppressed < 256) return;
+    if (slow_tcp_rx_suppressed >= 256) slow_tcp_rx_suppressed = 0;
+
+    var cpu: u32 = 0;
+    _ = std.os.linux.syscall3(std.os.linux.SYS.getcpu, @intFromPtr(&cpu), 0, 0);
+    std.log.warn("SLOW: worker={d} conn={d} stage=handleTcpRx reason={s} elapsed={d}us tcp_state={d} payload={d} flags=0x{x} cpu={d}", .{
+        shard_idx, conn_id, reason, elapsed_ns / 1000, tcp_state, packet_len, tcp_flags, cpu,
+    });
+}
+
 inline fn probeEnabled() bool {
     return builtin.mode == .Debug;
 }
@@ -1211,6 +1230,24 @@ pub fn handleTcpRx(
         .ipv6 => .ipv6,
     };
 
+    // ── Slow-path trace：在 ReleaseFast 也生效 ──
+    // 记录 handleTcpRx 入口时间，在函数结束时检查是否超过阈值。
+    // 由于 handleTcpRx 有多个 return 点，用 defer 确保所有路径都检查。
+    // tcp_state 和 conn_id 在函数体中确定后才能用于日志，
+    // 所以用可变变量捕获，defer 时读取最终值。
+    const slow_t0 = perfNowNs(self.platform);
+    var slow_conn_id: u64 = 0;
+    var slow_tcp_state: u8 = 0;
+    var slow_packet_len: u16 = 0;
+    var slow_tcp_flags: u8 = 0;
+    var slow_reason: []const u8 = "entry"; // 默认 reason——还没到达任何分支
+    defer {
+        const elapsed = perfNowNs(self.platform) - slow_t0;
+        if (elapsed >= SLOW_TCP_RX_THRESHOLD_NS) {
+            slowTcpRxLog(@intCast(self.shard_idx), slow_conn_id, slow_tcp_state, slow_packet_len, slow_tcp_flags, slow_reason, elapsed);
+        }
+    }
+
     var tcp: tcp_mod.TcpView = undefined;
     var fast_session: ?*session_table_mod.Session = provided_session;
 
@@ -1272,6 +1309,11 @@ pub fn handleTcpRx(
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
     const has_payload = tcp.payload_len > 0;
     const has_ack = (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0;
+
+    // 更新 slow trace 变量——tcp 解析完成，可获取 flags 和 payload_len
+    slow_tcp_flags = tcp.flags;
+    slow_packet_len = tcp.payload_len;
+    slow_reason = "tcp_parsed";
     const ack_only_candidate = has_ack and !has_payload and !has_control_flags;
     const ctrl_t0 = probeNow(self.platform, debug_mode);
     var ctrl_ns_ptr: ?*u64 = null;
@@ -1331,6 +1373,10 @@ pub fn handleTcpRx(
             if (family == .ipv4) {
                 self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
             }
+            // 更新 slow trace——fast path matched session
+            slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
+            slow_tcp_state = @intFromEnum(session.tcp_state);
+            slow_reason = "fast_path";
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, has_payload, has_ack, max_ooo_bytes, persist_interval_ns, true);
             if (outcome.free_buf) self.pool.free(buf);
             if (outcome.event_type) |event_type| {
@@ -1404,6 +1450,7 @@ pub fn handleTcpRx(
             };
 
             const synack_branch_t0 = probeNow(self.platform, debug_mode);
+            slow_reason = "synack_gen";
             defer {
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_synack_branch_total_ns, synack_branch_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_synack_branch_total_calls += 1;
@@ -1458,6 +1505,10 @@ pub fn handleTcpRx(
                 if (family == .ipv4) {
                     self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
                 }
+                // 更新 slow trace——SYN path matched conn
+                slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
+                slow_tcp_state = @intFromEnum(session.tcp_state);
+                slow_reason = "syn_matched";
                 const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
                 if (outcome.free_buf) self.pool.free(buf);
                 if (outcome.event_type) |event_type| {
@@ -1499,6 +1550,7 @@ pub fn handleTcpRx(
     }
     if (matched_conn == null) {
         const lookup_t0 = probeNow(self.platform, debug_mode);
+        slow_reason = "session_lookup";
         const flow_hash = if (meta) |m| m.flow_hash else null;
         if (family == .ipv4) {
             const flow_cache_t0 = probeNow(self.platform, debug_mode);
@@ -1539,6 +1591,7 @@ pub fn handleTcpRx(
 
     if (matched_conn == null and (tcp.flags & tcp_mod.TCP_FLAG_SYN) == 0) {
         const listener_lookup_t0 = probeNow(self.platform, debug_mode);
+        slow_reason = "listener_cookie";
         const listener_session = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_listener_lookup_ns, listener_lookup_t0);
         if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_listener_lookup_calls += 1;
@@ -1688,6 +1741,10 @@ pub fn handleTcpRx(
             if (family == .ipv4) {
                 self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
             }
+            // 更新 slow trace——慢路径 matched conn
+            slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
+            slow_tcp_state = @intFromEnum(session.tcp_state);
+            slow_reason = "slow_path";
             const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
             if (outcome.free_buf) self.pool.free(buf);
             // 事件合并逻辑：

@@ -708,14 +708,22 @@ const SLOW_TCP_RX_THRESHOLD_NS: u64 = 1_000_000; // 1ms
 threadlocal var slow_tcp_rx_suppressed: u32 = 0;
 
 fn slowTcpRxLog(shard_idx: u16, conn_id: u64, tcp_state: u8, packet_len: u16, tcp_flags: u8, reason: []const u8, elapsed_ns: u64) void {
-    slow_tcp_rx_suppressed +%= 1;
-    if (slow_tcp_rx_suppressed > 1 and slow_tcp_rx_suppressed < 256) return;
-    if (slow_tcp_rx_suppressed >= 256) slow_tcp_rx_suppressed = 0;
+    // Bypass suppression for long-tail events (>= 10ms) to capture anomalies
+    if (elapsed_ns < 10_000_000) {
+        slow_tcp_rx_suppressed +%= 1;
+        if (slow_tcp_rx_suppressed > 1 and slow_tcp_rx_suppressed < 256) return;
+        if (slow_tcp_rx_suppressed >= 256) slow_tcp_rx_suppressed = 0;
+    }
 
     var cpu: u32 = 0;
     _ = std.os.linux.syscall3(std.os.linux.SYS.getcpu, @intFromPtr(&cpu), 0, 0);
-    std.log.warn("SLOW: worker={d} conn={d} stage=handleTcpRx reason={s} elapsed={d}us tcp_state={d} payload={d} flags=0x{x} cpu={d}", .{
-        shard_idx, conn_id, reason, elapsed_ns / 1000, tcp_state, packet_len, tcp_flags, cpu,
+    const tid = std.os.linux.gettid();
+    // ts 用 clock_gettime MONOTONIC，与 zlstack 的 monotonicNowNs 同源
+    var ts_val: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_val);
+    const ts_ns: u64 = @as(u64, @intCast(ts_val.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_val.nsec));
+    std.log.warn("SLOW: ts={d} tid={d} worker={d} conn={d} stage=handleTcpRx reason={s} elapsed={d}us tcp_state={d} payload={d} flags=0x{x} cpu={d}", .{
+        ts_ns, tid, shard_idx, conn_id, reason, elapsed_ns / 1000, tcp_state, packet_len, tcp_flags, cpu,
     });
 }
 

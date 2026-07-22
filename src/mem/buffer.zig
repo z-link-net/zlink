@@ -46,6 +46,10 @@ pub const PacketBufCold = struct {
     tx_time_ns: u64, // 发送时间戳
     free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
     free_ctx: ?*anyopaque = null, // 释放上下文
+    lease_queue: u16 = 0,
+    lease_generation: u32 = 0,
+    lease_id: u64 = 0,
+    completion_cb: ?*const fn (*PacketBuf) void = null,
 };
 
 /// 完整的包缓冲区：Hot + Cold 分离
@@ -73,6 +77,10 @@ pub const PacketBuf = extern struct {
     tx_time_ns: u64 = 0, // 发送时间戳
     free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
     free_ctx: ?*anyopaque = null, // 释放上下文
+    lease_queue: u16 = 0,
+    lease_generation: u32 = 0,
+    lease_id: u64 = 0,
+    completion_cb: ?*const fn (*PacketBuf) void = null,
 
     comptime {
         // 验证 Hot 数据大小 (8+8+2+2+2+2+2+1+1+1+35 = 64)
@@ -100,6 +108,10 @@ pub const PacketBuf = extern struct {
             .tx_time_ns = 0,
             .free_cb = null,
             .free_ctx = null,
+            .lease_queue = 0,
+            .lease_generation = 0,
+            .lease_id = 0,
+            .completion_cb = null,
         };
     }
 
@@ -118,6 +130,10 @@ pub const PacketBuf = extern struct {
         self.tx_time_ns = 0;
         self.free_cb = null;
         self.free_ctx = null;
+        self.lease_queue = 0;
+        self.lease_generation = 0;
+        self.lease_id = 0;
+        self.completion_cb = null;
     }
 
 

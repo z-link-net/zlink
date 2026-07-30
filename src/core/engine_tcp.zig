@@ -902,8 +902,6 @@ fn processMatchedSession(
     var outcome = SessionRxOutcome{};
     const state_t0 = probeNow(self.platform, debug_mode);
 
-    std.log.info("processMatchedSession: ENTER conn_slot={} tcp_state={any} flags=0x{x} seq={} ack={} rcv_nxt={} snd_nxt={} payload_len={}", .{ conn.slot, session.tcp_state, tcp.flags, tcp.seq_num, tcp.ack_num, self.sessions.getTcpCtrl(session).rcv_nxt, self.sessions.getTcpCtrl(session).snd_nxt, tcp.payload_len });
-
     self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
     session.last_rx_ns = self.last_now_ns;
     maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
@@ -935,7 +933,6 @@ fn processMatchedSession(
     }
 
     const is_data_hot = isDataOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack);
-    std.log.info("processMatchedSession: is_data_hot={}", .{is_data_hot});
     if (is_data_hot) {
         const tcp_ctrl = self.sessions.getTcpCtrl(session);
         updateScaledSendWindow(tcp_ctrl, tcp);
@@ -998,7 +995,6 @@ fn processMatchedSession(
 
     const paws_drop = shouldDropForPaws(&self.sessions, session, tcp, self.last_now_ns);
     if (paws_drop) {
-        std.log.info("processMatchedSession: paws_drop = true", .{});
         self.pool.free(buf);
         enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt, tcp_mod.TCP_FLAG_ACK);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -1142,7 +1138,6 @@ fn processMatchedSession(
     }
 
     if (has_payload) {
-        std.log.info("processMatchedSession: normal payload path seq={} rcv_nxt={}", .{ tcp.seq_num, self.sessions.getTcpCtrl(session).rcv_nxt });
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
@@ -1160,7 +1155,6 @@ fn processMatchedSession(
             max_ooo_bytes,
             self.cfg.tcp.ooo_mode,
         );
-        std.log.info("processMatchedSession: insertAndDeliverOoo returned delivered={}", .{outcome.delivered});
         outcome.free_buf = true;
         self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
         noteDeliveredDataAck(self, session, l3_proto, true);
@@ -1309,9 +1303,7 @@ pub fn handleTcpRx(
     }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
-        std.log.debug("DIAG handleTcpRx: worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{
-            self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len
-        });
+        std.log.debug("DIAG handleTcpRx: worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{ self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len });
     }
 
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;

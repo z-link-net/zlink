@@ -92,6 +92,17 @@ pub const Timer = struct {
     deadline_heap: std.ArrayListUnmanaged(DeadlineHeapItem),
     wheel_next_deadline: ?u64,
     wheel_next_deadline_dirty: bool,
+    /// P0-PERF-INST 2026-08-01: 定时器诊断计数器（临时，定位后移除）。
+    diag_sched_total: u64 = 0,
+    diag_sched_retransmit: u64 = 0,
+    diag_sched_close_timeout: u64 = 0,
+    diag_sched_persist: u64 = 0,
+    diag_sched_keepalive: u64 = 0,
+    diag_sched_arp: u64 = 0,
+    diag_sched_custom: u64 = 0,
+    diag_fired_dropped: u64 = 0,
+    diag_fast_forward: u64 = 0,
+    diag_early_requeue: u64 = 0,
     active_count: u32,
 
     const WheelCtx = struct {
@@ -175,6 +186,15 @@ pub const Timer = struct {
     /// 参数 ev: 事件类型
     /// 返回: 定时器ID
     pub fn schedule(self: *Timer, deadline_ns: u64, ev: Event) core.Error!TimerId {
+        self.diag_sched_total +%= 1;
+        switch (ev) {
+            .tcp_retransmit => self.diag_sched_retransmit +%= 1,
+            .tcp_close_timeout => self.diag_sched_close_timeout +%= 1,
+            .tcp_persist => self.diag_sched_persist +%= 1,
+            .tcp_keepalive => self.diag_sched_keepalive +%= 1,
+            .arp_timeout => self.diag_sched_arp +%= 1,
+            .custom => self.diag_sched_custom +%= 1,
+        }
         const entry_idx = self.findFreeEntry() orelse return core.Error.NoMem;
         const entry = &self.entries[entry_idx];
 
@@ -261,6 +281,7 @@ pub const Timer = struct {
         }
 
         if (now_tick > self.wheel.current_tick and now_tick - self.wheel.current_tick > 100000) {
+            self.diag_fast_forward +%= 1;
             std.log.warn("Timer wheel lagging excessively (current_tick={}, now_tick={}), fast-forwarding to prevent busy loop", .{ self.wheel.current_tick, now_tick });
             self.wheel.current_tick = now_tick;
         }
@@ -279,6 +300,7 @@ pub const Timer = struct {
             const entry = &self.entries[idx];
             if (!entry.active) continue;
             if (entry.deadline_ns > now_ns) {
+                self.diag_early_requeue +%= 1;
                 const node = &self.wheel_nodes[idx];
                 node.expires = nsToTickCeil(entry.deadline_ns);
                 node.next = null;
@@ -316,6 +338,64 @@ pub const Timer = struct {
             self.refreshNextDeadlineFromHeap();
         }
         return self.wheel_next_deadline;
+    }
+
+    pub fn activeCount(self: *const Timer) u32 {
+        return self.active_count;
+    }
+
+    pub fn heapLen(self: *const Timer) usize {
+        return self.deadline_heap.items.len;
+    }
+
+    pub fn diagCounters(self: *const Timer) [9]u64 {
+        return .{
+            self.diag_sched_total,      self.diag_sched_retransmit, self.diag_sched_close_timeout,
+            self.diag_sched_persist,    self.diag_sched_keepalive,  self.diag_sched_arp,
+            self.diag_sched_custom,     self.diag_fired_dropped,    self.diag_fast_forward,
+        };
+    }
+
+    pub fn diagEarlyRequeue(self: *const Timer) u64 {
+        return self.diag_early_requeue;
+    }
+
+    pub fn diagState(self: *const Timer) [6]u64 {
+        var top_deadline: u64 = 0;
+        var top_active: u64 = 0;
+        if (self.deadline_heap.items.len > 0) {
+            top_deadline = self.deadline_heap.items[0].deadline_ns;
+            const top_id = self.deadline_heap.items[0].id;
+            if (self.id_to_idx.get(top_id)) |idx| {
+                const entry = &self.entries[idx];
+                top_active = if (entry.active and entry.id == top_id and entry.deadline_ns == top_deadline) 1 else 0;
+            }
+        }
+        return .{
+            top_deadline,
+            top_active,
+            self.wheel.current_tick,
+            nsToTickFloor(if (self.wheel_next_deadline) |d| d else 0),
+            self.wheel_fired_count,
+            @intFromBool(self.wheel_next_deadline_dirty),
+        };
+    }
+
+    /// P0-PERF-INST: 定位 stuck timer 的 wheel node 位置。
+    pub fn diagStuckNode(self: *const Timer) [5]u64 {
+        var res = [_]u64{ 0, 0, 0, 0, 0 };
+        if (self.deadline_heap.items.len == 0) return res;
+        const top_id = self.deadline_heap.items[0].id;
+        if (self.id_to_idx.get(top_id)) |idx| {
+            const node = &self.wheel_nodes[idx];
+            const entry = &self.entries[idx];
+            res[0] = idx;
+            res[1] = node.expires;
+            res[2] = node.expires & 0xFF;
+            res[3] = @intFromBool(node.prev != null);
+            res[4] = entry.deadline_ns;
+        }
+        return res;
     }
 
     fn nsToTickFloor(ns: u64) u64 {

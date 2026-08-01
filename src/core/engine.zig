@@ -595,6 +595,8 @@ pub const Engine = struct {
     last_now_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
     gc_udp_index: u32 = 0,
+    /// P0-PERF 2026-08-01: UDP 增量 GC 扫描节流时间戳（100ms）。
+    last_udp_gc_ns: u64 = 0,
     flow_ctrl: *const flow_ctrl_mod.FlowCtrlState = &flow_ctrl_mod.default_state,
 
     /// 设置流控状态参数
@@ -799,6 +801,7 @@ pub const Engine = struct {
         out.last_now_ns = 0;
         out.syn_cookie_key = syn_cookie_key;
         out.gc_udp_index = 0;
+        out.last_udp_gc_ns = 0;
         out.flow_ctrl = &flow_ctrl_mod.default_state;
         out.shared_net_view = null;
         out.shared_flow_view = null;
@@ -2003,19 +2006,29 @@ pub const Engine = struct {
         self.arp_cache.gc(now_ns);
 
         // UDP Session GC (Incremental scan)
+        // P0-PERF 2026-08-01: 原实现对每个待扫描槽位执行 `% max_sessions`
+        // 运行时整数除法（64 次/调用，KVM 下 idiv ~30-90 cycles），且每次
+        // advance 都扫描一轮——busy 状态下 advance 高频触发时该循环实测占
+        // zlstackd 全部 CPU 的 ~20%（perf 定位）。修复：1) 用分支包装替换
+        // 除法；2) 扫描节流到 100ms 一次（UDP 空闲超时默认 30s，512 槽
+        // 全量扫描 0.8s，远低于超时精度要求）。
         const udp_idle_timeout = self.cfg.tables.udp_idle_timeout_ns;
-        var gc_count: usize = 0;
         const max_sessions = self.sessions.udp.hot.len;
-        while (gc_count < 64) : (gc_count += 1) {
-            const idx = self.gc_udp_index;
-            self.gc_udp_index = @intCast((@as(usize, self.gc_udp_index) + 1) % max_sessions);
+        if (max_sessions > 0 and now_ns >= self.last_udp_gc_ns + 100 * 1_000_000) {
+            self.last_udp_gc_ns = now_ns;
+            var gc_count: usize = 0;
+            while (gc_count < 64) : (gc_count += 1) {
+                const idx = self.gc_udp_index;
+                const next_idx = self.gc_udp_index + 1;
+                self.gc_udp_index = if (next_idx >= max_sessions) 0 else next_idx;
 
-            const session = &self.sessions.udp.hot[idx];
-            if (session.in_use) {
-                if (now_ns > session.last_rx_ns + udp_idle_timeout) {
-                    const conn = ConnHandle{ .slot = @intCast(idx + self.sessions.udpSlotBase() + 1), .generation = session.conn_generation };
-                    self.rx.udp_rx_flow_cache.invalidate(conn);
-                    self.sessions.closeUdp(idx);
+                const session = &self.sessions.udp.hot[idx];
+                if (session.in_use) {
+                    if (now_ns > session.last_rx_ns + udp_idle_timeout) {
+                        const conn = ConnHandle{ .slot = @intCast(idx + self.sessions.udpSlotBase() + 1), .generation = session.conn_generation };
+                        self.rx.udp_rx_flow_cache.invalidate(conn);
+                        self.sessions.closeUdp(idx);
+                    }
                 }
             }
         }

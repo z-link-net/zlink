@@ -59,20 +59,35 @@ pub const TimerWheel = struct {
     pub fn add(self: *TimerWheel, node: *TimerNode) void {
         const expires = node.expires;
         if (expires <= self.current_tick) {
-            // 已过期，直接挂入当前槽（稍后执行）
-            self.insertNode(node, 0, self.current_tick & WHEEL_MASK);
+            // 已过期：必须挂入"下一个"槽位而非当前槽——当前槽在本 tick 已触发，
+            // 若挂入当前槽要等 256 tick 后才会再次触发（busy loop + 延迟 255ms）。
+            self.insertNode(node, 0, (self.current_tick + 1) & WHEEL_MASK);
             return;
         }
 
+        // P0-FIX 2026-08-01: 分层时间轮槽位计算修正（perf 实证：deadline 滞后
+        // ~250ms、advance 每轮忙循环、35% CPU）。
+        // 1) L1/L2/L3 槽位用 (expires>>shift)-1：原实现放进"到期所在窗口"的槽位，
+        //    但级联发生在该窗口*末尾*（index0==MASK 时 cascade(slot)），定时器
+        //    在到期后才被降级 → heap top 恒为过期 deadline → advance 忙循环。
+        //    减一后定时器进入"前一个窗口"，级联在到期前发生，按时触发。
+        // 2) L0 槽位已越过（slot <= current&mask，含级联刚降级下来的场景）时
+        //    挂入下一槽：提前触发后由 pollBatch 的 early-fire 保护重新入队，
+        //    deadline 仍在未来 → 不会忙循环，且在到期时刻精确触发。
         const diff = expires - self.current_tick;
         if (diff < WHEEL_SIZE) {
-            self.insertNode(node, 0, expires & WHEEL_MASK);
+            const slot = expires & WHEEL_MASK;
+            if (slot <= (self.current_tick & WHEEL_MASK)) {
+                self.insertNode(node, 0, (self.current_tick + 1) & WHEEL_MASK);
+            } else {
+                self.insertNode(node, 0, slot);
+            }
         } else if (diff < (1 << (WHEEL_BITS * 2))) {
-            self.insertNode(node, 1, (expires >> WHEEL_BITS) & WHEEL_MASK);
+            self.insertNode(node, 1, ((expires >> WHEEL_BITS) - 1) & WHEEL_MASK);
         } else if (diff < (1 << (WHEEL_BITS * 3))) {
-            self.insertNode(node, 2, (expires >> (WHEEL_BITS * 2)) & WHEEL_MASK);
+            self.insertNode(node, 2, ((expires >> (WHEEL_BITS * 2)) - 1) & WHEEL_MASK);
         } else {
-            self.insertNode(node, 3, (expires >> (WHEEL_BITS * 3)) & WHEEL_MASK);
+            self.insertNode(node, 3, ((expires >> (WHEEL_BITS * 3)) - 1) & WHEEL_MASK);
         }
     }
 

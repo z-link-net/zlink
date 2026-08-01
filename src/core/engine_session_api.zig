@@ -148,8 +148,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
     switch (raw_event) {
         .tcp_retransmit => |pcb_id| {
             if (self.sessions.getByPcb(pcb_id)) |session| {
-                // 诊断日志：记录 TCP 重传超时的详细信息
-                std.log.warn("handleRawTimerEvent: tcp_retransmit pcb_id={} tcp_state={} retrans_count={} max_retrans={}", .{ pcb_id, session.tcp_state, self.sessions.getTcpCtrl(session).retrans_count, self.cfg.tcp.max_retrans });
+                // P0-LOG-FIX 2026-08-01: 仅在确实存在重传数据时记录日志。
+                // 旧版在定时器空转触发（rtx_list 已空、数据已被 ACK）时也写 warn，
+                // 每条都是同步 stderr write syscall —— 压测期间 14 万+ 条日志、
+                // 数 MB 写入，白耗 CPU 并撑爆 /tmp/zlstackd.log。
                 if (session.tcp_state == .syn_sent) {
                     std.log.err("handleRawTimerEvent: SYN_SENT timeout, pushing .err event for pcb_id={}", .{pcb_id});
                     try pushEvent(self, .{
@@ -174,6 +176,8 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         closeTimedOutTcpSession(self, session);
                         return;
                     }
+                    // rtx_list 已空（数据已被 ACK）时定时器空转：不重传、不重调度、不写日志。
+                    if (tcp_ctrl.rtx_list == null) return;
                     if (tcp_rtx.handleRtoTimeout(tcp_ctrl, self.getPool())) |rtx_pkt| {
                         // 发生超时丢包，通知拥塞控制
                         notifyLoss(self.cc, .timeout);

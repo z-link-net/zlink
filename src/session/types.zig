@@ -272,6 +272,11 @@ pub const Stats = struct {
     send_finalize_enqueue_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     send_finalize_timer_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     send_push_event_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    // === send 耗时分布 (P0-DIST 2026-08-02) ===
+    send_qt_fast: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_qt_med: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_qt_slow: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
 /// TCP连接状态

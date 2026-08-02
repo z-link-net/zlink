@@ -569,7 +569,32 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .tx_ol_flags = 0,
             .dst_mac = tcp_ctrl.dst_mac,
         }, conn, data[0..chunk_size]);
-        _ = self.stats.send_queue_tx_ns.fetchAdd(self.perfNowNs() - t2, .monotonic);
+        const t_queue_end = self.perfNowNs();
+        _ = self.stats.send_queue_tx_ns.fetchAdd(t_queue_end - t2, .monotonic);
+        // P0-DIST 2026-08-02: send 耗时三档分布（<10us / 10-100us / >100us）。
+        const qt_dur = t_queue_end - t2;
+        if (qt_dur < 10_000) {
+            _ = self.stats.send_qt_fast.fetchAdd(1, .monotonic);
+        } else if (qt_dur < 100_000) {
+            _ = self.stats.send_qt_med.fetchAdd(1, .monotonic);
+        } else {
+            _ = self.stats.send_qt_slow.fetchAdd(1, .monotonic);
+        }
+        // P0-SLOWTRACE 2026-08-02: 捕获单次 send > 200us 的异常实例，
+        // 记录 queueTxFrame 内部子阶段分解（alloc/build/finalize）。
+        if (t_queue_end - t2 > 200_000) {
+            const sl = self.stats.send_session_lookup_ns.load(.monotonic);
+            const cw = self.stats.send_cwnd_ns.load(.monotonic);
+            const ap = self.stats.send_alloc_packet_ns.load(.monotonic);
+            const bf = self.stats.send_build_frame_ns.load(.monotonic);
+            const tp = self.stats.send_tx_push_ns.load(.monotonic);
+            const ft = self.stats.send_finalize_timer_ns.load(.monotonic);
+            _ = sl; _ = cw; _ = ap; _ = bf; _ = tp; _ = ft;
+            std.log.warn("ENGINE_SEND_SLOW: conn_slot={d} gen={d} len={d} cwnd={d} inflight={d} snd_wnd={d} | queue_tx={d}us", .{
+                conn.slot, conn.generation, data.len, self.cc.cwnd(self.cc.ctx), tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una, tcp_ctrl.snd_wnd,
+                (t_queue_end - t2) / 1000,
+            });
+        }
         return chunk_size;
     } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
         const payload_len: u16 = @intCast(data.len);
@@ -1108,7 +1133,17 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
                     const t3 = self.perfNowNs();
                     const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
                     _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
-                    _ = self.stats.send_finalize_timer_ns.fetchAdd(self.perfNowNs() - t3, .monotonic);
+                    const t3_end = self.perfNowNs();
+                    _ = self.stats.send_finalize_timer_ns.fetchAdd(t3_end - t3, .monotonic);
+                    // P0-SLOWTRACE 2026-08-02: 单次 timer.schedule > 100us 记录。
+                    // ENGINE_SEND_SLOW 显示 queue_tx=230-589us，需确认 timer.schedule
+                    // 是否为每次发送的固定 200-500us 开销。
+                    if (t3_end - t3 > 100_000) {
+                        std.log.warn("TIMER_SCHEDULE_SLOW: conn_slot={d} gen={d} rto_ms={d} schedule={d}us active={d} heap={d}", .{
+                            conn_handle.slot, conn_handle.generation, rto / 1_000_000, (t3_end - t3) / 1000,
+                            self.timer.activeCount(), self.timer.heapLen(),
+                        });
+                    }
                 }
             } else {
                 _ = self.stats.send_finalize_lookup_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);

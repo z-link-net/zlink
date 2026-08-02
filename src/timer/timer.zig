@@ -70,15 +70,6 @@ pub const Timer = struct {
     /// identity hash 在 churn 模式因 backward-shift 长链更慢（231us/put）。
     /// 直接数组 (timer_id & mask 索引 + generation 校验) 仅 11ns/put。
     /// TimerId 单调递增，容量 4096=2^12，generation = id>>12 区分重用。
-    pub const TimerIdHashCtx = struct {
-        pub fn hash(_: TimerIdHashCtx, key: TimerId) u64 {
-            return key;
-        }
-        pub fn eql(_: TimerIdHashCtx, a: TimerId, b: TimerId) bool {
-            return a == b;
-        }
-    };
-
     /// 内存分配器
     allocator: std.mem.Allocator,
     /// 定时器条目数组
@@ -87,12 +78,19 @@ pub const Timer = struct {
     capacity: u32,
     /// 触发队列掩码 (= capacity - 1)
     fired_mask: u32,
+    /// 槽位掩码 = capacity - 1
+    slot_mask: u32,
+    /// 生成移位 = log2(capacity)，用于 id >> shift 计算 generation
+    gen_shift: u5,
     /// 下一个定时器ID
     next_id: TimerId,
     /// 空闲条目链表头
     free_head: ?u32,
-    /// 快速取消索引 (TimerId -> entry_idx)
-    id_to_idx: std.HashMapUnmanaged(TimerId, u32, TimerIdHashCtx, 80),
+    /// P0-OPT 2026-08-02: 直接数组替代 hash map (O(1) 无探测)。
+    /// id_to_slot[slot] = entry_idx, 0xFFFFFFFF = 空
+    /// id_gen[slot] = id >> gen_shift (generation 防 wrap 重用)
+    id_to_slot: []u32,
+    id_gen: []u32,
     /// 分层时间轮（高频协议事件）
     wheel: wheel_mod.TimerWheel,
     /// 每个 entry 对应的 wheel node
@@ -120,13 +118,6 @@ pub const Timer = struct {
     /// P0-STAT 2026-08-02: 校准统计——确认 RTO timer 是否"创建-取消"成对，
     /// 还是"创建后从不取消直到自然到期"。若 cancel==0 说明 timer 无法复用。
     diag_cancel_total: u64 = 0,
-    /// P0-STAT 2026-08-02: schedule 内部分段耗时 (ns)，确认 rtx_timer 94% 到底在
-    /// findFreeEntry / heap push / wheel.add 哪一段。
-    diag_sched_findfree_ns: u64 = 0,
-    diag_sched_put_ns: u64 = 0,
-    diag_sched_heap_ns: u64 = 0,
-    diag_sched_wheel_ns: u64 = 0,
-    diag_sched_detail_enabled: bool = false,
     active_count: u32,
 
     const WheelCtx = struct {
@@ -156,12 +147,15 @@ pub const Timer = struct {
         const wheel_fired = allocator.alloc(u32, capacity) catch return core.Error.NoMem;
         errdefer allocator.free(wheel_fired);
 
-        var id_to_idx = std.HashMapUnmanaged(TimerId, u32, TimerIdHashCtx, 80){};
-        id_to_idx.ensureTotalCapacity(allocator, capacity) catch {
-            id_to_idx.deinit(allocator);
-            return core.Error.NoMem;
-        };
-        errdefer id_to_idx.deinit(allocator);
+        // P0-OPT 2026-08-02: 直接数组替代 hash map。
+        // id_to_slot 存 entry_idx，id_gen 存 id>>LOG2(capacity) 防重用。
+        const id_to_slot = allocator.alloc(u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(id_to_slot);
+        @memset(id_to_slot, 0xFFFFFFFF);
+
+        const id_gen = allocator.alloc(u32, capacity) catch return core.Error.NoMem;
+        errdefer allocator.free(id_gen);
+        @memset(id_gen, 0xFFFFFFFF);
 
         for (entries, 0..) |*entry, i| {
             entry.active = false;
@@ -177,9 +171,12 @@ pub const Timer = struct {
             .entries = entries,
             .capacity = capacity,
             .fired_mask = capacity - 1,
+            .slot_mask = capacity - 1,
+            .gen_shift = @as(u5, @intCast(@ctz(capacity))),
             .next_id = 0,
             .free_head = 0,
-            .id_to_idx = id_to_idx,
+            .id_to_slot = id_to_slot,
+            .id_gen = id_gen,
             .wheel = wheel_mod.TimerWheel.init(0),
             .wheel_nodes = wheel_nodes,
             .wheel_ctx = wheel_ctx,
@@ -197,7 +194,8 @@ pub const Timer = struct {
     /// Deinitialize timer
     pub fn deinit(self: *Timer) void {
         self.deadline_heap.deinit(self.allocator);
-        self.id_to_idx.deinit(self.allocator);
+        self.allocator.free(self.id_gen);
+        self.allocator.free(self.id_to_slot);
         self.allocator.free(self.wheel_fired);
         self.allocator.free(self.wheel_ctx);
         self.allocator.free(self.wheel_nodes);
@@ -210,12 +208,6 @@ pub const Timer = struct {
     /// 参数 ev: 事件类型
     /// 返回: 定时器ID
     pub fn schedule(self: *Timer, deadline_ns: u64, ev: Event) core.Error!TimerId {
-        var t_sched0: u64 = 0;
-        if (self.diag_sched_detail_enabled) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-            t_sched0 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-        }
         self.diag_sched_total +%= 1;
         switch (ev) {
             .tcp_retransmit => self.diag_sched_retransmit +%= 1,
@@ -228,12 +220,6 @@ pub const Timer = struct {
         const entry_idx = self.findFreeEntry() orelse return core.Error.NoMem;
         const entry = &self.entries[entry_idx];
 
-        if (self.diag_sched_detail_enabled) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-            self.diag_sched_findfree_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
-        }
-
         const timer_id = self.next_id;
         self.next_id +|= 1;
 
@@ -241,24 +227,17 @@ pub const Timer = struct {
         entry.deadline_ns = deadline_ns;
         entry.event = ev;
         entry.active = true;
-        self.id_to_idx.putAssumeCapacity(timer_id, entry_idx);
-        if (self.diag_sched_detail_enabled) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-            self.diag_sched_put_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
-        }
+        const slot = timer_id & self.slot_mask;
+        self.id_to_slot[slot] = entry_idx;
+        self.id_gen[slot] = timer_id >> self.gen_shift;
         self.pushDeadline(.{ .deadline_ns = deadline_ns, .id = timer_id }) catch {
-            _ = self.id_to_idx.remove(timer_id);
+            const slot2 = timer_id & self.slot_mask;
+            self.id_to_slot[slot2] = 0xFFFFFFFF;
+            self.id_gen[slot2] = 0xFFFFFFFF;
             entry.active = false;
             self.releaseEntry(entry_idx);
             return core.Error.NoMem;
         };
-
-        if (self.diag_sched_detail_enabled) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-            self.diag_sched_heap_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
-        }
 
         self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
         const node = &self.wheel_nodes[entry_idx];
@@ -274,13 +253,27 @@ pub const Timer = struct {
         }
         self.active_count += 1;
 
-        if (self.diag_sched_detail_enabled) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-            self.diag_sched_wheel_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
-        }
-
         return timer_id;
+    }
+
+    /// 通过 TimerId 查找 entry_idx；返回 null 表示未找到或 generation 不匹配。
+    inline fn idToIdx(self: *const Timer, id: TimerId) ?u32 {
+        if (id == 0) return null;
+        const slot = id & self.slot_mask;
+        const entry_idx = self.id_to_slot[slot];
+        if (entry_idx != 0xFFFFFFFF and self.id_gen[slot] == (id >> self.gen_shift)) {
+            return entry_idx;
+        }
+        return null;
+    }
+
+    /// 清除 TimerId 对应的数组槽位（用于取消/到期释放）。
+    inline fn clearId(self: *Timer, id: TimerId) void {
+        const slot = id & self.slot_mask;
+        if (self.id_to_slot[slot] != 0xFFFFFFFF and self.id_gen[slot] == (id >> self.gen_shift)) {
+            self.id_to_slot[slot] = 0xFFFFFFFF;
+            self.id_gen[slot] = 0xFFFFFFFF;
+        }
     }
 
     /// 取消定时器
@@ -288,13 +281,16 @@ pub const Timer = struct {
     /// 参数 id: 定时器ID
     pub fn cancel(self: *Timer, id: TimerId) void {
         self.diag_cancel_total +%= 1;
-        if (self.id_to_idx.get(id)) |idx| {
+        const slot = id & self.slot_mask;
+        if (self.id_gen[slot] == (id >> self.gen_shift)) {
+            const idx = self.id_to_slot[slot];
             const entry = &self.entries[idx];
             if (entry.active and entry.id == id) {
                 const deadline_ns = entry.deadline_ns;
                 entry.active = false;
                 self.active_count -= 1;
-                _ = self.id_to_idx.remove(id);
+                self.id_to_slot[slot] = 0xFFFFFFFF;
+                self.id_gen[slot] = 0xFFFFFFFF;
                 self.releaseEntry(idx);
                 self.wheel.remove(&self.wheel_nodes[idx]);
                 if (self.wheel_next_deadline != null and deadline_ns == self.wheel_next_deadline.?) {
@@ -373,7 +369,7 @@ pub const Timer = struct {
             }
             entry.active = false;
             self.active_count -= 1;
-            _ = self.id_to_idx.remove(entry.id);
+            self.clearId(entry.id);
             self.releaseEntry(idx);
         }
         if (need_recompute_wheel_deadline) self.wheel_next_deadline_dirty = true;
@@ -406,6 +402,10 @@ pub const Timer = struct {
         return self.deadline_heap.items.len;
     }
 
+    pub fn heapCap(self: *const Timer) usize {
+        return self.deadline_heap.capacity;
+    }
+
     pub fn diagCounters(self: *const Timer) [9]u64 {
         return .{
             self.diag_sched_total,      self.diag_sched_retransmit, self.diag_sched_close_timeout,
@@ -425,8 +425,12 @@ pub const Timer = struct {
         };
     }
 
-    pub fn diagSchedPhaseNs(self: *const Timer) [4]u64 {
-        return .{ self.diag_sched_findfree_ns, self.diag_sched_put_ns, self.diag_sched_heap_ns, self.diag_sched_wheel_ns };
+    /// P0-DIAG 2026-08-02: 直接数组状态（count/capacity）。
+    pub fn diagMapState(self: *const Timer) [4]u64 {
+        return .{
+            self.active_count, self.capacity,
+            self.diag_sched_total, self.diag_sched_retransmit,
+        };
     }
 
     pub fn diagEarlyRequeue(self: *const Timer) u64 {
@@ -439,7 +443,7 @@ pub const Timer = struct {
         if (self.deadline_heap.items.len > 0) {
             top_deadline = self.deadline_heap.items[0].deadline_ns;
             const top_id = self.deadline_heap.items[0].id;
-            if (self.id_to_idx.get(top_id)) |idx| {
+            if (self.idToIdx(top_id)) |idx| {
                 const entry = &self.entries[idx];
                 top_active = if (entry.active and entry.id == top_id and entry.deadline_ns == top_deadline) 1 else 0;
             }
@@ -459,7 +463,7 @@ pub const Timer = struct {
         var res = [_]u64{ 0, 0, 0, 0, 0 };
         if (self.deadline_heap.items.len == 0) return res;
         const top_id = self.deadline_heap.items[0].id;
-        if (self.id_to_idx.get(top_id)) |idx| {
+        if (self.idToIdx(top_id)) |idx| {
             const node = &self.wheel_nodes[idx];
             const entry = &self.entries[idx];
             res[0] = idx;
@@ -476,7 +480,7 @@ pub const Timer = struct {
     pub fn diagStuckLevel(self: *const Timer) u8 {
         if (self.deadline_heap.items.len == 0) return 0xFF;
         const top_id = self.deadline_heap.items[0].id;
-        if (self.id_to_idx.get(top_id)) |idx| {
+        if (self.idToIdx(top_id)) |idx| {
             const node = &self.wheel_nodes[idx];
             var level: usize = 0;
             while (level < 4) : (level += 1) {
@@ -506,17 +510,17 @@ pub const Timer = struct {
 
     fn enqueueWheelFired(self: *Timer, entry_idx: u32) void {
         if (self.wheel_fired_count >= self.capacity) {
-            var i: usize = 0;
-            while (i < self.wheel_fired_count) : (i += 1) {
-                const idx = self.wheel_fired[(self.wheel_fired_head + i) & self.fired_mask];
-                const entry = &self.entries[idx];
-                if (!entry.active) {
-                    const src = (self.wheel_fired_head + i + 1) & self.fired_mask;
-                    const dst = (self.wheel_fired_head + i) & self.fired_mask;
-                    self.wheel_fired[dst] = self.wheel_fired[src];
-                }
-            }
-            self.wheel_fired_count = @intCast(i);
+            // P0-FIX 2026-08-02: 原紧凑逻辑错误——遍历 i<count 并直接
+            // self.wheel_fired_count = i，把"遍历次数"当"有效计数"，且移动逻辑
+            // 只搬相邻元素，无法正确紧凑。当 fastForward 批量 fire 时
+            // wheel_fired_count 达到 capacity，此处会产生错误计数，后续
+            // tail 写入越界 → 破坏相邻内存（entries/free list）→
+            // findFreeEntry 返回垃圾索引（实测 entry_idx=116587 panic）。
+            // 正确做法：丢弃最旧的 fired 条目（被覆盖的 timer 会在下轮
+            // pollBatch 中因 entry.active=false 被跳过，不会误触发）。
+            _ = self.wheel_fired[self.wheel_fired_head];
+            self.wheel_fired_head = (self.wheel_fired_head + 1) & self.fired_mask;
+            self.wheel_fired_count -= 1;
         }
         if (self.wheel_fired_count >= self.capacity) return;
         const tail = (self.wheel_fired_head + self.wheel_fired_count) & self.fired_mask;
@@ -544,7 +548,7 @@ pub const Timer = struct {
     }
 
     fn isValidDeadlineItem(self: *const Timer, item: DeadlineHeapItem) bool {
-        if (self.id_to_idx.get(item.id)) |idx| {
+        if (self.idToIdx(item.id)) |idx| {
             const entry = &self.entries[idx];
             return entry.active and entry.id == item.id and entry.deadline_ns == item.deadline_ns;
         }
@@ -639,6 +643,13 @@ pub const Timer = struct {
     /// Find a free entry
     fn findFreeEntry(self: *Timer) ?u32 {
         if (self.free_head) |head| {
+            if (head >= self.capacity) {
+                // P0-DIAG 2026-08-02: free list 被破坏，dump 现场
+                std.log.err("FREE_LIST_CORRUPT: head={d} capacity={d} active={d} sched={d} fired_head={d} fired_count={d}", .{
+                    head, self.capacity, self.active_count, self.diag_sched_total, self.wheel_fired_head, self.wheel_fired_count,
+                });
+                std.debug.panic("free list corrupted: head={d} >= capacity={d}", .{ head, self.capacity });
+            }
             const idx = head;
             self.free_head = self.entries[idx].free_next;
             self.entries[idx].free_next = null;

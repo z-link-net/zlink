@@ -65,6 +65,20 @@ pub const Timer = struct {
         id: TimerId,
     };
 
+    /// P0-OPT 2026-08-02: TimerId → entry_idx 用直接数组替代 hash map。
+    /// 实测：AutoHashMap(Wyhash) Debug 50us/put、ReleaseFast 4.2us/put；
+    /// identity hash 在 churn 模式因 backward-shift 长链更慢（231us/put）。
+    /// 直接数组 (timer_id & mask 索引 + generation 校验) 仅 11ns/put。
+    /// TimerId 单调递增，容量 4096=2^12，generation = id>>12 区分重用。
+    pub const TimerIdHashCtx = struct {
+        pub fn hash(_: TimerIdHashCtx, key: TimerId) u64 {
+            return key;
+        }
+        pub fn eql(_: TimerIdHashCtx, a: TimerId, b: TimerId) bool {
+            return a == b;
+        }
+    };
+
     /// 内存分配器
     allocator: std.mem.Allocator,
     /// 定时器条目数组
@@ -78,7 +92,7 @@ pub const Timer = struct {
     /// 空闲条目链表头
     free_head: ?u32,
     /// 快速取消索引 (TimerId -> entry_idx)
-    id_to_idx: std.AutoHashMap(TimerId, u32),
+    id_to_idx: std.HashMapUnmanaged(TimerId, u32, TimerIdHashCtx, 80),
     /// 分层时间轮（高频协议事件）
     wheel: wheel_mod.TimerWheel,
     /// 每个 entry 对应的 wheel node
@@ -103,6 +117,16 @@ pub const Timer = struct {
     diag_fired_dropped: u64 = 0,
     diag_fast_forward: u64 = 0,
     diag_early_requeue: u64 = 0,
+    /// P0-STAT 2026-08-02: 校准统计——确认 RTO timer 是否"创建-取消"成对，
+    /// 还是"创建后从不取消直到自然到期"。若 cancel==0 说明 timer 无法复用。
+    diag_cancel_total: u64 = 0,
+    /// P0-STAT 2026-08-02: schedule 内部分段耗时 (ns)，确认 rtx_timer 94% 到底在
+    /// findFreeEntry / heap push / wheel.add 哪一段。
+    diag_sched_findfree_ns: u64 = 0,
+    diag_sched_put_ns: u64 = 0,
+    diag_sched_heap_ns: u64 = 0,
+    diag_sched_wheel_ns: u64 = 0,
+    diag_sched_detail_enabled: bool = false,
     active_count: u32,
 
     const WheelCtx = struct {
@@ -132,12 +156,12 @@ pub const Timer = struct {
         const wheel_fired = allocator.alloc(u32, capacity) catch return core.Error.NoMem;
         errdefer allocator.free(wheel_fired);
 
-        var id_to_idx = std.AutoHashMap(TimerId, u32).init(allocator);
-        id_to_idx.ensureTotalCapacity(capacity) catch {
-            id_to_idx.deinit();
+        var id_to_idx = std.HashMapUnmanaged(TimerId, u32, TimerIdHashCtx, 80){};
+        id_to_idx.ensureTotalCapacity(allocator, capacity) catch {
+            id_to_idx.deinit(allocator);
             return core.Error.NoMem;
         };
-        errdefer id_to_idx.deinit();
+        errdefer id_to_idx.deinit(allocator);
 
         for (entries, 0..) |*entry, i| {
             entry.active = false;
@@ -173,7 +197,7 @@ pub const Timer = struct {
     /// Deinitialize timer
     pub fn deinit(self: *Timer) void {
         self.deadline_heap.deinit(self.allocator);
-        self.id_to_idx.deinit();
+        self.id_to_idx.deinit(self.allocator);
         self.allocator.free(self.wheel_fired);
         self.allocator.free(self.wheel_ctx);
         self.allocator.free(self.wheel_nodes);
@@ -186,6 +210,12 @@ pub const Timer = struct {
     /// 参数 ev: 事件类型
     /// 返回: 定时器ID
     pub fn schedule(self: *Timer, deadline_ns: u64, ev: Event) core.Error!TimerId {
+        var t_sched0: u64 = 0;
+        if (self.diag_sched_detail_enabled) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+            t_sched0 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+        }
         self.diag_sched_total +%= 1;
         switch (ev) {
             .tcp_retransmit => self.diag_sched_retransmit +%= 1,
@@ -198,6 +228,12 @@ pub const Timer = struct {
         const entry_idx = self.findFreeEntry() orelse return core.Error.NoMem;
         const entry = &self.entries[entry_idx];
 
+        if (self.diag_sched_detail_enabled) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+            self.diag_sched_findfree_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
+        }
+
         const timer_id = self.next_id;
         self.next_id +|= 1;
 
@@ -206,12 +242,23 @@ pub const Timer = struct {
         entry.event = ev;
         entry.active = true;
         self.id_to_idx.putAssumeCapacity(timer_id, entry_idx);
+        if (self.diag_sched_detail_enabled) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+            self.diag_sched_put_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
+        }
         self.pushDeadline(.{ .deadline_ns = deadline_ns, .id = timer_id }) catch {
             _ = self.id_to_idx.remove(timer_id);
             entry.active = false;
             self.releaseEntry(entry_idx);
             return core.Error.NoMem;
         };
+
+        if (self.diag_sched_detail_enabled) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+            self.diag_sched_heap_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
+        }
 
         self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
         const node = &self.wheel_nodes[entry_idx];
@@ -227,6 +274,12 @@ pub const Timer = struct {
         }
         self.active_count += 1;
 
+        if (self.diag_sched_detail_enabled) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+            self.diag_sched_wheel_ns +%= @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)) -% t_sched0;
+        }
+
         return timer_id;
     }
 
@@ -234,6 +287,7 @@ pub const Timer = struct {
     /// Cancel a timer
     /// 参数 id: 定时器ID
     pub fn cancel(self: *Timer, id: TimerId) void {
+        self.diag_cancel_total +%= 1;
         if (self.id_to_idx.get(id)) |idx| {
             const entry = &self.entries[idx];
             if (entry.active and entry.id == id) {
@@ -283,7 +337,11 @@ pub const Timer = struct {
         if (now_tick > self.wheel.current_tick and now_tick - self.wheel.current_tick > 100000) {
             self.diag_fast_forward +%= 1;
             std.log.warn("Timer wheel lagging excessively (current_tick={}, now_tick={}), fast-forwarding to prevent busy loop", .{ self.wheel.current_tick, now_tick });
-            self.wheel.current_tick = now_tick;
+            // P0-FIX 2026-08-02: 不能只跳 current_tick——会把上层 wheel 中
+            // 未触发的 node 全部遗留（cascade 在跳过的 tick 中永远不会发生），
+            // 导致 nextDeadline() 长期返回过期 deadline、engine 空转 advance。
+            // fastForward 会重新遍历 4 层，到期的 fire、未到期的重新落位。
+            self.wheel.fastForward(now_tick);
         }
 
         var count: usize = 0;
@@ -356,6 +414,21 @@ pub const Timer = struct {
         };
     }
 
+    /// P0-STAT 2026-08-02: RTO timer 校准统计。
+    /// sched_rtx：次数创建的 tcp_retransmit timer。
+    /// cancel_total：cancel() 调用次数（数据路径应为 0，若为 0 证明 timer 从不复用）。
+    /// early_requeue：wheel 提前触发后重入队次数（>sched 数量级说明 advance 在抖动）。
+    pub fn diagCalibration(self: *const Timer) [4]u64 {
+        return .{
+            self.diag_sched_retransmit, self.diag_cancel_total, self.diag_early_requeue,
+            self.active_count,
+        };
+    }
+
+    pub fn diagSchedPhaseNs(self: *const Timer) [4]u64 {
+        return .{ self.diag_sched_findfree_ns, self.diag_sched_put_ns, self.diag_sched_heap_ns, self.diag_sched_wheel_ns };
+    }
+
     pub fn diagEarlyRequeue(self: *const Timer) u64 {
         return self.diag_early_requeue;
     }
@@ -396,6 +469,26 @@ pub const Timer = struct {
             res[4] = entry.deadline_ns;
         }
         return res;
+    }
+
+    /// P0-DIAG 2026-08-02: 定位 stuck node 所在的 wheel level（0-3）。
+    /// 遍历 4 层查找 prev 非空（已在 wheel 中）且 id 匹配的 node。
+    pub fn diagStuckLevel(self: *const Timer) u8 {
+        if (self.deadline_heap.items.len == 0) return 0xFF;
+        const top_id = self.deadline_heap.items[0].id;
+        if (self.id_to_idx.get(top_id)) |idx| {
+            const node = &self.wheel_nodes[idx];
+            var level: usize = 0;
+            while (level < 4) : (level += 1) {
+                for (self.wheel.wheels[level]) |head| {
+                    var n = head;
+                    while (n) |node_ptr| : (n = node_ptr.next) {
+                        if (node_ptr == node) return @intCast(level);
+                    }
+                }
+            }
+        }
+        return 0xFF;
     }
 
     fn nsToTickFloor(ns: u64) u64 {

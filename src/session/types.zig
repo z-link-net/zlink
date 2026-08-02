@@ -258,6 +258,20 @@ pub const Stats = struct {
     stage_tx_ring_push_ok: u64 = 0,     // tx_ring.push 成功
     stage_tx_ring_push_fail: u64 = 0,   // tx_ring.push 失败 (队列满)
     stage_send_wouldblock: u64 = 0,     // engine.send 返回 WouldBlock (cwnd/wnd=0)
+
+    // === TX send 子阶段耗时 (ns) — 由 engine_session_api.send 累计 ===
+    // 原子计数器，支持多线程（多个 IO worker 共享同一 engine）并发累加
+    send_session_lookup_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_cwnd_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_queue_tx_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_alloc_packet_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_build_frame_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_finalize_tx_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_tx_push_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_finalize_lookup_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_finalize_enqueue_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_finalize_timer_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    send_push_event_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
 /// TCP连接状态

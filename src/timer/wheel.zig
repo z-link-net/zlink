@@ -56,38 +56,34 @@ pub const TimerWheel = struct {
     }
 
     /// 插入定时器
-    pub fn add(self: *TimerWheel, node: *TimerNode) void {
+pub fn add(self: *TimerWheel, node: *TimerNode) void {
         const expires = node.expires;
         if (expires <= self.current_tick) {
-            // 已过期：必须挂入"下一个"槽位而非当前槽——当前槽在本 tick 已触发，
+            // 已过期：必须挂入"下一个"槽位而非当前"——当前槽在本 tick 已触发，
             // 若挂入当前槽要等 256 tick 后才会再次触发（busy loop + 延迟 255ms）。
             self.insertNode(node, 0, (self.current_tick + 1) & WHEEL_MASK);
             return;
         }
 
-        // P0-FIX 2026-08-01: 分层时间轮槽位计算修正（perf 实证：deadline 滞后
-        // ~250ms、advance 每轮忙循环、35% CPU）。
-        // 1) L1/L2/L3 槽位用 (expires>>shift)-1：原实现放进"到期所在窗口"的槽位，
-        //    但级联发生在该窗口*末尾*（index0==MASK 时 cascade(slot)），定时器
-        //    在到期后才被降级 → heap top 恒为过期 deadline → advance 忙循环。
-        //    减一后定时器进入"前一个窗口"，级联在到期前发生，按时触发。
-        // 2) L0 槽位已越过（slot <= current&mask，含级联刚降级下来的场景）时
-        //    挂入下一槽：提前触发后由 pollBatch 的 early-fire 保护重新入队，
-        //    deadline 仍在未来 → 不会忙循环，且在到期时刻精确触发。
+        // P0-FIX 2026-08-02: L0 提前命中风暴修复（见上）已消除 early_requeue=1.88M。
+        // P0-FIX 2026-08-02 (2): 去掉 L1/L2/L3 的 "-1" 槽位修正，恢复标准
+        // hierarchical timing wheel 语义。原 "-1" 是为绕过旧 L0 bug（slot<=current
+        // 误判）打的补丁，但它在 cascade 时产生回弹：
+        //   - add() 把 node 放 L1 slot (expires>>8)-1（提前一个窗口 65536 ticks）
+        //   - cascade 发生时 diff = expires - current 仍可能 >= 65536
+        //   - 重新 add() 按 diff 分层 → 把 node 弹回 L2/L3，永不降到 L0
+        //   - node 永远卡在高层（ADVANCE_STUCK level=1 slot=255 lag=60s 的根因）
+        // 标准语义：slot = expires >> shift，cascade 在窗口结束时逐层降级，
+        // 剩余时间必然落在下一层粒度内，不会回弹。
         const diff = expires - self.current_tick;
         if (diff < WHEEL_SIZE) {
-            const slot = expires & WHEEL_MASK;
-            if (slot <= (self.current_tick & WHEEL_MASK)) {
-                self.insertNode(node, 0, (self.current_tick + 1) & WHEEL_MASK);
-            } else {
-                self.insertNode(node, 0, slot);
-            }
+            self.insertNode(node, 0, expires & WHEEL_MASK);
         } else if (diff < (1 << (WHEEL_BITS * 2))) {
-            self.insertNode(node, 1, ((expires >> WHEEL_BITS) - 1) & WHEEL_MASK);
+            self.insertNode(node, 1, (expires >> WHEEL_BITS) & WHEEL_MASK);
         } else if (diff < (1 << (WHEEL_BITS * 3))) {
-            self.insertNode(node, 2, ((expires >> (WHEEL_BITS * 2)) - 1) & WHEEL_MASK);
+            self.insertNode(node, 2, (expires >> (WHEEL_BITS * 2)) & WHEEL_MASK);
         } else {
-            self.insertNode(node, 3, ((expires >> (WHEEL_BITS * 3)) - 1) & WHEEL_MASK);
+            self.insertNode(node, 3, (expires >> (WHEEL_BITS * 3)) & WHEEL_MASK);
         }
     }
 
@@ -146,8 +142,44 @@ pub const TimerWheel = struct {
         }
     }
 
+    /// P0-FIX 2026-08-02: fast-forward 兜底——重新遍历全部 4 层槽位。
+    /// 原 fast-forward（current_tick 直接跳到 now_tick）会把所有尚未触发的
+    /// node 遗留在上层 wheel：cascade 只在 index0==255 时发生，跳过的 tick
+    /// 使该槽位永远不再被 cascade → node 永远在 wheel 里（in_wheel=1），
+    /// 其 deadline 成为 heap top → nextDeadline() 长期返回过期时间 →
+    /// engine 每轮空转 advance（ADVANCE_STUCK lag=60s 的根因，P99=24s）。
+    ///
+    /// 修复：跳转前把所有层所有槽位的 node 取出：
+    /// - expires <= now_tick：视为到期，立即触发回调（fire）
+    /// - expires > now_tick：重新 add（基于新的 current_tick 正确落位）
+    pub fn fastForward(self: *TimerWheel, now_tick: u64) void {
+        if (now_tick <= self.current_tick) return;
+        self.current_tick = now_tick;
+        for (0..4) |level| {
+            for (0..WHEEL_SIZE) |slot| {
+                var node = self.wheels[level][slot];
+                self.wheels[level][slot] = null;
+                while (node) |n| {
+                    const next = n.next;
+                    n.next = null;
+                    n.prev = null;
+                    if (n.expires <= now_tick) {
+                        n.action(n.ctx);
+                    } else {
+                        self.add(n);
+                    }
+                    node = next;
+                }
+            }
+        }
+    }
+
     /// 级联降级：将上层（Level 1/2/3）某槽位的所有定时器重新插入到下层
     /// 当 Level 0 转完一圈（index == WHEEL_MASK）时递归触发
+    /// P0-FIX 2026-08-02: cascade 时逐层下降（level → level-1），而不是重新
+    /// add()。标准语义下，cascade 发生时 node 的剩余时间必然落在 level-1 的
+    /// 粒度内（L1 槽覆盖 256 ticks → 降到 L0；L2 槽覆盖 65536 → 降到 L1）。
+    /// 原实现调 add() 按 diff 重新分层，配合 "-1" 槽位修正会引发回弹（见 add）。
     fn cascade(self: *TimerWheel, level: usize, index: u64) void {
         var node = self.wheels[level][index];
         self.wheels[level][index] = null;
@@ -159,8 +191,15 @@ pub const TimerWheel = struct {
         while (node) |n| {
             const next = n.next;
             n.next = null;
-            // 重新插入
-            self.add(n);
+            if (level > 0) {
+                // 降级到 level-1：用 expires 的低 (level*8) 位计算该层槽位
+                const shift: u6 = @intCast((level - 1) * WHEEL_BITS);
+                const slot = (n.expires >> shift) & WHEEL_MASK;
+                self.insertNode(n, level - 1, slot);
+            } else {
+                // L0 直接触发
+                n.action(n.ctx);
+            }
             node = next;
         }
 

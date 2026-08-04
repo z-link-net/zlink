@@ -74,6 +74,10 @@ pub const TcpSession = struct {
         peer_mac: [6]u8 = [_]u8{0} ** 6,
         /// 收到该 SYN 的 AF_XDP queue id，用于 accept 时设置 session.rx_queue_id
         rx_queue_id: u16 = 0,
+        /// P0-FIX 2026-08-04: 已预建 session 的 conn handle（SYN Cookie 纯 ACK 路径）。
+        /// accept() 检测到非 invalid 时复用该 conn，避免新建 conn 导致预建 session 与
+        /// app 映射分裂（数据交付到预建 conn 报 no_app，请求丢失超时）。
+        conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
     };
     /// 最大等待接受连接数 (单连接维度的backlog槽位数, 1即足够 - 每个连接同时只接受一个)
     pub const MAX_PENDING_ACCEPTS: u16 = 128;

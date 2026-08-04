@@ -324,10 +324,16 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const listener_ctrl = self.sessions.getTcpCtrl(session);
     const pending = listener_ctrl.popPendingAccept() orelse return types.Error.NotFound;
-    const conn = switch (session.addr_family) {
-        .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
-        .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
-    };
+    // P0-FIX 2026-08-04: 复用预建 session（SYN Cookie 纯 ACK 路径已在 ACK 时
+    // createAcceptedTcpHandle）。若 accept 时新建 conn，预建 session 的 conn_id
+    // 与 app 映射的 conn_id 分裂，数据交付 no_app、请求丢失。
+    const conn = if (pending.conn_id.slot != 0)
+        pending.conn_id
+    else
+        switch (session.addr_family) {
+            .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
+            .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
+        };
 
     const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     finalizeAcceptedConn(self, accepted, pending, session.addr_family);

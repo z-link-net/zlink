@@ -177,6 +177,7 @@ pub fn generateSynAckFast(
     const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
     const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
+    std.log.warn("COOKIE_GEN: isn={x} src={x}:{} dst={x}:{} slot={} now_ns={}", .{ isn, src_ip, src_port, dst_ip, dst_port, slot, ctx.last_now_ns });
 
     const syn_ack = ctx.pool.allocFast(54) catch return null;
     syn_ack.data_off = packet_headroom - 54;
@@ -909,7 +910,7 @@ fn processMatchedSession(
     // RST 处理：立即清理会话所有资源，释放重传队列和乱序队列中的缓冲区。
     // 不清理会导致 rtx_list 中的 PacketBuf 永久泄漏（slab live 计数持续增长）。
     if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
-        if (debug_mode) std.log.info("[TCP_CLOSE] path=rst_received conn_slot={} tcp_state={any} flags=0x{x}", .{ conn.slot, session.tcp_state, tcp.flags });
+        if (debug_mode) std.log.info("[TCP_CLOSE] path=rst_received conn_slot={} tcp_state={any} flags=0x{x}\n", .{ conn.slot, session.tcp_state, tcp.flags });
         session_api.releaseSessionTcpBuffers(self, session);
         session_api.clearPartialRxSlot(self, conn.slot);
         self.rx.tcp_rx_flow_cache.invalidate(conn);
@@ -1102,7 +1103,7 @@ fn processMatchedSession(
     if (prev_state == .last_ack and has_ack and (tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
         const transition = handleFinWaitAck(session, tcp);
         if (transition.notify_closed) {
-            if (debug_mode) std.log.info("[TCP_CLOSE] path=last_ack_ack conn_slot={} prev_state={any} new_state={any} flags=0x{x}", .{ conn.slot, prev_state, session.tcp_state, tcp.flags });
+            if (debug_mode) std.log.info("[TCP_CLOSE] path=last_ack_ack conn_slot={} prev_state={any} new_state={any} flags=0x{x}\n", .{ conn.slot, prev_state, session.tcp_state, tcp.flags });
             session_api.releaseSessionTcpBuffers(self, session);
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
@@ -1608,6 +1609,10 @@ pub fn handleTcpRx(
                     verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns)
                 else
                     @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
+                std.log.warn("COOKIE_VERIFY: ok={} ack_num={} src={x}:{} dst={x}:{} slot_sec={} accept_slots={} last_now_ns={} shard={}", .{
+                    syn_cookie_ok, tcp.ack_num, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port,
+                    self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns, self.shard_idx,
+                });
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
@@ -1693,6 +1698,25 @@ pub fn handleTcpRx(
                                 .readable_bytes = outcome.delivered,
                             });
                         }
+                        // P0-FIX 2026-08-04: payload 分支（GET 与 ACK 同批）也入队 pending accept。
+                        // 原实现不排队 → app accept() NotFound → conn_apps 未建立 → 后续交付 no_app、
+                        // 数据滞留（accept_ready 不再发）→ 单连接 keep-alive 停滞。
+                        // conn_id 复用（accept() 检测 pending.conn_id）保证映射一致。
+                        if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
+                            .local_ip = dst_ip,
+                            .local_ip6 = dst_ip6 orelse [_]u8{0} ** 16,
+                            .remote_ip = src_ip,
+                            .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
+                            .remote_port = tcp.hdr.src_port,
+                            .rcv_nxt = tcp.seq_num,
+                            .snd_nxt = tcp.ack_num,
+                            .peer_mac = peer_mac,
+                            .rx_queue_id = self.current_rx_queue_id,
+                            .conn_id = conn,
+                        }, l3_proto)) {
+                            self.pool.free(buf);
+                            return;
+                        }
                     } else {
                         self.pool.free(buf);
                     }
@@ -1700,21 +1724,64 @@ pub fn handleTcpRx(
                 }
 
                 // Pure ACK (3-way handshake completion) - existing path: enqueue pending accept
-                if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
-                    .local_ip = dst_ip,
-                    .local_ip6 = dst_ip6 orelse [_]u8{0} ** 16,
-                    .remote_ip = src_ip,
-                    .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
-                    .remote_port = tcp.hdr.src_port,
-                    .rcv_nxt = tcp.seq_num,
-                    // SYN Cookie 验证成功后保存发送序列号
-                    // tcp.ack_num = ISN + 1（客户端确认的序列号）
-                    .snd_nxt = tcp.ack_num,
-                    .peer_mac = peer_mac,
-                    .rx_queue_id = self.current_rx_queue_id,
-                }, l3_proto)) {
-                    self.pool.free(buf);
-                    return;
+                // P0-FIX 2026-08-04: 纯 ACK 也立即创建 session（不再等待 app accept_conn）。
+                // 原实现只 queuePendingAcceptAndNotify，session 要等 accept_conn IPC 才创建；
+                // 若 GET 在 app accept 前独立到达（非同一 RX batch），matched_conn=null
+                // 再次走 cookie 验证失败被丢弃 → 连接建立后 HTTP 请求永久超时。
+                // 现在：ACK 时即建 session（established），GET 到达可正常匹配；
+                // pending accept 流程保留，accept_conn 可正常取出。
+                {
+                    const listener_ctrl = self.sessions.getTcpCtrl(listener_session_found);
+                    _ = listener_ctrl.removePendingAccept(
+                        family,
+                        dst_ip,
+                        src_ip,
+                        src_ip6 orelse [_]u8{0} ** 16,
+                        tcp.hdr.src_port,
+                    );
+                    const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch {
+                        self.pool.free(buf);
+                        return;
+                    };
+                    if (self.sessions.getByConnHandle(conn)) |accepted_session| {
+                        const tcp_ctrl = self.sessions.getTcpCtrl(accepted_session);
+                        accepted_session.last_rx_ns = self.last_now_ns;
+                        tcp_ctrl.rcv_nxt = tcp.seq_num;
+                        tcp_ctrl.snd_nxt = tcp.ack_num;
+                        tcp_ctrl.snd_una = tcp.ack_num;
+                        tcp_ctrl.dst_mac = peer_mac;
+                        accepted_session.key.remote_ip = src_ip;
+                        accepted_session.key.remote_port = tcp.hdr.src_port;
+                        self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
+                        accepted_session.state = .established;
+                        accepted_session.tcp_state = .established;
+                        self.sessions.promotePendingTcpConnTuple(accepted_session);
+                        updateFastPathMask(accepted_session, tcp_ctrl);
+                        buildAckTemplate(self, accepted_session, l3_proto);
+                        try session_api.pushEvent(self, .{
+                            .typ = .connected,
+                            .conn = conn,
+                            .listener = listener_session_found.listenerHandle(),
+                            .l3_proto = l3_proto,
+                            .l4_proto = .tcp,
+                            .readable_bytes = 0,
+                        });
+                    }
+                    if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
+                        .local_ip = dst_ip,
+                        .local_ip6 = dst_ip6 orelse [_]u8{0} ** 16,
+                        .remote_ip = src_ip,
+                        .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
+                        .remote_port = tcp.hdr.src_port,
+                        .rcv_nxt = tcp.seq_num,
+                        .snd_nxt = tcp.ack_num,
+                        .peer_mac = peer_mac,
+                        .rx_queue_id = self.current_rx_queue_id,
+                        .conn_id = conn,
+                    }, l3_proto)) {
+                        self.pool.free(buf);
+                        return;
+                    }
                 }
 
                 self.pool.free(buf);

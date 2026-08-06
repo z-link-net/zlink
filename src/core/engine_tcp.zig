@@ -179,7 +179,16 @@ pub fn generateSynAckFast(
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
     std.log.warn("COOKIE_GEN: isn={x} src={x}:{} dst={x}:{} slot={} now_ns={}", .{ isn, src_ip, src_port, dst_ip, dst_port, slot, ctx.last_now_ns });
 
-    const syn_ack = ctx.pool.allocFast(60) catch return null;
+    const syn_ack = ctx.pool.allocFast(60) catch |err| {
+        std.log.warn("SYNACK_ALLOC_FAIL: err={any} headroom={} slab256={} slab512={} slab2048={}", .{
+            err,
+            packet_headroom,
+            ctx.pool.slab_256.available(),
+            ctx.pool.slab_512.available(),
+            ctx.pool.slab_2048.available(),
+        });
+        return null;
+    };
     syn_ack.data_off = packet_headroom - 60;
     syn_ack.data_len = 60;
     syn_ack.next = null;

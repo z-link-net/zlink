@@ -179,9 +179,9 @@ pub fn generateSynAckFast(
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
     std.log.warn("COOKIE_GEN: isn={x} src={x}:{} dst={x}:{} slot={} now_ns={}", .{ isn, src_ip, src_port, dst_ip, dst_port, slot, ctx.last_now_ns });
 
-    const syn_ack = ctx.pool.allocFast(54) catch return null;
-    syn_ack.data_off = packet_headroom - 54;
-    syn_ack.data_len = 54;
+    const syn_ack = ctx.pool.allocFast(60) catch return null;
+    syn_ack.data_off = packet_headroom - 60;
+    syn_ack.data_len = 60;
     syn_ack.next = null;
     syn_ack.seq = 0;
     syn_ack.tx_time_ns = 0;
@@ -221,8 +221,9 @@ pub fn generateSynAckFast(
         std.mem.writeInt(u16, hdr[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
     }
 
-    const frame = syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + 54];
-    @memcpy(frame, &hdr);
+    const frame = syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + 60];
+    @memcpy(frame[0..54], &hdr);
+    @memset(frame[54..60], 0);
 
     return syn_ack;
 }
@@ -1610,7 +1611,7 @@ pub fn handleTcpRx(
                 else
                     @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
                 std.log.warn("COOKIE_VERIFY: ok={} ack_num={} src={x}:{} dst={x}:{} slot_sec={} accept_slots={} last_now_ns={} shard={}", .{
-                    syn_cookie_ok, tcp.ack_num, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port,
+                    syn_cookie_ok,                        tcp.ack_num,                            src_ip,           tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port,
                     self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns, self.shard_idx,
                 });
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
@@ -1677,31 +1678,10 @@ pub fn handleTcpRx(
                         };
                         if (outcome.free_buf) self.pool.free(buf);
 
-                        // Push .connected to create zlstack session
-                        try session_api.pushEvent(self, .{
-                            .typ = .connected,
-                            .conn = conn,
-                            .listener = listener_session_found.listenerHandle(),
-                            .l3_proto = l3_proto,
-                            .l4_proto = .tcp,
-                            .readable_bytes = 0,
-                        });
-
-                        // Push .recv_ready if data was delivered
-                        if (outcome.event_type == .recv_ready and outcome.delivered > 0) {
-                            try session_api.pushEvent(self, .{
-                                .typ = .recv_ready,
-                                .conn = conn,
-                                .listener = null,
-                                .l3_proto = l3_proto,
-                                .l4_proto = .tcp,
-                                .readable_bytes = outcome.delivered,
-                            });
-                        }
-                        // P0-FIX 2026-08-04: payload 分支（GET 与 ACK 同批）也入队 pending accept。
-                        // 原实现不排队 → app accept() NotFound → conn_apps 未建立 → 后续交付 no_app、
-                        // 数据滞留（accept_ready 不再发）→ 单连接 keep-alive 停滞。
-                        // conn_id 复用（accept() 检测 pending.conn_id）保证映射一致。
+                        // P0-FIX 2026-08-05: 仅发出单一 accept_ready 事件，移除重复的 .connected
+                        // 推送。三次握手已在 SYN Cookie ACK 时完成，session 已 established。
+                        // .accept_ready 触发 app 通过 accept_conn IPC 获取 conn_id，
+                        // 避免 app 同时收到 .connected + .accept_ready 导致重复处理（accepts=24 虚高）。
                         if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
                             .local_ip = dst_ip,
                             .local_ip6 = dst_ip6 orelse [_]u8{0} ** 16,
@@ -1758,15 +1738,8 @@ pub fn handleTcpRx(
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
                         buildAckTemplate(self, accepted_session, l3_proto);
-                        try session_api.pushEvent(self, .{
-                            .typ = .connected,
-                            .conn = conn,
-                            .listener = listener_session_found.listenerHandle(),
-                            .l3_proto = l3_proto,
-                            .l4_proto = .tcp,
-                            .readable_bytes = 0,
-                        });
                     }
+                    // P0-FIX 2026-08-05: 同 SYN Cookie + data 路径，仅 push .accept_ready
                     if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
                         .local_ip = dst_ip,
                         .local_ip6 = dst_ip6 orelse [_]u8{0} ** 16,

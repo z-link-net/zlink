@@ -298,6 +298,19 @@ test "integration: tcp three-way handshake" {
 
     try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
 
+    var client_ack: [1518]u8 = undefined;
+    const client_ack_len = try client.writeNextTx(&client_ack);
+    try testing.expectEqual(@as(usize, 54), client_ack_len);
+    try testing.expectEqual(zlink.tcp.TCP_FLAG_ACK, client_ack[47]);
+    try testing.expectEqual(
+        std.mem.readInt(u32, server_tx[38..42], .big) +% 1,
+        std.mem.readInt(u32, client_ack[42..46], .big),
+    );
+    try testing.expectEqual(
+        std.mem.readInt(u32, server_tx[42..46], .big),
+        std.mem.readInt(u32, client_ack[38..42], .big),
+    );
+
     const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
     try testing.expectEqual(conn, connect_ev.conn);

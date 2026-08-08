@@ -1074,7 +1074,7 @@ fn processMatchedSession(
             self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
             self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
             if (transition.send_ack) {
-                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num, tcp_mod.TCP_FLAG_ACK);
+                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num +% 1, tcp_mod.TCP_FLAG_ACK);
             }
             if (transition.notify_established) {
                 outcome.event_type = .connected;

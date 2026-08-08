@@ -299,10 +299,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 if (slot_addr < base_addr or slot_addr >= end_addr) {
                     const cb_addr = if (buf.free_cb) |cb| @intFromPtr(cb) else 0;
                     const ctx_addr = if (buf.free_ctx) |ctx| @intFromPtr(ctx) else 0;
-                    std.log.err("freeBatch out of bounds: slot_addr=0x{x} base_addr=0x{x} end_addr=0x{x} len={} size={} pool_owner={} buf_owner={} | buf_addr=0x{x} buf_len={} data_off={} data_len={} refcnt={} owner_core={} free_cb=0x{x} free_ctx=0x{x}", .{
-                        slot_addr, base_addr, end_addr, self.buffers.len, size, self.owner_core, buf.owner_core,
-                        @intFromPtr(buf.buf_addr), buf.buf_len, buf.data_off, buf.data_len, buf.refcnt, buf.owner_core, cb_addr, ctx_addr
-                    });
+                    std.log.err("freeBatch out of bounds: slot_addr=0x{x} base_addr=0x{x} end_addr=0x{x} len={} size={} pool_owner={} buf_owner={} | buf_addr=0x{x} buf_len={} data_off={} data_len={} refcnt={} owner_core={} free_cb=0x{x} free_ctx=0x{x}", .{ slot_addr, base_addr, end_addr, self.buffers.len, size, self.owner_core, buf.owner_core, @intFromPtr(buf.buf_addr), buf.buf_len, buf.data_off, buf.data_len, buf.refcnt, buf.owner_core, cb_addr, ctx_addr });
                     continue;
                 }
                 const offset = slot_addr - base_addr;
@@ -326,10 +323,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             if (slot_addr < base_addr or slot_addr >= end_addr) {
                 const cb_addr = if (buf.free_cb) |cb| @intFromPtr(cb) else 0;
                 const ctx_addr = if (buf.free_ctx) |ctx| @intFromPtr(ctx) else 0;
-                std.log.err("free out of bounds: slot_addr=0x{x} base_addr=0x{x} end_addr=0x{x} len={} size={} pool_owner={} buf_owner={} | buf_addr=0x{x} buf_len={} data_off={} data_len={} refcnt={} owner_core={} free_cb=0x{x} free_ctx=0x{x}", .{
-                    slot_addr, base_addr, end_addr, self.buffers.len, size, self.owner_core, buf.owner_core,
-                    @intFromPtr(buf.buf_addr), buf.buf_len, buf.data_off, buf.data_len, buf.refcnt, buf.owner_core, cb_addr, ctx_addr
-                });
+                std.log.err("free out of bounds: slot_addr=0x{x} base_addr=0x{x} end_addr=0x{x} len={} size={} pool_owner={} buf_owner={} | buf_addr=0x{x} buf_len={} data_off={} data_len={} refcnt={} owner_core={} free_cb=0x{x} free_ctx=0x{x}", .{ slot_addr, base_addr, end_addr, self.buffers.len, size, self.owner_core, buf.owner_core, @intFromPtr(buf.buf_addr), buf.buf_len, buf.data_off, buf.data_len, buf.refcnt, buf.owner_core, cb_addr, ctx_addr });
                 return;
             }
             const offset = slot_addr - base_addr;
@@ -398,7 +392,7 @@ pub const Pool = struct {
         });
     }
 
-        /// 根据配置初始化三级 Slab 内存池
+    /// 根据配置初始化三级 Slab 内存池
     pub fn initWithConfig(allocator: std.mem.Allocator, owner: core.CoreId, memory_cfg: anytype) core.Error!Pool {
         const slab_2048 = try dynamicInitSlab(BUFFER_SIZE_2048, allocator, owner, memory_cfg.pool_size_2048);
         errdefer {
@@ -435,7 +429,7 @@ pub const Pool = struct {
         self.slab_256.deinit();
     }
 
-        /// 检查缓冲区是否由本内存池分配
+    /// 检查缓冲区是否由本内存池分配
     pub fn contains(self: *const Pool, buf: *const buffer.Buffer) bool {
         return self.slab_2048.contains(buf) or self.slab_512.contains(buf) or self.slab_256.contains(buf);
     }
@@ -461,7 +455,45 @@ pub const Pool = struct {
         return data_ptr >= base_ptr and data_ptr < end_ptr;
     }
 
-        /// 检查 PacketBuf 的数据区是否由本内存池管理
+    fn validateDataInSlab(comptime size: u16, slab: *const SlabAllocator(size, 1), buf: *const buffer.Buffer) bool {
+        if (!slab.initialized or slab.buffers.len == 0) return false;
+
+        const slot_type = SlabAllocator(size, 1).BufferSlot;
+        const stride = @sizeOf(slot_type);
+        const meta_field_offset = @offsetOf(slot_type, "meta");
+        const data_field_offset = @offsetOf(slot_type, "data");
+        const base_ptr = @intFromPtr(slab.buffers.ptr);
+        const end_ptr = base_ptr + slab.buffers.len * stride;
+        const meta_ptr = @intFromPtr(buf);
+        if (meta_ptr < base_ptr + meta_field_offset or meta_ptr >= end_ptr + meta_field_offset) return false;
+        const slot_ptr = meta_ptr - meta_field_offset;
+        if (slot_ptr < base_ptr or slot_ptr >= end_ptr) return false;
+        const slot_offset = slot_ptr - base_ptr;
+        if (slot_offset % stride != 0) return false;
+        const slot_index = slot_offset / stride;
+        if (slot_index >= slab.buffers.len) return false;
+
+        const slot = &slab.buffers[slot_index];
+        if (@intFromPtr(&slot.meta) != meta_ptr) return false;
+        if (buf.refcnt == 0) return false;
+        if (@intFromPtr(buf.buf_addr) != slot_ptr + data_field_offset) return false;
+        if (buf.buf_len != size) return false;
+        if (buf.data_off > buf.buf_len or buf.data_len > buf.buf_len - buf.data_off) return false;
+        return true;
+    }
+
+    /// Validate both PacketBuf metadata identity and its complete data range.
+    /// A pointer into a slab allocation is not sufficient: metadata must be
+    /// the exact slot metadata, buf_addr the exact slot data start, and the
+    /// requested range must remain inside that slot.
+    pub fn validatePacketData(self: *const Pool, buf: *const buffer.Buffer) bool {
+        return validateDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf) or
+            validateDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf) or
+            validateDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf);
+    }
+
+    /// Legacy ownership check retained for ABI paths that validate only the
+    /// backing data pointer. App recv paths must use validatePacketData.
     pub fn ownsPacketData(self: *const Pool, buf: *const buffer.Buffer) bool {
         return ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf) or
             ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf) or
@@ -492,7 +524,7 @@ pub const Pool = struct {
         return core.Error.NoMem;
     }
 
-        /// 快速分配缓冲区（无边界检查的 alloc 内联版本）
+    /// 快速分配缓冲区（无边界检查的 alloc 内联版本）
     pub fn allocFast(self: *Pool, requested_size: u16) core.Error!*buffer.Buffer {
         const needed = requested_size + self.packet_headroom;
         if (needed <= BUFFER_SIZE_256) {
@@ -514,7 +546,7 @@ pub const Pool = struct {
         return core.Error.NoMem;
     }
 
-        /// 批量分配缓冲区到目标切片
+    /// 批量分配缓冲区到目标切片
     pub fn allocBatch(self: *Pool, requested_size: u16, out: []*buffer.Buffer) usize {
         const needed = requested_size + self.packet_headroom;
         if (needed <= BUFFER_SIZE_256) {
@@ -527,7 +559,7 @@ pub const Pool = struct {
         return 0;
     }
 
-        /// 批量归还缓冲区到空闲链表
+    /// 批量归还缓冲区到空闲链表
     pub fn freeBatch(self: *Pool, bufs: []const *buffer.Buffer) void {
         for (bufs) |buf| {
             if (buf.refcnt == 0) continue;
@@ -594,17 +626,17 @@ pub const Pool = struct {
         return self.slab_2048.available();
     }
 
-        /// 获取 2048 字节 slab 层级的可用块数
+    /// 获取 2048 字节 slab 层级的可用块数
     pub fn available2048(self: *const Pool) u32 {
         return self.slab_2048.available();
     }
 
-        /// 获取 512 字节 slab 层级的可用块数
+    /// 获取 512 字节 slab 层级的可用块数
     pub fn available512(self: *const Pool) u32 {
         return self.slab_512.available();
     }
 
-        /// 获取 256 字节 slab 层级的可用块数
+    /// 获取 256 字节 slab 层级的可用块数
     pub fn available256(self: *const Pool) u32 {
         return self.slab_256.available();
     }
@@ -671,6 +703,37 @@ test "pool alloc and free" {
     pool.free(buf1);
     pool.free(buf2);
     pool.free(buf3);
+}
+
+test "packet validation rejects metadata aliases slot interiors and cross-boundary ranges" {
+    const testing = std.testing;
+    var pool = try Pool.initWithConfig(testing.allocator, 0, .{
+        .pool_size_2048 = 0,
+        .pool_size_512 = 0,
+        .pool_size_256 = 2,
+        .packet_headroom = 0,
+    });
+    defer pool.deinit();
+
+    const buf = try pool.alloc(0, 32);
+    try testing.expect(pool.validatePacketData(buf));
+
+    const slot_addr = @intFromPtr(buf);
+    const middle_metadata: *const buffer.Buffer = @ptrFromInt(slot_addr + @alignOf(buffer.Buffer));
+    try testing.expect(!pool.validatePacketData(middle_metadata));
+
+    const slot_data: [*]u8 = @ptrCast(&pool.slab_256.buffers[0].data);
+    const data_alias = @intFromPtr(slot_data) + 1;
+    var aliased = buf.*;
+    aliased.buf_addr = @ptrFromInt(data_alias);
+    try testing.expect(!pool.validatePacketData(&aliased));
+
+    aliased.buf_addr = slot_data;
+    aliased.data_off = aliased.buf_len - 1;
+    aliased.data_len = 2;
+    try testing.expect(!pool.validatePacketData(&aliased));
+
+    pool.free(buf);
 }
 
 test "pool reference counting" {

@@ -40,6 +40,15 @@ pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 pub const EventType = event_mod.EventType;
 
+/// Emit a TCP event without turning a post-ownership notification failure
+/// into a PacketBuf error. TCP delivery resolves buffer ownership before
+/// events are emitted, so a full event queue must not reclaim the buffer.
+fn pushEventBestEffort(self: anytype, ev: event_mod.Event) void {
+    session_api.pushEvent(self, ev) catch |err| {
+        std.log.warn("handleTcpRx: pushEvent failed after PacketBuf ownership settled, err={s}", .{@errorName(err)});
+    };
+}
+
 // Fast Path Mask bit definitions
 // When session.fast_path_mask == FP_MASK_STABLE, hot-path is eligible
 pub const FP_BIT_ESTABLISHED: u32 = 1 << 0;
@@ -1392,7 +1401,7 @@ pub fn handleTcpRx(
             if (outcome.free_buf) self.pool.free(buf);
             if (outcome.event_type) |event_type| {
                 if (event_type == .recv_ready and outcome.delivered == 0) return;
-                try session_api.pushEvent(self, .{
+                pushEventBestEffort(self, .{
                     .typ = event_type,
                     .conn = conn,
                     .listener = null,
@@ -1497,7 +1506,7 @@ pub fn handleTcpRx(
             // 队满时应用层不会收到提前的通知，待 cookie ACK 验证路径再通知。
             if (pending_enqueued) {
                 const accept_event_emit_t0 = probeNow(self.platform, debug_mode);
-                try session_api.pushEvent(self, .{
+                pushEventBestEffort(self, .{
                     .typ = .accept_ready,
                     .conn = null,
                     .listener = result.matched_listener,
@@ -1524,7 +1533,7 @@ pub fn handleTcpRx(
                 if (outcome.free_buf) self.pool.free(buf);
                 if (outcome.event_type) |event_type| {
                     if (event_type == .recv_ready and outcome.delivered == 0) return;
-                    try session_api.pushEvent(self, .{
+                    pushEventBestEffort(self, .{
                         .typ = event_type,
                         .conn = conn,
                         .listener = result.matched_listener,
@@ -1538,7 +1547,7 @@ pub fn handleTcpRx(
         }
 
         self.pool.free(buf);
-        try session_api.pushEvent(self, .{
+        pushEventBestEffort(self, .{
             .typ = result.event_type,
             .conn = result.matched_conn,
             .listener = result.matched_listener,
@@ -1818,7 +1827,7 @@ pub fn handleTcpRx(
                 if (event_type == .closed or event_type == .reset) {
                     if (debug_mode) std.log.info("[TCP_CLOSE] path=matched_session conn_slot={} event={any} state={any} flags=0x{x} payload_len={} delivered={}", .{ conn.slot, event_type, session.tcp_state, tcp.flags, tcp.payload_len, outcome.delivered });
                 }
-                try session_api.pushEvent(self, .{
+                pushEventBestEffort(self, .{
                     .typ = event_type,
                     .conn = conn,
                     .listener = result.matched_listener,
@@ -1831,7 +1840,7 @@ pub fn handleTcpRx(
                 // 这解决了 FIN+data 包导致 .closed 事件丢失的问题。
                 if (outcome.event_type) |oe| {
                     if (oe == .recv_ready and (result.event_type == .closed or result.event_type == .reset)) {
-                        try session_api.pushEvent(self, .{
+                        pushEventBestEffort(self, .{
                             .typ = result.event_type,
                             .conn = conn,
                             .listener = result.matched_listener,
@@ -1856,7 +1865,7 @@ pub fn handleTcpRx(
         if (result.event_type == .closed or result.event_type == .reset) {
             if (debug_mode) std.log.info("[TCP_CLOSE] path=rx_classify conn_slot={} event={any} flags=0x{x} payload_len={}", .{ if (matched_conn) |c| c.slot else @as(u32, 0), result.event_type, tcp.flags, tcp.payload_len });
         }
-        try session_api.pushEvent(self, .{
+        pushEventBestEffort(self, .{
             .typ = result.event_type,
             .conn = matched_conn,
             .listener = result.matched_listener,

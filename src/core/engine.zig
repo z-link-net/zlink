@@ -944,6 +944,27 @@ pub const Engine = struct {
     // 实现逻辑在 engine_rx.zig；本节仅为薄包装 + 事件推送
     // ═══════════════════════════════════════════════════════════════════════════
 
+    /// Release only entries whose ownership has not been completed.
+    ///
+    /// A batch may contain the same PacketBuf pointer more than once.  The
+    /// first occurrence is the sole input ownership, so cleanup must not free
+    /// a later duplicate (including a duplicate of an entry already handled).
+    fn cleanupUnprocessedBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, processed_count: usize) void {
+        const start = @min(processed_count, frames.len);
+        var i = start;
+        while (i < frames.len) : (i += 1) {
+            var first_occurrence = true;
+            var previous: usize = 0;
+            while (previous < i) : (previous += 1) {
+                if (frames[previous] == frames[i]) {
+                    first_occurrence = false;
+                    break;
+                }
+            }
+            if (first_occurrence) self.pool.free(frames[i]);
+        }
+    }
+
     /// 批量输入多帧数据 (批处理语义)
     /// Ingest multiple frames in batch
     pub fn ingestBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, now_ns: u64) void {
@@ -970,8 +991,10 @@ pub const Engine = struct {
             valid_count += 1;
 
             if (valid_count == batch_mod.BATCH_SIZE) {
-                self.processFrameBatch(valid_frames[0..valid_count]) catch |err| {
-                    std.log.warn("ingestBatch: processFrameBatch failed (batch full), err={s}, dropping {d} frames", .{ @errorName(err), valid_count });
+                var processed_count: usize = 0;
+                self.processFrameBatch(valid_frames[0..valid_count], &processed_count) catch |err| {
+                    self.cleanupUnprocessedBatch(valid_frames[0..valid_count], processed_count);
+                    std.log.warn("ingestBatch: processFrameBatch failed (batch full), err={s}, processed={d}, dropping suffix={d} frames", .{ @errorName(err), processed_count, valid_count - @min(processed_count, valid_count) });
                     self.stats.dropped_frames += 1;
                     self.stats.rx_dropped_batch_fail += 1;
                 };
@@ -980,8 +1003,10 @@ pub const Engine = struct {
         }
 
         if (valid_count > 0) {
-            self.processFrameBatch(valid_frames[0..valid_count]) catch |err| {
-                std.log.warn("ingestBatch: processFrameBatch failed (tail), err={s}, dropping {d} frames", .{ @errorName(err), valid_count });
+            var processed_count: usize = 0;
+            self.processFrameBatch(valid_frames[0..valid_count], &processed_count) catch |err| {
+                self.cleanupUnprocessedBatch(valid_frames[0..valid_count], processed_count);
+                std.log.warn("ingestBatch: processFrameBatch failed (tail), err={s}, processed={d}, dropping suffix={d} frames", .{ @errorName(err), processed_count, valid_count - @min(processed_count, valid_count) });
                 self.stats.dropped_frames += 1;
                 self.stats.rx_dropped_batch_fail += 1;
             };
@@ -989,7 +1014,8 @@ pub const Engine = struct {
     }
 
     /// 批量处理帧（向量化处理语义 - 64 报文流水线）
-    fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf) types.Error!void {
+    fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, processed_count: *usize) types.Error!void {
+        processed_count.* = 0;
         const debug_mode = self.cfg.debug_mode;
         const batch_t0 = self.probeNow(debug_mode);
         const count = @min(frames.len, 64);
@@ -1302,6 +1328,7 @@ pub const Engine = struct {
             const pkt = frames[j];
             if ((skip_mask >> @as(u6, @intCast(j))) & 1 != 0) {
                 // 重复指针: 跳过，不处理（第一个引用已经处理了该 PacketBuf）
+                processed_count.* = j + 1;
                 continue;
             }
             if ((valid_mask >> @as(u6, @intCast(j))) & 1 != 0) {
@@ -1328,15 +1355,23 @@ pub const Engine = struct {
                                 std.log.warn("processFrameBatch: enqueuePacketToConn (udp zc) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                                 self.stats.dropped_frames += 1;
                                 self.stats.rx_dropped_udp_deliver += 1;
+                                // Drop both the delivery reference and the engine's
+                                // original RX reference when enqueue fails.
                                 self.pool.free(pkt);
+                                self.pool.free(pkt);
+                                processed_count.* = j + 1;
                                 continue;
                             };
+                            // The connection queue now owns the extra reference;
+                            // release the engine's original RX ownership here.
+                            self.pool.free(pkt);
                         } else {
                             const stable_pkt = clonePayloadToStableBuffer(self.getPool(), pkt) catch |err| {
                                 std.log.warn("processFrameBatch: clonePayloadToStableBuffer (udp) failed, err={s}", .{@errorName(err)});
                                 self.stats.dropped_frames += 1;
                                 self.stats.rx_dropped_udp_deliver += 1;
                                 self.pool.free(pkt);
+                                processed_count.* = j + 1;
                                 continue;
                             };
                             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), stable_pkt) catch |err| {
@@ -1345,19 +1380,25 @@ pub const Engine = struct {
                                 self.stats.rx_dropped_udp_deliver += 1;
                                 self.pool.free(stable_pkt);
                                 self.pool.free(pkt);
+                                processed_count.* = j + 1;
                                 continue;
                             };
                             self.pool.free(pkt);
                         }
 
-                        try session_api.pushEvent(self, .{
+                        session_api.pushEvent(self, .{
                             .typ = .recv_ready,
                             .conn = s.connHandle(),
                             .listener = null,
                             .l3_proto = .ipv4,
                             .l4_proto = .udp,
                             .readable_bytes = udp_payload_len,
-                        });
+                        }) catch |err| {
+                            // The PacketBuf has already been transferred to the
+                            // connection queue; a full event queue must not
+                            // abort processing of the remaining batch entries.
+                            std.log.warn("processFrameBatch: pushEvent recv_ready failed, err={s}", .{@errorName(err)});
+                        };
                     } else {
                         if (self.cfg.offload.rx_checksum or true) {
                             const pkt_data = pkt.buf_addr + pkt.data_off;
@@ -1371,8 +1412,10 @@ pub const Engine = struct {
                 } else {
                     const m = &metas[j];
                     tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j], null, null) catch |err| {
-                        std.log.warn("processFrameBatch: handleTcpRx (batch tcp) failed, err={s}, dst_port={d}", .{ @errorName(err), m.meta.dst_port });
-                        self.pool.free(pkt);
+                        // The handler must not have transferred ownership when it
+                        // returns an error.  Leave the current entry unprocessed;
+                        // ingestBatch will release it together with the suffix.
+                        std.log.warn("processFrameBatch: handleTcpRx (batch tcp) failed, err={s}, dst_port={d}, index={d}", .{ @errorName(err), m.meta.dst_port, j });
                         return err;
                     };
                 }
@@ -1386,10 +1429,20 @@ pub const Engine = struct {
                     self.stats.rx_dropped_frame_fail += 1;
                 };
             }
+            // Every path above either released/transferred this entry or
+            // explicitly left it for the error cleanup path.
+            processed_count.* = j + 1;
         }
 
         if (frames.len > count) {
-            try self.processFrameBatch(frames[count..]);
+            var tail_processed: usize = 0;
+            self.processFrameBatch(frames[count..], &tail_processed) catch |err| {
+                processed_count.* = count + tail_processed;
+                return err;
+            };
+            processed_count.* = frames.len;
+        } else {
+            processed_count.* = count;
         }
 
         self.probeAdd(debug_mode, &self.perf_probe.process_frame_batch_ns, batch_t0);
@@ -1694,7 +1747,6 @@ pub const Engine = struct {
 
                         self.handleUdpRx(.ipv4, l2_buf) catch |err| {
                             std.log.warn("processFrame: handleUdpRx (ipv4 fast) failed, err={s}", .{@errorName(err)});
-                            self.pool.free(l2_buf);
                             return err;
                         };
                         self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
@@ -2328,10 +2380,13 @@ pub const Engine = struct {
     // ═══════════════════════════════════════════════════════════════════════════
 
     fn handleUdpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.PacketBuf) types.Error!void {
+        var free_buf = true;
+        // Keep ownership coverage active while UDP parsing/classification runs.
+        // rx_impl.handleUdp does not transfer the PacketBuf on failure.
+        errdefer if (free_buf) self.pool.free(buf);
+
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
         const result = try rx_impl.handleUdp(rx_ctx, l3_proto, buf);
-        var free_buf = true;
-        errdefer if (free_buf) self.pool.free(buf);
 
         if (result.matched_conn) |conn| {
             buf.data_off += udp_mod.UDP_HDR_SIZE;
@@ -2340,8 +2395,13 @@ pub const Engine = struct {
             if (self.cfg.zero_copy) {
                 self.pool.ref(buf);
                 if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf)) |_| {
-                    free_buf = false;
+                    // Keep free_buf=true so the final cleanup drops the
+                    // engine's original reference; the queue owns the extra
+                    // reference acquired above.
                 } else |_| {
+                    // The queue did not acquire the extra reference; release it
+                    // before errdefer/final cleanup drops the original reference.
+                    self.pool.free(buf);
                     self.stats.dropped_frames += 1;
                     self.stats.rx_dropped_udp_deliver += 1;
                 }
@@ -2508,6 +2568,25 @@ fn ringCapacity(cfg: Config) u32 {
 
 fn packetHeadroom(cfg: Config) u16 {
     return helpers.packetHeadroom(cfg);
+}
+
+test "batch suffix cleanup releases only unprocessed unique packets" {
+    const testing = std.testing;
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const first = try engine.pool.alloc(engine.pool.owner_core, 0);
+    const second = try engine.pool.alloc(engine.pool.owner_core, 0);
+    const suffix = try engine.pool.alloc(engine.pool.owner_core, 0);
+    const before = engine.pool.slabDiag256().live;
+    const frames = [_]*buffer_mod.PacketBuf{ first, second, second, suffix, first, suffix };
+
+    engine.cleanupUnprocessedBatch(frames[0..], 2);
+
+    try testing.expectEqual(before - 1, engine.pool.slabDiag256().live);
+    engine.pool.free(first);
+    engine.pool.free(second);
+    try testing.expectEqual(before - 3, engine.pool.slabDiag256().live);
 }
 
 test {

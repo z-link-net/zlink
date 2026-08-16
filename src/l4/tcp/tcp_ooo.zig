@@ -192,6 +192,11 @@ fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, 
     const diff = seq -% session.rcv_nxt;
     if (diff == 0) {
         queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
+            // pushOwned does not take ownership when the queue is full.
+            // The stable clone is no longer visible to the caller after this
+            // function returns, so release it on the failed direct-delivery
+            // path rather than leaking one slab entry per full queue.
+            pool.free(pkt);
             return 0;
         };
         session.rcv_nxt +%= pkt.data_len;
@@ -224,6 +229,11 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
 
     if (diff == 0) {
         queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
+            // pushOwned does not take ownership when the queue is full.
+            // The stable clone is no longer visible to the caller after this
+            // function returns, so release it on the failed direct-delivery
+            // path rather than leaking one slab entry per full queue.
+            pool.free(pkt);
             return 0;
         };
         session.rcv_nxt +%= pkt.data_len;

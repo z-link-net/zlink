@@ -163,7 +163,7 @@ pub fn enqueuePacket(
     src_ip: core.Ipv4Addr,
     src_port: core.Port,
 ) core.Error!void {
-    if (!validSock(queues, sock)) return;
+    if (!validSock(queues, sock)) return core.Error.Invalid;
 
     try queues[sock].pushOwned(.{
         .pkt = pkt,
@@ -178,7 +178,7 @@ pub fn enqueuePacketToConn(
     handle: types.ConnHandle,
     pkt: *buffer_mod.PacketBuf,
 ) core.Error!void {
-    if (!handle.isValid()) return;
+    if (!handle.isValid()) return core.Error.Invalid;
     return enqueuePacket(queues, @intCast(handle.slot), pkt, 0, 0);
 }
 

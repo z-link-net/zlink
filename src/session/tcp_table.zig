@@ -203,22 +203,27 @@ pub const TcpSession = struct {
         self.keepalive_probe_count = 0;
     }
 
+    /// Check whether an equivalent pending accept is already queued without
+    /// mutating the listener queue. This lets notification rollback distinguish
+    /// a newly inserted entry from the duplicate-idempotent case.
+    pub fn hasPendingAccept(self: *const TcpSession, pending: PendingAccept) bool {
+        var i: u16 = 0;
+        while (i < self.pending_accept_len) : (i += 1) {
+            const idx = (self.pending_accept_head + i) % MAX_PENDING_ACCEPTS;
+            const p = self.pending_accepts[idx];
+            if (p.remote_port == pending.remote_port and p.local_ip == pending.local_ip and p.remote_ip == pending.remote_ip and
+                std.mem.eql(u8, &p.remote_ip6, &pending.remote_ip6)) return true;
+        }
+        return false;
+    }
+
     /// 将待接受连接信息入队（用于 listen 场景回调通知）
     pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
         const limit = @min(max_limit, MAX_PENDING_ACCEPTS);
         if (self.pending_accept_len >= limit) return false;
 
         // 避免重复入队
-        var i: u16 = 0;
-        while (i < self.pending_accept_len) : (i += 1) {
-            const idx = (self.pending_accept_head + i) % MAX_PENDING_ACCEPTS;
-            const p = self.pending_accepts[idx];
-            if (p.remote_port == pending.remote_port and p.local_ip == pending.local_ip and p.remote_ip == pending.remote_ip) {
-                if (std.mem.eql(u8, &p.remote_ip6, &pending.remote_ip6)) {
-                    return true;
-                }
-            }
-        }
+        if (self.hasPendingAccept(pending)) return true;
 
         const idx = (self.pending_accept_head + self.pending_accept_len) % MAX_PENDING_ACCEPTS;
         self.pending_accepts[idx] = pending;

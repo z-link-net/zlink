@@ -59,28 +59,38 @@ pub const TcpSessionEntry = struct {
     }
 };
 
+/// 等待接受连接的回调信息
+pub const PendingAccept = struct {
+    local_ip: u32 = 0,
+    local_ip6: [16]u8 = [_]u8{0} ** 16,
+    remote_ip: u32 = 0,
+    remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    remote_port: u16 = 0,
+    rcv_nxt: u32 = 0,
+    /// 服务器的发送序列号（ISN + 1），从 SYN Cookie ACK 的 ack_num 恢复
+    snd_nxt: u32 = 0,
+    peer_mac: [6]u8 = [_]u8{0} ** 6,
+    /// 收到该 SYN 的 AF_XDP queue id，用于 accept 时设置 session.rx_queue_id
+    rx_queue_id: u16 = 0,
+    /// P0-FIX 2026-08-04: 已预建 session 的 conn handle（SYN Cookie 纯 ACK 路径）。
+    conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
+};
+
+/// 最大等待接受连接数 (单连接维度的backlog槽位数，解耦后支持 8192)
+pub const GLOBAL_MAX_PENDING_ACCEPTS: u32 = 8192;
+pub const MAX_BACKLOG_POOLS_COUNT: usize = 16;
+
+/// 监听器独立 Backlog 大容量缓冲池 (按需动态分配，避免 comptime 膨胀)
+var listener_backlogs: [MAX_BACKLOG_POOLS_COUNT]?[]PendingAccept = [_]?[]PendingAccept{null} ** MAX_BACKLOG_POOLS_COUNT;
+var listener_backlog_in_use: [MAX_BACKLOG_POOLS_COUNT]bool = [_]bool{false} ** MAX_BACKLOG_POOLS_COUNT;
+
+pub const TablePendingAccept = PendingAccept;
+
 /// TCP 会话冷数据（仅在连接建立/关闭时访问，或低频访问的字段）
 pub const TcpSession = struct {
-    /// 等待接受连接的回调信息
-    pub const PendingAccept = struct {
-        local_ip: u32 = 0,
-        local_ip6: [16]u8 = [_]u8{0} ** 16,
-        remote_ip: u32 = 0,
-        remote_ip6: [16]u8 = [_]u8{0} ** 16,
-        remote_port: u16 = 0,
-        rcv_nxt: u32 = 0,
-        /// 服务器的发送序列号（ISN + 1），从 SYN Cookie ACK 的 ack_num 恢复
-        snd_nxt: u32 = 0,
-        peer_mac: [6]u8 = [_]u8{0} ** 6,
-        /// 收到该 SYN 的 AF_XDP queue id，用于 accept 时设置 session.rx_queue_id
-        rx_queue_id: u16 = 0,
-        /// P0-FIX 2026-08-04: 已预建 session 的 conn handle（SYN Cookie 纯 ACK 路径）。
-        /// accept() 检测到非 invalid 时复用该 conn，避免新建 conn 导致预建 session 与
-        /// app 映射分裂（数据交付到预建 conn 报 no_app，请求丢失超时）。
-        conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
-    };
-    /// 最大等待接受连接数 (单连接维度的backlog槽位数)
-    pub const MAX_PENDING_ACCEPTS: u16 = 256;
+    pub const PendingAccept = TablePendingAccept;
+    pub const MAX_PENDING_ACCEPTS = GLOBAL_MAX_PENDING_ACCEPTS;
+    pub const MAX_BACKLOG_POOLS = MAX_BACKLOG_POOLS_COUNT;
 
     /// 未确认的最小序列号（最老的未确认字节）
     snd_una: u32 = 0,
@@ -92,8 +102,6 @@ pub const TcpSession = struct {
     rcv_nxt: u32 = 0,
     /// 接收窗口大小
     rcv_wnd: u32 = 0,
-    /// 初始发送序列号
-    iss: u32 = 0,
     /// 最后确认的序列号
     last_ack: u32 = 0,
     /// Duplicate ACK 计数
@@ -150,12 +158,12 @@ pub const TcpSession = struct {
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     /// 对端 IPv6 地址
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
-    /// 等待接受连接的回调请求环
-    pending_accepts: [MAX_PENDING_ACCEPTS]PendingAccept = [_]PendingAccept{.{}} ** MAX_PENDING_ACCEPTS,
+    /// 监听器 Backlog 池索引 (0xFF 表示未分配)
+    backlog_pool_idx: u8 = 0xFF,
     /// 等待接受连接环头指针
-    pending_accept_head: u16 = 0,
+    pending_accept_head: u32 = 0,
     /// 等待接受连接环长度
-    pending_accept_len: u16 = 0,
+    pending_accept_len: u32 = 0,
     /// 待处理连接的本地 IP
     pending_local_ip: u32 = 0,
     /// 待处理连接的远程 IP
@@ -176,11 +184,37 @@ pub const TcpSession = struct {
     ack_template_valid: bool = false,
     /// ACK 模板头部预留空间
     ack_template_headroom: u16 = 0,
-    /// 该连接首次收到 SYN 的 AF_XDP queue id，用于 TX aggregation 路由
+    /// 收到该连接包的 AF_XDP 队列 ID
     rx_queue_id: u16 = 0,
 
+    fn getBacklogSlice(self: *const TcpSession) ?[]TablePendingAccept {
+        if (self.backlog_pool_idx >= MAX_BACKLOG_POOLS_COUNT) return null;
+        if (listener_backlogs[self.backlog_pool_idx] == null) {
+            listener_backlogs[self.backlog_pool_idx] = std.heap.page_allocator.alloc(TablePendingAccept, GLOBAL_MAX_PENDING_ACCEPTS) catch return null;
+            @memset(listener_backlogs[self.backlog_pool_idx].?, TablePendingAccept{});
+        }
+        return listener_backlogs[self.backlog_pool_idx];
+    }
+
+    fn ensureBacklogSlice(self: *TcpSession) ?[]TablePendingAccept {
+        if (self.backlog_pool_idx == 0xFF) {
+            for (&listener_backlog_in_use, 0..) |*in_use, i| {
+                if (!in_use.*) {
+                    in_use.* = true;
+                    self.backlog_pool_idx = @intCast(i);
+                    break;
+                }
+            }
+        }
+        if (self.backlog_pool_idx >= MAX_BACKLOG_POOLS_COUNT) return null;
+        if (listener_backlogs[self.backlog_pool_idx] == null) {
+            listener_backlogs[self.backlog_pool_idx] = std.heap.page_allocator.alloc(TablePendingAccept, GLOBAL_MAX_PENDING_ACCEPTS) catch return null;
+            @memset(listener_backlogs[self.backlog_pool_idx].?, TablePendingAccept{});
+        }
+        return listener_backlogs[self.backlog_pool_idx];
+    }
+
     /// 仅清零复用旧槽位时必须重置的指针与标志字段，避免全量 memset。
-    /// 标量字段由 createAcceptedTcpHandle / connectTcpHandle 及首次数据包路径覆盖写入。
     pub fn reset(self: *TcpSession) void {
         self.rtx_list = null;
         self.rtx_tail = null;
@@ -192,6 +226,7 @@ pub const TcpSession = struct {
         self.ooo_bitmap_base = 0;
         @memset(std.mem.asBytes(&self.ooo_bitmap_slots), 0);
         self.pending_accept_len = 0;
+        self.pending_accept_head = 0;
         self.pending_valid = false;
         self.ack_template_valid = false;
         self.fast_retx_sent = false;
@@ -204,13 +239,13 @@ pub const TcpSession = struct {
     }
 
     /// Check whether an equivalent pending accept is already queued without
-    /// mutating the listener queue. This lets notification rollback distinguish
-    /// a newly inserted entry from the duplicate-idempotent case.
-    pub fn hasPendingAccept(self: *const TcpSession, pending: PendingAccept) bool {
-        var i: u16 = 0;
+    /// mutating the listener queue.
+    pub fn hasPendingAccept(self: *const TcpSession, pending: TablePendingAccept) bool {
+        const pool = self.getBacklogSlice() orelse return false;
+        var i: u32 = 0;
         while (i < self.pending_accept_len) : (i += 1) {
-            const idx = (self.pending_accept_head + i) % MAX_PENDING_ACCEPTS;
-            const p = self.pending_accepts[idx];
+            const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+            const p = pool[idx];
             if (p.remote_port == pending.remote_port and p.local_ip == pending.local_ip and p.remote_ip == pending.remote_ip and
                 std.mem.eql(u8, &p.remote_ip6, &pending.remote_ip6)) return true;
         }
@@ -218,25 +253,28 @@ pub const TcpSession = struct {
     }
 
     /// 将待接受连接信息入队（用于 listen 场景回调通知）
-    pub fn enqueuePendingAccept(self: *TcpSession, pending: PendingAccept, max_limit: u16) bool {
-        const limit = @min(max_limit, MAX_PENDING_ACCEPTS);
+    pub fn enqueuePendingAccept(self: *TcpSession, pending: TablePendingAccept, max_limit: u32) bool {
+        const pool = self.ensureBacklogSlice() orelse return false;
+
+        const limit = @min(max_limit, GLOBAL_MAX_PENDING_ACCEPTS);
         if (self.pending_accept_len >= limit) return false;
 
         // 避免重复入队
         if (self.hasPendingAccept(pending)) return true;
 
-        const idx = (self.pending_accept_head + self.pending_accept_len) % MAX_PENDING_ACCEPTS;
-        self.pending_accepts[idx] = pending;
+        const idx = (self.pending_accept_head + self.pending_accept_len) % GLOBAL_MAX_PENDING_ACCEPTS;
+        pool[idx] = pending;
         self.pending_accept_len += 1;
         return true;
     }
 
     /// 出队等待接受连接信息
-    pub fn popPendingAccept(self: *TcpSession) ?PendingAccept {
+    pub fn popPendingAccept(self: *TcpSession) ?TablePendingAccept {
         if (self.pending_accept_len == 0) return null;
+        const pool = self.getBacklogSlice() orelse return null;
         const idx = self.pending_accept_head;
-        const pending = self.pending_accepts[idx];
-        self.pending_accept_head = (self.pending_accept_head + 1) % MAX_PENDING_ACCEPTS;
+        const pending = pool[idx];
+        self.pending_accept_head = (self.pending_accept_head + 1) % GLOBAL_MAX_PENDING_ACCEPTS;
         self.pending_accept_len -= 1;
         if (self.pending_accept_len == 0) self.pending_accept_head = 0;
         return pending;
@@ -245,10 +283,11 @@ pub const TcpSession = struct {
     /// 搜索并移除特定的待接受连接信息，后续条目前移
     pub fn removePendingAccept(self: *TcpSession, family: types.AddressFamily, local_ip: u32, remote_ip: u32, remote_ip6: [16]u8, remote_port: u16) bool {
         if (self.pending_accept_len == 0) return false;
-        var i: u16 = 0;
+        const pool = self.getBacklogSlice() orelse return false;
+        var i: u32 = 0;
         while (i < self.pending_accept_len) : (i += 1) {
-            const idx = (self.pending_accept_head + i) % MAX_PENDING_ACCEPTS;
-            const p = self.pending_accepts[idx];
+            const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+            const p = pool[idx];
             if (p.remote_port == remote_port) {
                 var match = false;
                 if (family == .ipv4) {
@@ -264,9 +303,9 @@ pub const TcpSession = struct {
                     // 找到了，后续元素前移
                     var j = i;
                     while (j + 1 < self.pending_accept_len) : (j += 1) {
-                        const curr = (self.pending_accept_head + j) % MAX_PENDING_ACCEPTS;
-                        const next = (self.pending_accept_head + j + 1) % MAX_PENDING_ACCEPTS;
-                        self.pending_accepts[curr] = self.pending_accepts[next];
+                        const curr = (self.pending_accept_head + j) % GLOBAL_MAX_PENDING_ACCEPTS;
+                        const next = (self.pending_accept_head + j + 1) % GLOBAL_MAX_PENDING_ACCEPTS;
+                        pool[curr] = pool[next];
                     }
                     self.pending_accept_len -= 1;
                     if (self.pending_accept_len == 0) self.pending_accept_head = 0;

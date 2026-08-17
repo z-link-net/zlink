@@ -575,6 +575,21 @@ pub const Pool = struct {
 
             buf.refcnt = 0;
 
+            if (ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf)) {
+                self.slab_2048.free(buf);
+                continue;
+            }
+
+            if (ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf)) {
+                self.slab_512.free(buf);
+                continue;
+            }
+
+            if (ownsDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf)) {
+                self.slab_256.free(buf);
+                continue;
+            }
+
             const slab_size = buf.buf_len;
             if (slab_size == BUFFER_SIZE_2048) {
                 self.slab_2048.free(buf);
@@ -582,8 +597,6 @@ pub const Pool = struct {
                 self.slab_512.free(buf);
             } else if (slab_size == BUFFER_SIZE_256) {
                 self.slab_256.free(buf);
-            } else {
-                unreachable;
             }
         }
     }
@@ -603,14 +616,27 @@ pub const Pool = struct {
 
         buf.refcnt = 0;
 
+        if (ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf)) {
+            self.slab_2048.free(buf);
+            return;
+        }
+
+        if (ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf)) {
+            self.slab_512.free(buf);
+            return;
+        }
+
+        if (ownsDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf)) {
+            self.slab_256.free(buf);
+            return;
+        }
+
         if (buf.buf_len == BUFFER_SIZE_2048) {
             self.slab_2048.free(buf);
         } else if (buf.buf_len == BUFFER_SIZE_512) {
             self.slab_512.free(buf);
         } else if (buf.buf_len == BUFFER_SIZE_256) {
             self.slab_256.free(buf);
-        } else {
-            unreachable;
         }
     }
 

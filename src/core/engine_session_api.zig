@@ -452,6 +452,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(frame_len - 14)), .big);
         std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
         std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
+        frame[47] = meta.tcp_flags;
 
         if (!self.cfg.offload.tx_tcp_checksum) {
             const tcp_off = 14 + 20;
@@ -1203,9 +1204,6 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
         const ip_hdr_len: u16 = @intCast((frame[14] & 0x0F) * 4);
         const ip_checksum = ipv4_mod.computeChecksumBytes(frame[14 .. 14 + ip_hdr_len]);
         std.mem.writeInt(u16, frame[24..26], ip_checksum, .big);
-        if (payload.len > 0) {
-            std.log.info("tryBuildTemplatedTcpFrame: calculated IP checksum = 0x{X:0>4} for frame_len={}", .{ ip_checksum, meta.frame_len });
-        }
     }
 
     buf.data_off = 0;

@@ -56,7 +56,8 @@ pub const TimerWheel = struct {
     }
 
     /// 插入定时器
-pub fn add(self: *TimerWheel, node: *TimerNode) void {
+    pub fn add(self: *TimerWheel, node: *TimerNode) void {
+        self.remove(node);
         const expires = node.expires;
         if (expires <= self.current_tick) {
             // 已过期：必须挂入"下一个"槽位而非当前"——当前槽在本 tick 已触发，
@@ -121,14 +122,10 @@ pub fn add(self: *TimerWheel, node: *TimerNode) void {
             // 触发 L0 层当前槽位的所有定时器
             var node = self.wheels[0][index0];
             self.wheels[0][index0] = null;
-            var curr = node;
-            while (curr) |n| {
-                n.prev = null;
-                curr = n.next;
-            }
             while (node) |n| {
                 const next = n.next;
                 n.next = null;
+                n.prev = null;
                 n.action(n.ctx);
                 node = next;
             }

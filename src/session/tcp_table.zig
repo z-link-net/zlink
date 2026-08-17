@@ -79,8 +79,8 @@ pub const TcpSession = struct {
         /// app 映射分裂（数据交付到预建 conn 报 no_app，请求丢失超时）。
         conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
     };
-    /// 最大等待接受连接数 (单连接维度的backlog槽位数, 1即足够 - 每个连接同时只接受一个)
-    pub const MAX_PENDING_ACCEPTS: u16 = 128;
+    /// 最大等待接受连接数 (单连接维度的backlog槽位数)
+    pub const MAX_PENDING_ACCEPTS: u16 = 256;
 
     /// 未确认的最小序列号（最老的未确认字节）
     snd_una: u32 = 0,

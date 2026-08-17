@@ -824,9 +824,13 @@ pub const SessionTable = struct {
         session.last_rx_ns = now_ns;
         session.key.remote_port = pending.remote_port;
         const tcp_ctrl = self.getTcpCtrl(session);
-        tcp_ctrl.rcv_nxt = pending.rcv_nxt;
-        tcp_ctrl.snd_nxt = pending.snd_nxt;
-        tcp_ctrl.snd_una = pending.snd_nxt;
+        if (pending.conn_id.slot == 0 or tcp_ctrl.rcv_nxt == 0) {
+            tcp_ctrl.rcv_nxt = pending.rcv_nxt;
+        }
+        if (pending.conn_id.slot == 0 or tcp_ctrl.snd_nxt == 0) {
+            tcp_ctrl.snd_nxt = pending.snd_nxt;
+            tcp_ctrl.snd_una = pending.snd_nxt;
+        }
         tcp_ctrl.dst_mac = pending.peer_mac;
         if (session.addr_family == .ipv4) {
             session.key.remote_ip = pending.remote_ip;

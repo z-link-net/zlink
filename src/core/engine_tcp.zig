@@ -186,7 +186,6 @@ pub fn generateSynAckFast(
     const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
     const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
-    std.log.warn("COOKIE_GEN: isn={x} src={x}:{} dst={x}:{} slot={} now_ns={}", .{ isn, src_ip, src_port, dst_ip, dst_port, slot, ctx.last_now_ns });
 
     const syn_ack = ctx.pool.allocFast(60) catch |err| {
         std.log.warn("SYNACK_ALLOC_FAIL: err={any} headroom={} slab256={} slab512={} slab2048={}", .{
@@ -1628,10 +1627,6 @@ pub fn handleTcpRx(
                     verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns)
                 else
                     @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
-                std.log.warn("COOKIE_VERIFY: ok={} ack_num={} src={x}:{} dst={x}:{} slot_sec={} accept_slots={} last_now_ns={} shard={}", .{
-                    syn_cookie_ok,                        tcp.ack_num,                            src_ip,           tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port,
-                    self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns, self.shard_idx,
-                });
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
@@ -1706,8 +1701,8 @@ pub fn handleTcpRx(
                             .remote_ip = src_ip,
                             .remote_ip6 = src_ip6 orelse [_]u8{0} ** 16,
                             .remote_port = tcp.hdr.src_port,
-                            .rcv_nxt = tcp.seq_num,
-                            .snd_nxt = tcp.ack_num,
+                            .rcv_nxt = tcp_ctrl.rcv_nxt,
+                            .snd_nxt = tcp_ctrl.snd_nxt,
                             .peer_mac = peer_mac,
                             .rx_queue_id = self.current_rx_queue_id,
                             .conn_id = conn,

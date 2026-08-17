@@ -14,13 +14,13 @@ const types = @import("types.zig");
 /// 速率限制配置
 pub const RateLimitConfig = struct {
     /// 每秒最大连接数
-    max_connections_per_sec: u32 = 100,
+    max_connections_per_sec: u32 = 100_000,
     /// 每秒最大 SYN 包数
-    max_syn_per_sec: u32 = 200,
+    max_syn_per_sec: u32 = 200_000,
     /// 每秒最大 UDP 包数
-    max_udp_per_sec: u32 = 1000,
+    max_udp_per_sec: u32 = 100_000,
     /// 每秒最大 ICMP 包数
-    max_icmp_per_sec: u32 = 100,
+    max_icmp_per_sec: u32 = 10_000,
     /// 时间窗口大小（毫秒）
     window_ms: u32 = 1000,
 };

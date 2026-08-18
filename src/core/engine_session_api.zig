@@ -288,10 +288,10 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
 pub fn queuePendingAccept(self: anytype, listener: ListenerHandle, pending: tcp_table.TcpSession.PendingAccept) bool {
     const session = self.sessions.getByListenerHandle(listener) orelse return false;
     const listener_ctrl = self.sessions.getTcpCtrl(session);
-    const limit: u16 = @intCast(@min(
+    const limit: u32 = @min(
         self.cfg.tables.max_pending_accepts,
         @as(u32, tcp_table.TcpSession.MAX_PENDING_ACCEPTS),
-    ));
+    );
     return listener_ctrl.enqueuePendingAccept(pending, limit);
 }
 

@@ -76,8 +76,8 @@ pub const PendingAccept = struct {
     conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
 };
 
-/// 最大等待接受连接数 (单连接维度的backlog槽位数，解耦后支持 8192)
-pub const GLOBAL_MAX_PENDING_ACCEPTS: u32 = 8192;
+/// 最大等待接受连接数 (单连接维度的backlog槽位数，解耦后支持 65536)
+pub const GLOBAL_MAX_PENDING_ACCEPTS: u32 = 65536;
 pub const MAX_BACKLOG_POOLS_COUNT: usize = 16;
 
 /// 监听器独立 Backlog 大容量缓冲池 (按需动态分配，避免 comptime 膨胀)
@@ -258,9 +258,6 @@ pub const TcpSession = struct {
 
         const limit = @min(max_limit, GLOBAL_MAX_PENDING_ACCEPTS);
         if (self.pending_accept_len >= limit) return false;
-
-        // 避免重复入队
-        if (self.hasPendingAccept(pending)) return true;
 
         const idx = (self.pending_accept_head + self.pending_accept_len) % GLOBAL_MAX_PENDING_ACCEPTS;
         pool[idx] = pending;

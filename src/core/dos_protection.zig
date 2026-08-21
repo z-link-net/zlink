@@ -32,9 +32,9 @@ pub const TimeoutConfig = struct {
     /// TCP SYN 超时（毫秒）
     tcp_syn_timeout_ms: u32 = 30000,
     /// TCP FIN 超时（毫秒）
-    tcp_fin_timeout_ms: u32 = 30000,
+    tcp_fin_timeout_ms: u32 = 2000,
     /// TCP TIME_WAIT 超时（毫秒）
-    tcp_time_wait_ms: u32 = 60000,
+    tcp_time_wait_ms: u32 = 2000,
     /// UDP 会话超时（毫秒）
     udp_session_timeout_ms: u32 = 300000,
     /// 空闲连接超时（毫秒）

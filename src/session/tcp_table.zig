@@ -277,12 +277,20 @@ pub const TcpSession = struct {
         return pending;
     }
 
-    /// 搜索并移除特定的待接受连接信息，后续条目前移
+    /// 搜索并移除特定的待接受连接信息，使用 swap-with-last 替代 O(n) 前移。
+    /// 由于 pending accept 无顺序要求，换尾删除可避免 ~128 次平均 memmove。
+    /// P0-PERF: 重复条目只可能由同一 tuple 的近期重传产生（SYN 路径不再
+    /// enqueue pending accept），因此从尾部（最近入队）反向搜索有界窗口即可
+    /// O(1) 命中；未命中时回落到全量线性扫描，保证语义不变。
     pub fn removePendingAccept(self: *TcpSession, family: types.AddressFamily, local_ip: u32, remote_ip: u32, remote_ip6: [16]u8, remote_port: u16) bool {
         if (self.pending_accept_len == 0) return false;
         const pool = self.getBacklogSlice() orelse return false;
-        var i: u32 = 0;
-        while (i < self.pending_accept_len) : (i += 1) {
+
+        const window: u32 = 8;
+        const scan_count = @min(self.pending_accept_len, window);
+        var back: u32 = 0;
+        while (back < scan_count) : (back += 1) {
+            const i = self.pending_accept_len - 1 - back;
             const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
             const p = pool[idx];
             if (p.remote_port == remote_port) {
@@ -296,21 +304,40 @@ pub const TcpSession = struct {
                         match = true;
                     }
                 }
-                if (match) {
-                    // 找到了，后续元素前移
-                    var j = i;
-                    while (j + 1 < self.pending_accept_len) : (j += 1) {
-                        const curr = (self.pending_accept_head + j) % GLOBAL_MAX_PENDING_ACCEPTS;
-                        const next = (self.pending_accept_head + j + 1) % GLOBAL_MAX_PENDING_ACCEPTS;
-                        pool[curr] = pool[next];
+                if (match) return self.removePendingAcceptAt(pool, i);
+            }
+        }
+        // Fallback: rare case where the stale entry is older than the window.
+        var i: u32 = 0;
+        while (i < self.pending_accept_len - scan_count) : (i += 1) {
+            const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+            const p = pool[idx];
+            if (p.remote_port == remote_port) {
+                var match = false;
+                if (family == .ipv4) {
+                    if (p.local_ip == local_ip and p.remote_ip == remote_ip) {
+                        match = true;
                     }
-                    self.pending_accept_len -= 1;
-                    if (self.pending_accept_len == 0) self.pending_accept_head = 0;
-                    return true;
+                } else {
+                    if (std.mem.eql(u8, &p.remote_ip6, &remote_ip6)) {
+                        match = true;
+                    }
                 }
+                if (match) return self.removePendingAcceptAt(pool, i);
             }
         }
         return false;
+    }
+
+    fn removePendingAcceptAt(self: *TcpSession, pool: []TablePendingAccept, i: u32) bool {
+        const last_idx = (self.pending_accept_head + self.pending_accept_len - 1) % GLOBAL_MAX_PENDING_ACCEPTS;
+        const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+        if (i != self.pending_accept_len - 1) {
+            pool[idx] = pool[last_idx];
+        }
+        self.pending_accept_len -= 1;
+        if (self.pending_accept_len == 0) self.pending_accept_head = 0;
+        return true;
     }
 };
 

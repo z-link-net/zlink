@@ -332,7 +332,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
             const slot = &self.buffers[idx];
             slot.next_free = self.free_head;
             self.free_head = @intCast(idx);
-            self.allocated_count -= 1;
+            self.allocated_count -|= 1;
             self.total_frees += 1;
         }
 

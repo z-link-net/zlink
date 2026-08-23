@@ -446,7 +446,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         }
 
         const frame = hdr_buf.buf_addr[hdr_buf.data_off .. hdr_buf.data_off + frame_len];
-        @memcpy(frame[0..54], &tcp_ctrl.?.ack_template);
+        @memcpy(frame[0..54], tcp_ctrl.?.ack_template[0..]);
 
         // 更新 IP Total Len (Offset 16)
         std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(frame_len - 14)), .big);
@@ -1181,7 +1181,7 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
     if (!tcp_ctrl.ack_template_valid or meta.l3_proto != .ipv4) return false;
 
     const frame = buf.buf_addr[0..meta.frame_len];
-    @memcpy(frame[0..54], &tcp_ctrl.ack_template);
+    @memcpy(frame[0..54], tcp_ctrl.ack_template[0..]);
     @memcpy(frame[54..], payload);
 
     std.mem.writeInt(u16, frame[16..18], @as(u16, @intCast(meta.frame_len - 14)), .big);

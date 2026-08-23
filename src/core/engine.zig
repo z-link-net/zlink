@@ -2040,9 +2040,16 @@ pub const Engine = struct {
     /// 推进协议时间
     /// Advance protocol time
     pub fn advance(self: *Engine, now_ns: u64) types.Error!void {
+        return self.advanceBounded(now_ns, 16);
+    }
+
+    /// Advance protocol time while limiting timer events materialized into one
+    /// execution round. The unbounded compatibility entry point above remains
+    /// available for legacy callers.
+    pub fn advanceBounded(self: *Engine, now_ns: u64, timer_budget: usize) types.Error!void {
         self.last_now_ns = now_ns;
 
-        const result = time_impl.poll(&self.timer, now_ns);
+        const result = time_impl.pollBounded(&self.timer, now_ns, @max(timer_budget, 1));
         var i: usize = 0;
         while (i < result.event_count) : (i += 1) {
             try self.pushEvent(result.events[i]);

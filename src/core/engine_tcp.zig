@@ -497,7 +497,7 @@ pub fn buildAckTemplate(
     // 拷贝头部字节到模板（Eth 14B + IP 20B + TCP 20B = 54B）
     const frame = tmp.buf_addr[tmp.data_off .. tmp.data_off + tmp.data_len];
     if (frame.len == 54) {
-        @memcpy(&tcp_ctrl.ack_template, frame[0..54]);
+        @memcpy(tcp_ctrl.ack_template[0..], frame[0..54]);
         tcp_ctrl.ack_template_valid = true;
         tcp_ctrl.ack_template_headroom = headroom;
     }
@@ -528,7 +528,7 @@ pub fn enqueueTemplatedAck(
 
             // 写入模板（54 字节批量复制，编译器会生成 SIMD store）
             const frame = pkt.buf_addr[pkt.data_off .. pkt.data_off + 54];
-            @memcpy(frame, &tcp_ctrl.ack_template);
+            @memcpy(frame, tcp_ctrl.ack_template[0..]);
 
             // 更新 TCP seq_num（模板偏移 14+20+4=38）和 ack_num（+40 偏移 42）
             // TCP header 布局: src_port(2) dst_port(2) seq(4) ack(4) ...

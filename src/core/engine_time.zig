@@ -37,6 +37,14 @@ pub const AdvanceResult = struct {
 /// - `timer`: 协议定时器——调用方确保生命周期覆盖调用期
 /// - `now_ns`: 当前时间戳（纳秒）
 pub fn poll(timer: *timer_mod.Timer, now_ns: u64) AdvanceResult {
+    return pollBounded(timer, now_ns, 16);
+}
+
+/// Bounded timer polling for callers that must yield between protocol stages.
+/// The timer wheel still advances to `now_ns`; only the number of fired entries
+/// materialized into this round is capped. Remaining fired entries stay queued
+/// for the next poll, preserving timer ownership and event ordering.
+pub fn pollBounded(timer: *timer_mod.Timer, now_ns: u64, timer_budget: usize) AdvanceResult {
     // 不使用 `AdvanceResult{ .new_deadline = undefined }` 初始化，否则 Zig 会生成 memset
     // 清零整个 AdvanceResult（约 1-2 KB，含 [16]Event 与 [16]timer_mod.Event 数组）。
     // 改为 undefined + 仅初始化必要字段，让数组保持未初始化状态。
@@ -45,7 +53,7 @@ pub fn poll(timer: *timer_mod.Timer, now_ns: u64) AdvanceResult {
     result.raw_event_count = 0;
 
     var raw_evs: [16]timer_mod.Event = undefined;
-    const count = timer.poll(now_ns, raw_evs[0..]);
+    const count = timer.pollBatch(now_ns, raw_evs[0..@min(raw_evs.len, timer_budget)]);
 
     var i: usize = 0;
     while (i < count) : (i += 1) {

@@ -164,6 +164,9 @@ pub const TcpSession = struct {
     pending_accept_head: u32 = 0,
     /// 等待接受连接环长度
     pending_accept_len: u32 = 0,
+    /// Pending-accept control can be touched by the App control path while
+    /// the protocol worker removes cookie entries.
+    pending_accept_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 待处理连接的本地 IP
     pending_local_ip: u32 = 0,
     /// 待处理连接的远程 IP
@@ -241,6 +244,9 @@ pub const TcpSession = struct {
     /// Check whether an equivalent pending accept is already queued without
     /// mutating the listener queue.
     pub fn hasPendingAccept(self: *const TcpSession, pending: TablePendingAccept) bool {
+        const mutable = @constCast(self);
+        mutable.lockPendingAccept();
+        defer mutable.unlockPendingAccept();
         const pool = self.getBacklogSlice() orelse return false;
         var i: u32 = 0;
         while (i < self.pending_accept_len) : (i += 1) {
@@ -254,6 +260,8 @@ pub const TcpSession = struct {
 
     /// 将待接受连接信息入队（用于 listen 场景回调通知）
     pub fn enqueuePendingAccept(self: *TcpSession, pending: TablePendingAccept, max_limit: u32) bool {
+        self.lockPendingAccept();
+        defer self.unlockPendingAccept();
         const pool = self.ensureBacklogSlice() orelse return false;
 
         const limit = @min(max_limit, GLOBAL_MAX_PENDING_ACCEPTS);
@@ -267,6 +275,8 @@ pub const TcpSession = struct {
 
     /// 出队等待接受连接信息
     pub fn popPendingAccept(self: *TcpSession) ?TablePendingAccept {
+        self.lockPendingAccept();
+        defer self.unlockPendingAccept();
         if (self.pending_accept_len == 0) return null;
         const pool = self.getBacklogSlice() orelse return null;
         const idx = self.pending_accept_head;
@@ -283,6 +293,8 @@ pub const TcpSession = struct {
     /// enqueue pending accept），因此从尾部（最近入队）反向搜索有界窗口即可
     /// O(1) 命中；未命中时回落到全量线性扫描，保证语义不变。
     pub fn removePendingAccept(self: *TcpSession, family: types.AddressFamily, local_ip: u32, remote_ip: u32, remote_ip6: [16]u8, remote_port: u16) bool {
+        self.lockPendingAccept();
+        defer self.unlockPendingAccept();
         if (self.pending_accept_len == 0) return false;
         const pool = self.getBacklogSlice() orelse return false;
 
@@ -327,6 +339,16 @@ pub const TcpSession = struct {
             }
         }
         return false;
+    }
+
+    fn lockPendingAccept(self: *TcpSession) void {
+        while (self.pending_accept_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlockPendingAccept(self: *TcpSession) void {
+        self.pending_accept_lock.store(false, .release);
     }
 
     fn removePendingAcceptAt(self: *TcpSession, pool: []TablePendingAccept, i: u32) bool {

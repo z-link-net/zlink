@@ -308,7 +308,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 const slot = &self.buffers[idx];
                 slot.next_free = self.free_head;
                 self.free_head = @intCast(idx);
-                self.allocated_count -= 1;
+                self.allocated_count -|= 1;
                 self.total_frees += 1;
             }
         }
@@ -351,7 +351,15 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         /// 获取内存池中当前可用缓冲区数量
         pub fn available(self: *const Self) u32 {
             if (!self.initialized) return @intCast(self.buffers.len);
-            return @as(u32, @intCast(self.buffers.len)) - self.allocated_count;
+            const capacity: u32 = @intCast(self.buffers.len);
+            // Diagnostics must not bring down the daemon when a concurrent
+            // owner exposes a transient accounting mismatch.  A negative
+            // availability is reported as zero; allocation/free accounting
+            // remains visible through total_allocs/total_frees.
+            return if (self.allocated_count >= capacity)
+                0
+            else
+                capacity - self.allocated_count;
         }
 
         /// 检查指定指针是否属于本内存池管理
@@ -680,7 +688,7 @@ pub const Pool = struct {
         return .{
             .total_allocs = self.slab_2048.total_allocs,
             .total_frees = self.slab_2048.total_frees,
-            .live = self.slab_2048.total_allocs - self.slab_2048.total_frees,
+            .live = self.slab_2048.total_allocs -| self.slab_2048.total_frees,
             .available = self.slab_2048.available(),
             .pool_size = @intCast(self.slab_2048.buffers.len),
         };
@@ -690,7 +698,7 @@ pub const Pool = struct {
         return .{
             .total_allocs = self.slab_512.total_allocs,
             .total_frees = self.slab_512.total_frees,
-            .live = self.slab_512.total_allocs - self.slab_512.total_frees,
+            .live = self.slab_512.total_allocs -| self.slab_512.total_frees,
             .available = self.slab_512.available(),
             .pool_size = @intCast(self.slab_512.buffers.len),
         };
@@ -700,7 +708,7 @@ pub const Pool = struct {
         return .{
             .total_allocs = self.slab_256.total_allocs,
             .total_frees = self.slab_256.total_frees,
-            .live = self.slab_256.total_allocs - self.slab_256.total_frees,
+            .live = self.slab_256.total_allocs -| self.slab_256.total_frees,
             .available = self.slab_256.available(),
             .pool_size = @intCast(self.slab_256.buffers.len),
         };

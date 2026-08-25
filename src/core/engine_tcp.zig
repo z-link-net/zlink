@@ -1123,6 +1123,11 @@ fn processMatchedSession(
         if (transition.notify_closed) {
             if (debug_mode) std.log.info("[TCP_CLOSE] path=last_ack_ack conn_slot={} prev_state={any} new_state={any} flags=0x{x}\n", .{ conn.slot, prev_state, session.tcp_state, tcp.flags });
             session_api.releaseSessionTcpBuffers(self, session);
+            // The connection RX queue is indexed by the reusable session slot.
+            // Drain it before closing the session, otherwise queued PacketBufs
+            // survive slot reuse and a later recvPacket() can observe a freed
+            // Engine-pool entry (refcnt=0).
+            deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
             probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -1317,6 +1322,9 @@ pub fn handleTcpRx(
         };
     } else {
         const parse_t0 = probeNow(self.platform, debug_mode);
+        // NOTE 2026-08-25: the generic slow path (processFrame ipv4 generic)
+        // already advances data_off to the TCP header before calling
+        // handleTcpRx, so tcp_mod.parse reads the correct header here.
         tcp = try tcp_mod.parse(buf);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_parse_ns, parse_t0);
     }

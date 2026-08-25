@@ -226,6 +226,11 @@ const UdpRxFlowCacheEntry = struct {
 
 const FLOW_CACHE_WAYS = 8;
 
+// A PacketBuf whose protocol view was already advanced must never be sent
+// through the L2 fallback. Keep the observation bounded so a corrupted or
+// replayed RX item cannot flood the Debug log.
+var mutated_rx_fallback_diag = std.atomic.Value(u32).init(0);
+
 const TcpRxFlowCacheSet = struct {
     entries: [FLOW_CACHE_WAYS]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** FLOW_CACHE_WAYS,
 };
@@ -981,8 +986,46 @@ pub const Engine = struct {
             // 基础防御：微小包攻击防御 (Tiny Fragment/Packet Attack)
             // 最小以太网帧为 64 字节，去除 FCS(4) 后应 >= 60 字节
             // 如果只有以太网头 (14 字节) 和 IP 头 (20 字节) 至少 34 字节。这里做最宽容的硬限。
+            if (pkt.data_off > pkt.buf_len or pkt.data_len > pkt.buf_len - pkt.data_off) {
+                self.stats.rx_dropped_invalid_frame += 1;
+                const sample = mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
+                if (pkt.data_len != 0 and sample < 8) {
+                    std.log.warn("DIAG ingestBatch: invalid PacketBuf bounds data_off={} data_len={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} bytes={x}", .{
+                        pkt.data_off,
+                        pkt.data_len,
+                        pkt.buf_len,
+                        pkt.refcnt,
+                        pkt.owner_core,
+                        pkt.lease_queue,
+                        pkt.lease_generation,
+                        pkt.lease_id,
+                        pkt.free_cb != null,
+                        if (pkt.free_ctx) |ctx| @intFromPtr(ctx) else 0,
+                        pkt.buf_addr[0..@min(@as(usize, 16), @as(usize, pkt.buf_len))],
+                    });
+                }
+                self.pool.free(pkt);
+                continue;
+            }
+
             if (pkt.data_len < 14 + 20) {
                 self.stats.rx_dropped_invalid_frame += 1;
+                const sample = mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
+                if (pkt.data_len != 0 and sample < 8) {
+                    std.log.warn("DIAG ingestBatch: short PacketBuf before L2 fallback data_off={} data_len={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} bytes={x}", .{
+                        pkt.data_off,
+                        pkt.data_len,
+                        pkt.buf_len,
+                        pkt.refcnt,
+                        pkt.owner_core,
+                        pkt.lease_queue,
+                        pkt.lease_generation,
+                        pkt.lease_id,
+                        pkt.free_cb != null,
+                        if (pkt.free_ctx) |ctx| @intFromPtr(ctx) else 0,
+                        pkt.buf_addr[pkt.data_off .. pkt.data_off + @min(@as(usize, 16), @as(usize, pkt.data_len))],
+                    });
+                }
                 self.pool.free(pkt);
                 continue;
             }
@@ -1052,10 +1095,18 @@ pub const Engine = struct {
                     const proto = ip_data[9];
 
                     if (!self.cfg.offload.rx_checksum or (pkt.ol_flags & buffer_mod.OL_RX_CSUM_OK) == 0) {
+                        const original_data_len = pkt.data_len;
+                        if (l3_off > original_data_len) {
+                            self.stats.rx_dropped_invalid_frame += 1;
+                            continue;
+                        }
                         const saved_off = pkt.data_off;
-                        pkt.data_off = @intCast(l3_off);
+                        const saved_len = pkt.data_len;
+                        pkt.data_off = saved_off + @as(u16, @intCast(l3_off));
+                        pkt.data_len = @intCast(original_data_len - l3_off);
                         const cs_ok = ipv4_mod.verifyChecksum(pkt);
                         pkt.data_off = saved_off;
+                        pkt.data_len = saved_len;
                         if (!cs_ok) {
                             self.stats.rx_dropped_invalid_frame += 1;
                             continue;
@@ -1064,13 +1115,20 @@ pub const Engine = struct {
                             const src_ip_v4 = std.mem.readInt(u32, ip_data[12..16], .big);
                             const dst_ip_v4 = std.mem.readInt(u32, ip_data[16..20], .big);
                             const l4_off: u16 = @intCast(l3_off + @as(u16, (ip_data[0] & 0x0F)) * 4);
+                            if (l4_off > original_data_len) {
+                                self.stats.rx_dropped_invalid_frame += 1;
+                                continue;
+                            }
                             const saved_off2 = pkt.data_off;
-                            pkt.data_off = l4_off;
+                            const saved_len2 = pkt.data_len;
+                            pkt.data_off = saved_off2 + l4_off;
+                            pkt.data_len = @intCast(original_data_len - l4_off);
                             const l4_cs_ok = if (proto == 6)
                                 tcp_mod.verifyChecksumIpv4(pkt, src_ip_v4, dst_ip_v4)
                             else
                                 udp_mod.verifyChecksumIpv4(pkt, src_ip_v4, dst_ip_v4);
                             pkt.data_off = saved_off2;
+                            pkt.data_len = saved_len2;
                             if (!l4_cs_ok) {
                                 self.stats.rx_dropped_checksum_fail += 1;
                                 continue;
@@ -1420,14 +1478,37 @@ pub const Engine = struct {
                     };
                 }
             } else {
-                if (pkt.data_len < 34) {
-                    std.log.warn("DIAG processFrameBatch: tiny pkt in else branch! j={} data_len={} data_off={} buf_addr=0x{x} valid_mask=0x{x}", .{ j, pkt.data_len, pkt.data_off, @intFromPtr(pkt.buf_addr), valid_mask });
+                if (pkt.data_off > pkt.buf_len or pkt.data_len > pkt.buf_len - pkt.data_off or pkt.data_len < 34) {
+                    const sample = mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
+                    if (sample < 8) {
+                        std.log.warn("DIAG processFrameBatch: reject non-L2 fallback item j={} data_len={} data_off={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} valid_mask=0x{x} bytes={x}", .{
+                            j,
+                            pkt.data_len,
+                            pkt.data_off,
+                            pkt.buf_len,
+                            pkt.refcnt,
+                            pkt.owner_core,
+                            pkt.lease_queue,
+                            pkt.lease_generation,
+                            pkt.lease_id,
+                            pkt.free_cb != null,
+                            if (pkt.free_ctx) |ctx| @intFromPtr(ctx) else 0,
+                            valid_mask,
+                            if (pkt.data_off <= pkt.buf_len)
+                                pkt.buf_addr[pkt.data_off .. pkt.data_off + @min(@as(usize, 16), @as(usize, pkt.buf_len - pkt.data_off))]
+                            else
+                                pkt.buf_addr[0..@min(@as(usize, 16), @as(usize, pkt.buf_len))],
+                        });
+                    }
+                    self.stats.rx_dropped_invalid_frame += 1;
+                    self.pool.free(pkt);
+                } else {
+                    self.processFrame(pkt) catch |err| {
+                        std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
+                        self.stats.dropped_frames += 1;
+                        self.stats.rx_dropped_frame_fail += 1;
+                    };
                 }
-                self.processFrame(pkt) catch |err| {
-                    std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
-                    self.stats.dropped_frames += 1;
-                    self.stats.rx_dropped_frame_fail += 1;
-                };
             }
             // Every path above either released/transferred this entry or
             // explicitly left it for the error cleanup path.
@@ -2046,10 +2127,27 @@ pub const Engine = struct {
     /// Advance protocol time while limiting timer events materialized into one
     /// execution round. The unbounded compatibility entry point above remains
     /// available for legacy callers.
+    /// `time_budget_ns` bounds the wall-clock time: if the advance exceeds this
+    /// threshold the function returns early, leaving remaining work for the next
+    /// call.  0 means no time limit (legacy behaviour).
     pub fn advanceBounded(self: *Engine, now_ns: u64, timer_budget: usize) types.Error!void {
+        return self.advanceWithTimeBudget(now_ns, timer_budget, 0);
+    }
+
+    /// Advance with a per-call time budget.  When the elapsed wall-clock time
+    /// exceeds `time_budget_ns` the function returns early (remaining work is
+    /// deferred to the next call).  `time_budget_ns = 0` disables the limit.
+    pub fn advanceWithTimeBudget(self: *Engine, now_ns: u64, timer_budget: usize, time_budget_ns: u64) types.Error!void {
+        const start_ts = if (time_budget_ns > 0) blk: {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+            break :blk ts;
+        } else null;
+
         self.last_now_ns = now_ns;
 
         const result = time_impl.pollBounded(&self.timer, now_ns, @max(timer_budget, 1));
+
         var i: usize = 0;
         while (i < result.event_count) : (i += 1) {
             try self.pushEvent(result.events[i]);
@@ -2057,6 +2155,15 @@ pub const Engine = struct {
 
         var j: usize = 0;
         while (j < result.raw_event_count) : (j += 1) {
+            if (time_budget_ns > 0) {
+                if (start_ts) |st| {
+                    var now_ts: std.os.linux.timespec = undefined;
+                    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &now_ts);
+                    const elapsed = (@as(u64, @intCast(now_ts.sec)) * 1_000_000_000 + @as(u64, @intCast(now_ts.nsec))) -
+                        (@as(u64, @intCast(st.sec)) * 1_000_000_000 + @as(u64, @intCast(st.nsec)));
+                    if (elapsed > time_budget_ns) break;
+                }
+            }
             try session_api.handleRawTimerEvent(self, now_ns, result.raw_events[j]);
         }
 
@@ -2547,6 +2654,21 @@ pub const Engine = struct {
     /// Poll multiple events
     pub fn pollEvents(self: *Engine, out: []Event) usize {
         return event_api.pollEventsDynamic(self, out);
+    }
+
+    /// O(1) scheduler diagnostics. These accessors intentionally avoid the
+    /// full getStats() aggregation, which scans session hash buckets and is
+    /// not suitable for an App worker admission check.
+    pub fn eventQueueDepth(self: *const Engine) usize {
+        return self.events.pending_event_count;
+    }
+
+    pub fn eventQueueDropped(self: *const Engine) u64 {
+        return self.stats.event_queue_dropped;
+    }
+
+    pub fn txRingDepth(self: *const Engine) usize {
+        return self.tx.tx_ring.depth();
     }
 
     /// 调度自定义截止时间定时器

@@ -1184,6 +1184,18 @@ fn processMatchedSession(
         noteDeliveredDataAck(self, session, l3_proto, true);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         const readable = queueReadableBytes(self, conn);
+        // DIAG (bounded): payload accepted but no read event produced — the
+        // freeze signature. Log conn/session/tcp state with sequence numbers.
+        if (readable == 0 and self.stats.payload_no_readable_log_tick % 64 == 0) {
+            const ctrl = self.sessions.getTcpCtrl(session);
+            std.log.warn("TCP_DIAG payload_no_readable conn_slot={} gen={} state={any} flags=0x{x} seq={d} ack={d} payload_len={d} delivered={d} rcv_nxt={d} rcv_wnd={d} ooo_bytes={d} l4_diag=conn_rx_cnt={d}", .{
+                conn.slot,        conn.generation,        session.tcp_state,
+                tcp.flags,        tcp.seq_num,            tcp.ack_num,
+                tcp.payload_len,  outcome.delivered,      ctrl.rcv_nxt,
+                ctrl.rcv_wnd,     ctrl.ooo_bytes,         deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
+            });
+        }
+        self.stats.payload_no_readable_log_tick +%= 1;
         if (readable > 0) {
             outcome.event_type = .recv_ready;
             outcome.delivered = readable;
@@ -1330,6 +1342,7 @@ pub fn handleTcpRx(
     }
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
+        self.stats.stage_rx_tcp_syn += 1;
         std.log.debug("DIAG handleTcpRx: worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{ self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len });
     }
 

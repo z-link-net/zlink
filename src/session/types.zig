@@ -249,11 +249,14 @@ pub const Stats = struct {
     // RX → TCP → Deliver → App → Send → TX → Complete
     stage_rx_tcp_input: u64 = 0,        // TCP 段进入处理 (有 payload 的 TCP 包)
     stage_rx_tcp_payload: u64 = 0,      // TCP 有效载荷包
+    stage_rx_tcp_syn: u64 = 0,          // TCP SYN 段到达
     stage_deliver_ok: u64 = 0,          // 成功 deliver 到 conn_rx_queue
     stage_deliver_drop_clone: u64 = 0,  // clonePayloadToStableBuffer 失败
     stage_deliver_drop_queue: u64 = 0,  // enqueuePacketToConn 失败 (队列满)
     rx_dropped_batch_fail: u64 = 0,     // processFrameBatch 返回错误 (handleTcpRx 失败等)
     rx_dropped_frame_fail: u64 = 0,     // processFrame fallback 返回错误
+    // 诊断：payload 已接受但 queueReadableBytes==0 的不产生读事件采样节流
+    payload_no_readable_log_tick: u64 = 0,
     rx_dropped_udp_deliver: u64 = 0,    // UDP deliver 路径失败 (clone/queue)
     stage_tx_ring_push_ok: u64 = 0,     // tx_ring.push 成功
     stage_tx_ring_push_fail: u64 = 0,   // tx_ring.push 失败 (队列满)

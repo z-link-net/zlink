@@ -90,7 +90,7 @@ pub fn writeNextTx(engine: anytype, out: []u8) types.Error!usize {
 /// - engine: Engine 实例
 ///
 /// 返回：汇总后的 Stats 结构体
-pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
+fn getStatsImpl(engine: anytype, comptime include_bucket_stats: bool) @TypeOf(engine.stats) {
     var stats = engine.stats;
     var rx_queue_dropped: u64 = 0;
     var rx_queue_cleared_packets: u64 = 0;
@@ -102,10 +102,12 @@ pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
     stats.session_lookup_misses = engine.sessions.getLookupMisses();
     stats.listener_lookup_hits = engine.sessions.getListenerLookupHits();
     stats.listener_lookup_misses = engine.sessions.getListenerLookupMisses();
-    stats.max_exact_collision_chain = engine.sessions.getMaxCollisionChainLength(false);
-    stats.max_listener_collision_chain = engine.sessions.getMaxCollisionChainLength(true);
-    stats.avg_exact_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(false);
-    stats.avg_listener_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(true);
+    if (include_bucket_stats) {
+        stats.max_exact_collision_chain = engine.sessions.getMaxCollisionChainLength(false);
+        stats.max_listener_collision_chain = engine.sessions.getMaxCollisionChainLength(true);
+        stats.avg_exact_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(false);
+        stats.avg_listener_bucket_depth_x100 = engine.sessions.getAverageBucketDepthX100(true);
+    }
     stats.tx_ring_depth = engine.tx.tx_ring.depth();
     stats.event_queue_depth = @intCast(engine.events.pending_event_count);
     stats.rx_queue_dropped = rx_queue_dropped;
@@ -115,4 +117,15 @@ pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
     stats.pool_available_512 = engine.getPoolConst().available512();
     stats.pool_available_256 = engine.getPoolConst().available256();
     return stats;
+}
+
+/// Fast periodic-diagnostics variant. Collision-chain and bucket-depth
+/// metrics are omitted because they scan every session hash bucket. Explicit
+/// management/statistics queries continue to use getStats().
+pub fn getStatsFast(engine: anytype) @TypeOf(engine.stats) {
+    return getStatsImpl(engine, false);
+}
+
+pub fn getStats(engine: anytype) @TypeOf(engine.stats) {
+    return getStatsImpl(engine, true);
 }

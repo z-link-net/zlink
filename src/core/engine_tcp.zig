@@ -1008,7 +1008,17 @@ fn processMatchedSession(
 
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
-        if (queueReadableBytes(self, conn) > 0) outcome.event_type = .recv_ready;
+        const qrb = queueReadableBytes(self, conn);
+        // DIAG 2026-08-26: 快路径 recv_ready 产生诊断（节流）。
+        if (qrb == 0 and self.stats.payload_no_readable_log_tick % 16 == 0) {
+            const ctrl = self.sessions.getTcpCtrl(session);
+            std.log.warn("TCP_DIAG hotpath qrb=0 conn_slot={} state={any} seq={d} rcv_nxt={d} payload_len={d} queue_len={d}", .{
+                conn.slot, session.tcp_state, tcp.seq_num, ctrl.rcv_nxt, tcp.payload_len,
+                deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
+            });
+        }
+        self.stats.payload_no_readable_log_tick +%= 1;
+        if (qrb > 0) outcome.event_type = .recv_ready;
         return outcome;
     }
 
@@ -1184,6 +1194,21 @@ fn processMatchedSession(
         noteDeliveredDataAck(self, session, l3_proto, true);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         const readable = queueReadableBytes(self, conn);
+        // DIAG 2026-08-26: 慢路径 payload 交付诊断（区分首次 diff==0 vs 重传）。
+        {
+            const dt = struct {
+                threadlocal var tick: u32 = 0;
+            };
+            dt.tick +%= 1;
+            if (dt.tick % 32 == 1) {
+                const ctrl = self.sessions.getTcpCtrl(session);
+                const diff = tcp.seq_num -% ctrl.rcv_nxt;
+                std.log.warn("TCP_DIAG slowpath conn_slot={} diff={d} delivered={d} readable={d} seq={d} rcv_nxt={d} qlen={d}", .{
+                    conn.slot, diff, outcome.delivered, readable, tcp.seq_num, ctrl.rcv_nxt,
+                    deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
+                });
+            }
+        }
         // DIAG (bounded): payload accepted but no read event produced — the
         // freeze signature. Log conn/session/tcp state with sequence numbers.
         if (readable == 0 and self.stats.payload_no_readable_log_tick % 64 == 0) {

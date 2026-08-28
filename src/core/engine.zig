@@ -2476,6 +2476,11 @@ pub const Engine = struct {
         return tx_compat.getStats(self);
     }
 
+    /// Periodic diagnostics variant that avoids scanning all session buckets.
+    pub fn getStatsFast(self: *const Engine) Stats {
+        return tx_compat.getStatsFast(self);
+    }
+
     /// 获取内存池引用
     pub fn getPool(self: *Engine) *pool_mod.Pool {
         return &self.pool;

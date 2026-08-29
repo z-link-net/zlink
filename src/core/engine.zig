@@ -230,6 +230,7 @@ const FLOW_CACHE_WAYS = 8;
 // through the L2 fallback. Keep the observation bounded so a corrupted or
 // replayed RX item cannot flood the Debug log.
 var mutated_rx_fallback_diag = std.atomic.Value(u32).init(0);
+var ingest_tcp_diag = std.atomic.Value(u32).init(0);
 
 const TcpRxFlowCacheSet = struct {
     entries: [FLOW_CACHE_WAYS]TcpRxFlowCacheEntry = [_]TcpRxFlowCacheEntry{.{}} ** FLOW_CACHE_WAYS,
@@ -973,7 +974,12 @@ pub const Engine = struct {
     /// 批量输入多帧数据 (批处理语义)
     /// Ingest multiple frames in batch
     pub fn ingestBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, now_ns: u64) void {
-        _ = now_ns;
+        // Keep protocol time consistent across SYN-cookie generation and the
+        // ACK that validates it.  AppRuntime supplies one timestamp per RX
+        // batch; dropping it leaves last_now_ns at zero until advance() runs,
+        // so a SYN-ACK can be generated with slot 0 and its ACK validated
+        // against the current slot.
+        self.last_now_ns = now_ns;
         var valid_frames: [batch_mod.BATCH_SIZE]*buffer_mod.PacketBuf = undefined;
         var valid_count: usize = 0;
 
@@ -1094,6 +1100,14 @@ pub const Engine = struct {
                     const ip_data = data[l3_off..];
                     const proto = ip_data[9];
 
+                    const tcp_diag_sample = if (proto == 6) ingest_tcp_diag.fetchAdd(1, .monotonic) else 16;
+                    if (proto == 6 and tcp_diag_sample < 16) {
+                        std.log.warn("INGEST_TCP_DIAG preparse self=0x{x} idx={} off={} len={} eth=0x{x} ip=0x{x} proto={} bytes={x}", .{
+                            @intFromPtr(self),                                       i, pkt.data_off, pkt.data_len, eth_type, ip_data[0], proto,
+                            data[0..@min(@as(usize, pkt.data_len), @as(usize, 64))],
+                        });
+                    }
+
                     if (!self.cfg.offload.rx_checksum or (pkt.ol_flags & buffer_mod.OL_RX_CSUM_OK) == 0) {
                         const original_data_len = pkt.data_len;
                         if (l3_off > original_data_len) {
@@ -1108,6 +1122,7 @@ pub const Engine = struct {
                         pkt.data_off = saved_off;
                         pkt.data_len = saved_len;
                         if (!cs_ok) {
+                            if (tcp_diag_sample < 16) std.log.warn("INGEST_TCP_DIAG ip_checksum_fail self=0x{x} idx={} len={}", .{ @intFromPtr(self), i, pkt.data_len });
                             self.stats.rx_dropped_invalid_frame += 1;
                             continue;
                         }
@@ -1130,6 +1145,7 @@ pub const Engine = struct {
                             pkt.data_off = saved_off2;
                             pkt.data_len = saved_len2;
                             if (!l4_cs_ok) {
+                                if (tcp_diag_sample < 16) std.log.warn("INGEST_TCP_DIAG tcp_checksum_fail self=0x{x} idx={} len={}", .{ @intFromPtr(self), i, pkt.data_len });
                                 self.stats.rx_dropped_checksum_fail += 1;
                                 continue;
                             }
@@ -1150,6 +1166,9 @@ pub const Engine = struct {
                             valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                             is_udp[i] = false;
                             l3_offs[i] = @intCast(l3_off);
+                        } else if (tcp_diag_sample < 16) {
+                            const tcp_raw = if (pkt.data_len >= 48) std.mem.readInt(u16, data[46..48], .big) else 0;
+                            std.log.warn("INGEST_TCP_DIAG parser_miss self=0x{x} idx={} len={} tcp_raw=0x{x}", .{ @intFromPtr(self), i, pkt.data_len, tcp_raw });
                         }
                     } else if (proto == 17) {
                         const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
@@ -1503,8 +1522,45 @@ pub const Engine = struct {
                     self.stats.rx_dropped_invalid_frame += 1;
                     self.pool.free(pkt);
                 } else {
+                    const fallback_data_off = pkt.data_off;
+                    const fallback_data_len = pkt.data_len;
+                    const fallback_buf_len = pkt.buf_len;
+                    const fallback_ol_flags = pkt.ol_flags;
+                    var fallback_header: [64]u8 = [_]u8{0} ** 64;
+                    const fallback_header_len = @min(@as(usize, fallback_data_len), fallback_header.len);
+                    if (fallback_data_off <= fallback_buf_len and fallback_header_len <= fallback_buf_len - fallback_data_off) {
+                        @memcpy(fallback_header[0..fallback_header_len], pkt.buf_addr[fallback_data_off .. fallback_data_off + fallback_header_len]);
+                    }
                     self.processFrame(pkt) catch |err| {
-                        std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
+                        const sample = mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
+                        if (sample < 16 and fallback_data_off <= fallback_buf_len and fallback_header_len >= @min(@as(usize, 14), @as(usize, fallback_data_len))) {
+                            const eth_type: u16 = if (fallback_data_len >= 14) std.mem.readInt(u16, fallback_header[12..14], .big) else 0;
+                            const ip_proto: u8 = if (eth_type == 0x0800 and fallback_data_len >= 24) fallback_header[23] else 0;
+                            const ip_total_len: u16 = if (eth_type == 0x0800 and fallback_data_len >= 18) std.mem.readInt(u16, fallback_header[16..18], .big) else 0;
+                            const tcp_hlen: u8 = if (eth_type == 0x0800 and ip_proto == 6 and fallback_data_len >= 48)
+                                @as(u8, @intCast((std.mem.readInt(u16, fallback_header[46..48], .big) >> 12) * 4))
+                            else
+                                0;
+                            const tcp_flags: u8 = if (eth_type == 0x0800 and ip_proto == 6 and fallback_data_len >= 48)
+                                @as(u8, @intCast(std.mem.readInt(u16, fallback_header[46..48], .big) & 0x3F))
+                            else
+                                0;
+                            std.log.warn("DIAG processFrameBatch: fallback failed err={s} data_off={} data_len={} buf_len={} eth_type=0x{x} ip_proto={} ip_total_len={} tcp_hlen={} tcp_flags=0x{x} ol_flags=0x{x} bytes={x}", .{
+                                @errorName(err),
+                                fallback_data_off,
+                                fallback_data_len,
+                                fallback_buf_len,
+                                eth_type,
+                                ip_proto,
+                                ip_total_len,
+                                tcp_hlen,
+                                tcp_flags,
+                                fallback_ol_flags,
+                                fallback_header[0..fallback_header_len],
+                            });
+                        } else {
+                            std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
+                        }
                         self.stats.dropped_frames += 1;
                         self.stats.rx_dropped_frame_fail += 1;
                     };
@@ -1551,7 +1607,9 @@ pub const Engine = struct {
             const tcp_flags_raw = std.mem.readInt(u16, data[tcp_off + 12 .. tcp_off + 14], .big);
             const tcp_hlen = @as(u8, @intCast((tcp_flags_raw >> 12) & 0xF)) * 4;
             const tcp_flags = @as(u8, @intCast(tcp_flags_raw & 0x3F));
-            if (tcp_hlen != 20) return null;
+            if (tcp_hlen < 20 or tcp_hlen > 60) return null;
+            const ip_hlen = @as(usize, ip_ver_ihl & 0x0F) * 4;
+            if (ip_hlen != 20 or 14 + ip_hlen + tcp_hlen > data_len) return null;
 
             const src_ip = std.mem.readInt(u32, data[26..30], .big);
             const dst_ip = std.mem.readInt(u32, data[30..34], .big);
@@ -1569,8 +1627,8 @@ pub const Engine = struct {
                     .ack_num = std.mem.readInt(u32, data[tcp_off + 8 .. tcp_off + 12], .big),
                     .window = std.mem.readInt(u16, data[tcp_off + 14 .. tcp_off + 16], .big),
                     .flags = tcp_flags,
-                    .hlen = 20,
-                    .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
+                    .hlen = tcp_hlen,
+                    .payload_len = if (ip_total_len > ip_hlen + tcp_hlen) ip_total_len - @as(u16, @intCast(ip_hlen + tcp_hlen)) else 0,
                     .flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
                         .proto = .tcp,
                         .local_ip = dst_ip,
@@ -1602,7 +1660,8 @@ pub const Engine = struct {
             const tcp_off_v = @shuffle(u8, header, undefined, @Vector(2, i32){ 46, 47 });
             const tcp_off_raw = @as(u16, @bitCast(tcp_off_v));
             const tcp_hlen = @as(u8, @intCast((@byteSwap(tcp_off_raw) >> 12) & 0xF)) * 4;
-            if (tcp_hlen != 20) return null;
+            if (tcp_hlen < 20 or tcp_hlen > 60) return null;
+            if (14 + 20 + tcp_hlen > 64) return null;
 
             const tcp_flags = @as(u8, @intCast(@byteSwap(tcp_off_raw) & 0x3F));
             if ((tcp_flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return null;
@@ -1631,8 +1690,8 @@ pub const Engine = struct {
                     .ack_num = ack_num,
                     .window = std.mem.readInt(u16, data[48..50], .big),
                     .flags = tcp_flags,
-                    .hlen = 20,
-                    .payload_len = if (ip_total_len > 40) ip_total_len - 40 else 0,
+                    .hlen = tcp_hlen,
+                    .payload_len = if (ip_total_len > 40 + tcp_hlen) ip_total_len - @as(u16, 40 + tcp_hlen) else 0,
                     .flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
                         .proto = .tcp,
                         .local_ip = dst_ip,

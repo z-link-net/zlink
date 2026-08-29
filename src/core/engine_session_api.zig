@@ -329,11 +329,10 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     // 与 app 映射的 conn_id 分裂，数据交付 no_app、请求丢失。
     const conn = if (pending.conn_id.slot != 0)
         pending.conn_id
-    else
-        switch (session.addr_family) {
-            .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
-            .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
-        };
+    else switch (session.addr_family) {
+        .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
+        .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
+    };
 
     const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     finalizeAcceptedConn(self, accepted, pending, session.addr_family);
@@ -596,9 +595,14 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             const bf = self.stats.send_build_frame_ns.load(.monotonic);
             const tp = self.stats.send_tx_push_ns.load(.monotonic);
             const ft = self.stats.send_finalize_timer_ns.load(.monotonic);
-            _ = sl; _ = cw; _ = ap; _ = bf; _ = tp; _ = ft;
+            _ = sl;
+            _ = cw;
+            _ = ap;
+            _ = bf;
+            _ = tp;
+            _ = ft;
             std.log.warn("ENGINE_SEND_SLOW: conn_slot={d} gen={d} len={d} cwnd={d} inflight={d} snd_wnd={d} | queue_tx={d}us", .{
-                conn.slot, conn.generation, data.len, self.cc.cwnd(self.cc.ctx), tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una, tcp_ctrl.snd_wnd,
+                conn.slot,                 conn.generation, data.len, self.cc.cwnd(self.cc.ctx), tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una, tcp_ctrl.snd_wnd,
                 (t_queue_end - t2) / 1000,
             });
         }
@@ -1147,7 +1151,7 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
                     // 是否为每次发送的固定 200-500us 开销。
                     if (t3_end - t3 > 100_000) {
                         std.log.warn("TIMER_SCHEDULE_SLOW: conn_slot={d} gen={d} rto_ms={d} schedule={d}us active={d} heap={d}", .{
-                            conn_handle.slot, conn_handle.generation, rto / 1_000_000, (t3_end - t3) / 1000,
+                            conn_handle.slot,         conn_handle.generation, rto / 1_000_000, (t3_end - t3) / 1000,
                             self.timer.activeCount(), self.timer.heapLen(),
                         });
                     }

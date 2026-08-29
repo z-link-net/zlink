@@ -126,6 +126,9 @@ pub const TcpSession = struct {
     rtx_list: ?*buffer_mod.PacketBuf = null,
     /// 重传链表尾
     rtx_tail: ?*buffer_mod.PacketBuf = null,
+    /// 当前 RTO 重传定时器 ID（0 = 未挂）用于单飞语义：重新调度前先取消旧定时器，
+    /// 避免每个 ACK 都重复挂一个相同 pcb 的重传定时器（93 conn → timer heap 1400 的根因）。
+    rtx_timer_id: u32 = 0,
     /// 乱序链表头
     ooo_list: ?*buffer_mod.PacketBuf = null,
     /// 乱序数据总字节数
@@ -221,6 +224,7 @@ pub const TcpSession = struct {
     pub fn reset(self: *TcpSession) void {
         self.rtx_list = null;
         self.rtx_tail = null;
+        self.rtx_timer_id = 0;
         self.ooo_list = null;
         self.ooo_bytes = 0;
         self.recv_sack_blocks_len = 0;

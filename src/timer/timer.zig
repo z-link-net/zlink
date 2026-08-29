@@ -220,6 +220,9 @@ pub const Timer = struct {
         const entry_idx = self.findFreeEntry() orelse return core.Error.NoMem;
         const entry = &self.entries[entry_idx];
 
+        // 0 作为取消哨兵被引擎侧保留（rtx_timer_id==0 表示未挂定时器）：
+        // 跳过 id 0，避免首个定时器 id 与哨兵冲突。
+        if (self.next_id == 0) self.next_id +|= 1;
         const timer_id = self.next_id;
         self.next_id +|= 1;
 
@@ -288,7 +291,10 @@ pub const Timer = struct {
             if (entry.active and entry.id == id) {
                 const deadline_ns = entry.deadline_ns;
                 entry.active = false;
-                self.active_count -= 1;
+                // 防御：单飞取消/自然到期竞争下 active_count 可能已为 0。
+                // 正常不变量是 schedule++ / cancel-- 成对，若为 0 说明该 entry
+                // 已被 pollBatch 消费但 id 仍被引用，只清理 entry 不再减计数。
+                if (self.active_count > 0) self.active_count -= 1;
                 self.id_to_slot[slot] = 0xFFFFFFFF;
                 self.id_gen[slot] = 0xFFFFFFFF;
                 self.releaseEntry(idx);

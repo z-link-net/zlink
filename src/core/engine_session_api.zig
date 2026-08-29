@@ -177,7 +177,12 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         return;
                     }
                     // rtx_list 已空（数据已被 ACK）时定时器空转：不重传、不重调度、不写日志。
-                    if (tcp_ctrl.rtx_list == null) return;
+                    if (tcp_ctrl.rtx_list == null) {
+                        // 定时器已触发（pollBatch 已消费）：清除按 pcb 记录的 id，
+                        // 让后续发送挂新定时器时不会去 cancel 一个已失效的 id。
+                        tcp_ctrl.rtx_timer_id = 0;
+                        return;
+                    }
                     if (tcp_rtx.handleRtoTimeout(tcp_ctrl, self.getPool())) |rtx_pkt| {
                         // 发生超时丢包，通知拥塞控制
                         notifyLoss(self.cc, .timeout);
@@ -187,8 +192,11 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         } else {
                             self.stats.tx_frames += 1;
                         }
-                        // 重新调度下一次 RTO (handleRtoTimeout 内部已退避)
-                        _ = self.timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch {};
+                        // 重新调度下一次 RTO (handleRtoTimeout 内部已退避)。
+                        // 单飞语义：旧 id 已被 pollBatch 消费，直接登记新 id。
+                        tcp_ctrl.rtx_timer_id = self.timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch 0;
+                    } else {
+                        tcp_ctrl.rtx_timer_id = 0;
                     }
                 }
             }
@@ -366,7 +374,9 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
     const transition = tcp_impl.beginActiveOpen(session);
     session.tcp_state = transition.new_state;
     const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-    _ = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch {};
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
+    tcp_ctrl.rtx_timer_id = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch 0;
     return conn;
 }
 
@@ -388,7 +398,9 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
     const transition = tcp_impl.beginActiveOpen(session);
     session.tcp_state = transition.new_state;
     const timeout_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-    _ = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch {};
+    const tcp_ctrl6 = self.sessions.getTcpCtrl(session);
+    if (tcp_ctrl6.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl6.rtx_timer_id);
+    tcp_ctrl6.rtx_timer_id = self.timer.schedule(self.last_now_ns + timeout_ns, .{ .tcp_retransmit = session.pcb_id }) catch 0;
     return conn;
 }
 
@@ -513,7 +525,11 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
         if (is_first) {
             const rto = if (ctrl.rto > 0) ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-            _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
+            // 单飞重传定时器：避免同 pcb 重复挂载导致 timer heap 堆积。
+            if (ctrl.rtx_timer_id != 0) self.timer.cancel(ctrl.rtx_timer_id);
+            ctrl.rtx_timer_id = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch 0;
+        } else {
+            // rtx_list 非空时保持已挂的 RTO 定时器不动（单飞），不再新增。
         }
     }
 }
@@ -752,6 +768,13 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         const l3_proto = sessionL3Proto(session);
 
+        // 关闭连接前取消仍在挂起的 RTO 重传定时器，避免 timer heap 遗留死元素。
+        const tcp_ctrl = self.sessions.getTcpCtrl(session);
+        if (tcp_ctrl.rtx_timer_id != 0) {
+            self.timer.cancel(tcp_ctrl.rtx_timer_id);
+            tcp_ctrl.rtx_timer_id = 0;
+        }
+
         const transition = tcp_impl.beginLocalClose(session.tcp_state);
         session.tcp_state = transition.new_state;
         session.fast_path_mask = 0;
@@ -821,6 +844,13 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
 pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
     if (self.sessions.getByConnHandle(conn)) |session| {
         const l3_proto = sessionL3Proto(session);
+
+        // 强制终止前取消 RTO 重传定时器。
+        const tcp_ctrl = self.sessions.getTcpCtrl(session);
+        if (tcp_ctrl.rtx_timer_id != 0) {
+            self.timer.cancel(tcp_ctrl.rtx_timer_id);
+            tcp_ctrl.rtx_timer_id = 0;
+        }
 
         tcp_impl.enqueueTcpControlPacket(
             self,
@@ -1143,7 +1173,9 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
                 if (is_first) {
                     const t3 = self.perfNowNs();
                     const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                    _ = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch {};
+                    // 单飞重传定时器：重新挂载前先取消旧 id，避免同 pcb 堆积多个定时器。
+                    if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
+                    tcp_ctrl.rtx_timer_id = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch 0;
                     const t3_end = self.perfNowNs();
                     _ = self.stats.send_finalize_timer_ns.fetchAdd(t3_end - t3, .monotonic);
                     // P0-SLOWTRACE 2026-08-02: 单次 timer.schedule > 100us 记录。
@@ -1391,6 +1423,12 @@ pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
 /// 关闭超时 TCP 连接（清理所有资源并关闭会话）
 fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     const conn = session.connHandle();
+    // 单飞语义：超时关闭前取消该 pcb 仍挂起的 RTO 定时器。
+    const to_ctrl = self.sessions.getTcpCtrl(session);
+    if (to_ctrl.rtx_timer_id != 0) {
+        self.timer.cancel(to_ctrl.rtx_timer_id);
+        to_ctrl.rtx_timer_id = 0;
+    }
     releaseSessionTcpBuffers(self, session);
     clearPartialRxSlot(self, conn.slot);
     self.rx.tcp_rx_flow_cache.invalidate(conn);

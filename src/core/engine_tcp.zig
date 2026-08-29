@@ -379,7 +379,9 @@ pub fn processTcpAck(
         } else {
             stats.tx_frames += 1;
             const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else 200 * std.time.ns_per_ms;
-            _ = timer.schedule(now_ns + rto, .{ .tcp_retransmit = pcb_id }) catch {};
+            // 单飞重传定时器：先取消旧 id，再挂新 id，避免同 pcb 堆积多个定时器。
+            if (tcp_ctrl.rtx_timer_id != 0) timer.cancel(tcp_ctrl.rtx_timer_id);
+            tcp_ctrl.rtx_timer_id = timer.schedule(now_ns + rto, .{ .tcp_retransmit = pcb_id }) catch 0;
         }
     }
     if (tcp.ack_num > prev_snd_una) {
@@ -390,8 +392,15 @@ pub fn processTcpAck(
             newreno.cwnd = newreno.ssthresh;
         }
         cc.on_ack(cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una);
+        // 单飞重传定时器：向 snd_una 推进的 ACK 只需把唯一 RTO 定时器移到新
+        // deadline。旧实现每个 ACK 挂一个 → timer heap 堆积。取消旧 id 再挂新 id
+        // 会与自然到期（pollBatch 已消费、handleRawTimerEvent 已清 rtx_timer_id）
+        // 竞争，可能 active_count 下溢。因此仅在 rtx 仍非空时重挂；rtx 清空时
+        // 不取消——让定时器自然到期，handleRawTimerEvent 见 rtx_list==null 会
+        // 清 rtx_timer_id 且不重调度，等价于取消。
         if (tcp_ctrl.rtx_list != null) {
-            _ = timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch {};
+            if (tcp_ctrl.rtx_timer_id != 0) timer.cancel(tcp_ctrl.rtx_timer_id);
+            tcp_ctrl.rtx_timer_id = timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch 0;
         }
     } else if (tcp.ack_num == prev_snd_una and tcp_ctrl.rtx_list != null) {
         cc.on_ack(cc.ctx, 0, 0);
@@ -880,7 +889,10 @@ inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_tab
     // per-packet volatile fields (can't precompute)
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
     if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
-    return tcp.ack_num == self.sessions.getTcpCtrlConst(session).snd_una;
+    const ctrl = self.sessions.getTcpCtrlConst(session);
+    // 兼容 keep-alive 请求/响应：客户端纯 ACK 可能是对上一响应的确认（ack > snd_una）。
+    // 只要 ACK 在 [snd_una, snd_nxt] 窗口内即走快路径，避免每个响应 ACK 都落慢路径。
+    return tcp_mod.seqLe(ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, ctrl.snd_nxt);
 }
 
 /// Data hot path: single mask check + seq validation
@@ -891,7 +903,10 @@ inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_ta
     if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
     const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
     if (tcp_ctrl.ooo_bytes != 0) return false;
-    return tcp.ack_num == tcp_ctrl.snd_una and tcp.seq_num == tcp_ctrl.rcv_nxt;
+    // payload 必须严格按序；ACK 允许在 [snd_una, snd_nxt] 窗口内（keep-alive 下
+    // 请求通常携带对前一响应的确认），避免整个 HTTP 周期都走慢路径。
+    return tcp.seq_num == tcp_ctrl.rcv_nxt and
+        tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);
 }
 
 /// 处理已匹配会话的 TCP 数据包
@@ -931,6 +946,12 @@ fn processMatchedSession(
     // 不清理会导致 rtx_list 中的 PacketBuf 永久泄漏（slab live 计数持续增长）。
     if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
         if (debug_mode) std.log.info("[TCP_CLOSE] path=rst_received conn_slot={} tcp_state={any} flags=0x{x}\n", .{ conn.slot, session.tcp_state, tcp.flags });
+        // 单飞语义：RST 终止前取消 RTO 定时器，避免 timer heap 遗留死元素。
+        const rst_ctrl = self.sessions.getTcpCtrl(session);
+        if (rst_ctrl.rtx_timer_id != 0) {
+            self.timer.cancel(rst_ctrl.rtx_timer_id);
+            rst_ctrl.rtx_timer_id = 0;
+        }
         session_api.releaseSessionTcpBuffers(self, session);
         session_api.clearPartialRxSlot(self, conn.slot);
         self.rx.tcp_rx_flow_cache.invalidate(conn);
@@ -947,6 +968,23 @@ fn processMatchedSession(
 
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
         updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp);
+        // keep-alive 下纯 ACK 通常确认上一响应：必须推进 snd_una、释放 rtx 并
+        // 收缩 RTO 定时器，否则 rtx_list 永不清理、重复 ACK 慢路径计数堆积。
+        if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una) {
+            _ = processTcpAck(
+                &self.sessions,
+                session,
+                tcp,
+                self.getPool(),
+                &self.timer,
+                self.cc,
+                &self.tx.tx_ring,
+                &self.stats,
+                self.last_now_ns,
+                persist_interval_ns,
+                session.pcb_id,
+            );
+        }
         self.pool.free(buf);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         outcome.free_buf = false;
@@ -1006,6 +1044,23 @@ fn processMatchedSession(
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
             self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len) * 2048;
             noteDeliveredDataAck(self, session, l3_proto, true);
+        }
+        // keep-alive 请求携带对上一响应的确认：推进 snd_una、释放 rtx 并收缩 RTO。
+        // 若不处理，rtx_list 永远非空导致 timer/重传状态不健康。
+        if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una) {
+            _ = processTcpAck(
+                &self.sessions,
+                session,
+                tcp,
+                self.getPool(),
+                &self.timer,
+                self.cc,
+                &self.tx.tx_ring,
+                &self.stats,
+                self.last_now_ns,
+                persist_interval_ns,
+                session.pcb_id,
+            );
         }
 
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);

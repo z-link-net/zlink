@@ -1176,8 +1176,8 @@ test "engine send creates pending tx metadata and send_ready event" {
     try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
     try testing.expect(meta.src_port >= 49152);
     try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
-    // send uses ACK flags (0x10) for data segments
-    try testing.expectEqual(tcp_mod.TCP_FLAG_ACK, meta.tcp_flags);
+    // send uses ACK | PSH flags for data segments
+    try testing.expectEqual(tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH, meta.tcp_flags);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.send_ready, ev.typ);
@@ -1228,10 +1228,10 @@ test "engine send enforces injected cwnd limit on tcp payload" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    // With cwnd limit=1, sending 2 bytes should be blocked (chunk_size=2 > allowed=1)
-    try testing.expectError(types.Error.WouldBlock, engine.send(conn, "ab"));
-    // Sending 1 byte should succeed (chunk_size=1 <= allowed=1)
-    try testing.expectEqual(@as(usize, 1), try engine.send(conn, "a"));
+    // With cwnd limit=1, sending 2 bytes sends min(2, cwnd=1) = 1 byte
+    try testing.expectEqual(@as(usize, 1), try engine.send(conn, "ab"));
+    // With cwnd fully consumed (inflight=1, cwnd=1), next send returns WouldBlock
+    try testing.expectError(types.Error.WouldBlock, engine.send(conn, "a"));
 }
 
 test "engine send rejects oversized udp payload before u16 cast" {

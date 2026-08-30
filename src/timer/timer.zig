@@ -118,6 +118,10 @@ pub const Timer = struct {
     /// P0-STAT 2026-08-02: 校准统计——确认 RTO timer 是否"创建-取消"成对，
     /// 还是"创建后从不取消直到自然到期"。若 cancel==0 说明 timer 无法复用。
     diag_cancel_total: u64 = 0,
+    /// Number of cancels that found an active entry after the active counter
+    /// had already reached zero. This is a safety-net signal for a lifecycle
+    /// race; it must remain zero in a correctly serialized owner path.
+    diag_cancel_underflow_guarded: u64 = 0,
     active_count: u32,
 
     const WheelCtx = struct {
@@ -294,7 +298,11 @@ pub const Timer = struct {
                 // 防御：单飞取消/自然到期竞争下 active_count 可能已为 0。
                 // 正常不变量是 schedule++ / cancel-- 成对，若为 0 说明该 entry
                 // 已被 pollBatch 消费但 id 仍被引用，只清理 entry 不再减计数。
-                if (self.active_count > 0) self.active_count -= 1;
+                if (self.active_count > 0) {
+                    self.active_count -= 1;
+                } else {
+                    self.diag_cancel_underflow_guarded +%= 1;
+                }
                 self.id_to_slot[slot] = 0xFFFFFFFF;
                 self.id_gen[slot] = 0xFFFFFFFF;
                 self.releaseEntry(idx);
@@ -414,9 +422,9 @@ pub const Timer = struct {
 
     pub fn diagCounters(self: *const Timer) [9]u64 {
         return .{
-            self.diag_sched_total,      self.diag_sched_retransmit, self.diag_sched_close_timeout,
-            self.diag_sched_persist,    self.diag_sched_keepalive,  self.diag_sched_arp,
-            self.diag_sched_custom,     self.diag_fired_dropped,    self.diag_fast_forward,
+            self.diag_sched_total,   self.diag_sched_retransmit, self.diag_sched_close_timeout,
+            self.diag_sched_persist, self.diag_sched_keepalive,  self.diag_sched_arp,
+            self.diag_sched_custom,  self.diag_fired_dropped,    self.diag_fast_forward,
         };
     }
 
@@ -434,13 +442,17 @@ pub const Timer = struct {
     /// P0-DIAG 2026-08-02: 直接数组状态（count/capacity）。
     pub fn diagMapState(self: *const Timer) [4]u64 {
         return .{
-            self.active_count, self.capacity,
+            self.active_count,     self.capacity,
             self.diag_sched_total, self.diag_sched_retransmit,
         };
     }
 
     pub fn diagEarlyRequeue(self: *const Timer) u64 {
         return self.diag_early_requeue;
+    }
+
+    pub fn diagCancelUnderflowGuarded(self: *const Timer) u64 {
+        return self.diag_cancel_underflow_guarded;
     }
 
     pub fn diagState(self: *const Timer) [6]u64 {
@@ -821,6 +833,7 @@ test "timer cancel reentry and rearm stays consistent" {
     try testing.expectEqual(@as(usize, 1), count);
     try testing.expectEqual(@as(u64, 22), events[0].custom);
     try testing.expectEqual(@as(?u64, null), timer.nextDeadline());
+    try testing.expectEqual(@as(u64, 0), timer.diagCancelUnderflowGuarded());
 }
 
 test "timer out-of-order scheduling still fires by deadline" {

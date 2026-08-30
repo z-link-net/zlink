@@ -909,6 +909,20 @@ inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_ta
         tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);
 }
 
+/// Timestamp DATA hot path: timestamps are common on real TCP clients, but
+/// they cannot use the no-options fast-path mask.  Keep the same strict
+/// in-order and window checks while preserving PAWS validation below; packets
+/// with SACK/OOO or an invalid sequence remain on the general path.
+inline fn isTimestampDataHotPath(session: *const session_table_mod.Session, tcp_ctrl: *const session_table_mod.TcpSession, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    if (!has_ack or !has_payload) return false;
+    if (session.tcp_state != .established) return false;
+    if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
+    if (tcp.tsval == null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
+    if (tcp_ctrl.ooo_bytes != 0) return false;
+    return tcp.seq_num == tcp_ctrl.rcv_nxt and
+        tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);
+}
+
 /// 处理已匹配会话的 TCP 数据包
 /// 这是 TCP 接收路径的核心处理函数，在会话已找到后执行：
 /// - 快速路径检查（ACK-only hot path / Data-only hot path）
@@ -1091,6 +1105,75 @@ fn processMatchedSession(
     updatePawsTimestamp(&self.sessions, session, tcp, self.last_now_ns);
 
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    if (isTimestampDataHotPath(session, tcp_ctrl, tcp, has_payload, has_ack)) {
+        updateScaledSendWindow(tcp_ctrl, tcp);
+        const ring_t0 = probeNow(self.platform, debug_mode);
+        buf.data_off += tcp.payload_offset;
+        buf.data_len = tcp.payload_len;
+
+        self.stats.stage_rx_tcp_payload += 1;
+        if (self.cfg.zero_copy) {
+            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
+                tcp_ctrl.rcv_wnd = 0;
+                self.stats.dropped_frames += 1;
+                self.stats.stage_deliver_drop_queue += 1;
+                outcome.free_buf = true;
+                probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                return outcome;
+            };
+            tcp_ctrl.rcv_nxt += tcp.payload_len;
+            outcome.delivered = tcp.payload_len;
+            outcome.free_buf = false;
+        } else {
+            const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+                tcp_ctrl.rcv_wnd = 0;
+                self.stats.dropped_frames += 1;
+                self.stats.stage_deliver_drop_clone += 1;
+                outcome.free_buf = true;
+                probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                return outcome;
+            };
+            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
+                self.pool.free(stable_buf);
+                tcp_ctrl.rcv_wnd = 0;
+                self.stats.dropped_frames += 1;
+                self.stats.stage_deliver_drop_queue += 1;
+                outcome.free_buf = true;
+                probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                return outcome;
+            };
+            tcp_ctrl.rcv_nxt += tcp.payload_len;
+            outcome.delivered = tcp.payload_len;
+            outcome.free_buf = true;
+        }
+
+        self.stats.stage_deliver_ok += 1;
+        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
+        noteDeliveredDataAck(self, session, l3_proto, true);
+        if (tcp.ack_num != tcp_ctrl.snd_una) {
+            _ = processTcpAck(
+                &self.sessions,
+                session,
+                tcp,
+                self.getPool(),
+                &self.timer,
+                self.cc,
+                &self.tx.tx_ring,
+                &self.stats,
+                self.last_now_ns,
+                persist_interval_ns,
+                session.pcb_id,
+            );
+        }
+        probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+        probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+        if (queueReadableBytes(self, conn) > 0) outcome.event_type = .recv_ready;
+        return outcome;
+    }
+
     if (fast_candidate and has_payload and has_ack and
         !tcp_ctrl.ts_enabled and
         tcp.tsval == null and
@@ -1310,6 +1393,13 @@ pub const TcpParsedMeta = struct {
     payload_len: u16,
     /// 流哈希值（用于连接查找加速）
     flow_hash: u32,
+    /// TCP options retained by the batch parser so timestamp/SACK packets do
+    /// not get reclassified as the no-options hot path.
+    sack_permitted: bool = false,
+    sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
+    sack_blocks_len: u8 = 0,
+    tsval: ?u32 = null,
+    tsecr: ?u32 = null,
 };
 
 /// 处理 TCP 接收路径的主入口
@@ -1413,6 +1503,11 @@ pub fn handleTcpRx(
             .payload_offset = m.hlen,
             .payload_len = m.payload_len,
             .options = &[_]u8{},
+            .sack_permitted = m.sack_permitted,
+            .sack_blocks = m.sack_blocks,
+            .sack_blocks_len = m.sack_blocks_len,
+            .tsval = m.tsval,
+            .tsecr = m.tsecr,
         };
     } else {
         const parse_t0 = probeNow(self.platform, debug_mode);

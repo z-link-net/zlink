@@ -1594,6 +1594,66 @@ pub const Engine = struct {
             peer_mac: types.MacAddr,
         };
 
+        const ParsedTcpOptions = struct {
+            sack_permitted: bool = false,
+            sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
+            sack_blocks_len: u8 = 0,
+            tsval: ?u32 = null,
+            tsecr: ?u32 = null,
+        };
+
+        inline fn readU32(data: [*]const u8, offset: usize) u32 {
+            return (@as(u32, data[offset]) << 24) |
+                (@as(u32, data[offset + 1]) << 16) |
+                (@as(u32, data[offset + 2]) << 8) |
+                @as(u32, data[offset + 3]);
+        }
+
+        inline fn parseTcpOptions(data: [*]const u8, tcp_off: usize, tcp_hlen: u8) ParsedTcpOptions {
+            var parsed = ParsedTcpOptions{};
+            if (tcp_hlen <= tcp_mod.TCP_HDR_MIN_SIZE) return parsed;
+
+            var i = tcp_off + tcp_mod.TCP_HDR_MIN_SIZE;
+            const end = tcp_off + @as(usize, tcp_hlen);
+            while (i < end) {
+                const kind = data[i];
+                if (kind == tcp_mod.OPT_EOL) break;
+                if (kind == tcp_mod.OPT_NOP) {
+                    i += 1;
+                    continue;
+                }
+                if (i + 1 >= end) break;
+                const len = data[i + 1];
+                if (len < 2 or i + @as(usize, len) > end) break;
+
+                switch (kind) {
+                    tcp_mod.OPT_SACK_PERM => {
+                        if (len == 2) parsed.sack_permitted = true;
+                    },
+                    tcp_mod.OPT_SACK => {
+                        const block_count = @min(@as(usize, 4), (@as(usize, len) - 2) / 8);
+                        parsed.sack_blocks_len = @intCast(block_count);
+                        for (0..block_count) |block_idx| {
+                            const offset = i + 2 + block_idx * 8;
+                            parsed.sack_blocks[block_idx] = .{
+                                .left = readU32(data, offset),
+                                .right = readU32(data, offset + 4),
+                            };
+                        }
+                    },
+                    tcp_mod.OPT_TIMESTAMP => {
+                        if (len == 10) {
+                            parsed.tsval = readU32(data, i + 2);
+                            parsed.tsecr = readU32(data, i + 6);
+                        }
+                    },
+                    else => {},
+                }
+                i += len;
+            }
+            return parsed;
+        }
+
         inline fn parseTcpIpv4Generic(data: [*]const u8, data_len: usize, seed: [16]u8) ?TcpParseResult {
             if (data_len < 54) return null;
             const eth_type = std.mem.readInt(u16, data[12..14], .big);
@@ -1616,6 +1676,7 @@ pub const Engine = struct {
             var peer_mac: types.MacAddr = undefined;
             @memcpy(&peer_mac, data[6..12]);
 
+            const options = parseTcpOptions(data, tcp_off, tcp_hlen);
             return .{
                 .src_ip = src_ip,
                 .dst_ip = dst_ip,
@@ -1636,6 +1697,11 @@ pub const Engine = struct {
                         .remote_ip = src_ip,
                         .remote_port = std.mem.readInt(u16, data[tcp_off .. tcp_off + 2], .big),
                     }, seed),
+                    .sack_permitted = options.sack_permitted,
+                    .sack_blocks = options.sack_blocks,
+                    .sack_blocks_len = options.sack_blocks_len,
+                    .tsval = options.tsval,
+                    .tsecr = options.tsecr,
                 },
             };
         }
@@ -1679,6 +1745,7 @@ pub const Engine = struct {
             var peer_mac: types.MacAddr = undefined;
             @memcpy(&peer_mac, data[6..12]);
 
+            const options = parseTcpOptions(data, 14 + 20, tcp_hlen);
             return .{
                 .src_ip = src_ip,
                 .dst_ip = dst_ip,
@@ -1699,6 +1766,11 @@ pub const Engine = struct {
                         .remote_ip = src_ip,
                         .remote_port = src_port,
                     }, seed),
+                    .sack_permitted = options.sack_permitted,
+                    .sack_blocks = options.sack_blocks,
+                    .sack_blocks_len = options.sack_blocks_len,
+                    .tsval = options.tsval,
+                    .tsecr = options.tsecr,
                 },
             };
         }

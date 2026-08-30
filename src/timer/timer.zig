@@ -248,9 +248,12 @@ pub const Timer = struct {
 
         self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
         const node = &self.wheel_nodes[entry_idx];
-        if (self.wheel.current_tick == 0) {
-            self.wheel.current_tick = nsToTickFloor(deadline_ns);
-        }
+        // Keep the wheel clock monotonic.  Initialising current_tick from the
+        // first deadline makes an out-of-order second schedule invisible when
+        // it lands in an earlier tick (for example, schedule 2ms then 1ms).
+        // Starting at zero is safe: a far-future first deadline is handled by
+        // fastForward(), while short deadlines advance through the small
+        // number of elapsed ticks normally.
         node.expires = nsToTickCeil(deadline_ns);
         node.ctx = &self.wheel_ctx[entry_idx];
         node.next = null;

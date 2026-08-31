@@ -256,6 +256,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("benchmark/benchmark_warm.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     bench_warm_root.addImport("zlink", zlink_mod);
     const bench_warm_tests = b.addTest(.{

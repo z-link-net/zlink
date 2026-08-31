@@ -537,6 +537,16 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 /// 发送数据（TCP/UDP 用户数据字节流）
 /// 将用户数据字节流封装为帧并入队 TX Ring。
 /// TCP 路径会检查发送窗口和拥塞控制窗口，支持自动分片。
+inline fn probeNow(self: anytype) u64 {
+    return if (self.cfg.debug_mode) self.perfNowNs() else 0;
+}
+
+inline fn probeRecord(self: anytype, bucket: anytype, elapsed: u64) void {
+    if (self.cfg.debug_mode) {
+        _ = bucket.fetchAdd(elapsed, .monotonic);
+    }
+}
+
 /// UDP 路径直接封装并发送。
 ///
 /// 参数：
@@ -550,12 +560,12 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
     if (data.len == 0) return types.Error.Invalid;
     if (data.len > std.math.maxInt(u16)) return types.Error.Invalid;
 
-    const t0 = self.perfNowNs();
+    const t0 = probeNow(self);
     if (self.sessions.getByConnHandle(conn)) |session| {
         const tcp_ctrl = self.sessions.getTcpCtrl(session);
-        _ = self.stats.send_session_lookup_ns.fetchAdd(self.perfNowNs() - t0, .monotonic);
+        probeRecord(self, &self.stats.send_session_lookup_ns, probeNow(self) - t0);
 
-        const t1 = self.perfNowNs();
+        const t1 = probeNow(self);
         var chunk_size = @min(data.len, tcp_ctrl.snd_wnd);
 
         const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
@@ -568,15 +578,15 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
         }
-        _ = self.stats.send_cwnd_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);
+        probeRecord(self, &self.stats.send_cwnd_ns, probeNow(self) - t1);
 
         const payload_len: u16 = @intCast(chunk_size);
         const l3_proto = sessionL3Proto(session);
         const frame_len = send_impl.frameLen(l3_proto, .tcp, payload_len);
         if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
-        const t2 = self.perfNowNs();
-        try queueTxFrame(self, .{
+        const t2 = probeNow(self);
+        try queueTxFrameWithSession(self, .{
             .frame_len = frame_len,
             .payload_len = payload_len,
             .l3_proto = l3_proto,
@@ -590,37 +600,29 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             .tcp_ack_num = tcp_ctrl.rcv_nxt,
             .tx_ol_flags = 0,
             .dst_mac = tcp_ctrl.dst_mac,
-        }, conn, data[0..chunk_size]);
-        const t_queue_end = self.perfNowNs();
-        _ = self.stats.send_queue_tx_ns.fetchAdd(t_queue_end - t2, .monotonic);
-        // P0-DIST 2026-08-02: send 耗时三档分布（<10us / 10-100us / >100us）。
-        const qt_dur = t_queue_end - t2;
-        if (qt_dur < 10_000) {
-            _ = self.stats.send_qt_fast.fetchAdd(1, .monotonic);
-        } else if (qt_dur < 100_000) {
-            _ = self.stats.send_qt_med.fetchAdd(1, .monotonic);
-        } else {
-            _ = self.stats.send_qt_slow.fetchAdd(1, .monotonic);
-        }
-        // P0-SLOWTRACE 2026-08-02: 捕获单次 send > 200us 的异常实例，
-        // 记录 queueTxFrame 内部子阶段分解（alloc/build/finalize）。
-        if (t_queue_end - t2 > 200_000) {
-            const sl = self.stats.send_session_lookup_ns.load(.monotonic);
-            const cw = self.stats.send_cwnd_ns.load(.monotonic);
-            const ap = self.stats.send_alloc_packet_ns.load(.monotonic);
-            const bf = self.stats.send_build_frame_ns.load(.monotonic);
-            const tp = self.stats.send_tx_push_ns.load(.monotonic);
-            const ft = self.stats.send_finalize_timer_ns.load(.monotonic);
-            _ = sl;
-            _ = cw;
-            _ = ap;
-            _ = bf;
-            _ = tp;
-            _ = ft;
-            std.log.warn("ENGINE_SEND_SLOW: conn_slot={d} gen={d} len={d} cwnd={d} inflight={d} snd_wnd={d} | queue_tx={d}us", .{
-                conn.slot,                 conn.generation, data.len, self.cc.cwnd(self.cc.ctx), tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una, tcp_ctrl.snd_wnd,
-                (t_queue_end - t2) / 1000,
-            });
+        }, conn, session, data[0..chunk_size]);
+        const t_queue_end = probeNow(self);
+        if (self.cfg.debug_mode) {
+            _ = self.stats.send_queue_tx_ns.fetchAdd(t_queue_end - t2, .monotonic);
+            const qt_dur = t_queue_end - t2;
+            if (qt_dur < 10_000) {
+                _ = self.stats.send_qt_fast.fetchAdd(1, .monotonic);
+            } else if (qt_dur < 100_000) {
+                _ = self.stats.send_qt_med.fetchAdd(1, .monotonic);
+            } else {
+                _ = self.stats.send_qt_slow.fetchAdd(1, .monotonic);
+            }
+            if (t_queue_end - t2 > 200_000) {
+                std.log.warn("ENGINE_SEND_SLOW: conn_slot={d} gen={d} len={d} cwnd={d} inflight={d} snd_wnd={d} | queue_tx={d}us", .{
+                    conn.slot,
+                    conn.generation,
+                    data.len,
+                    cwnd_val,
+                    inflight,
+                    tcp_ctrl.snd_wnd,
+                    (t_queue_end - t2) / 1000,
+                });
+            }
         }
         return chunk_size;
     } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
@@ -1085,6 +1087,20 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
                         self.events.recv_ready_event_idx[conn.slot] = invalid_idx;
                     }
                 }
+            } else if (ev.typ == .send_ready) {
+                const cached_idx = self.events.send_ready_event_idx[conn.slot];
+                if (cached_idx != invalid_idx) {
+                    if (cached_idx >= pending_len) {
+                        self.events.send_ready_event_idx[conn.slot] = invalid_idx;
+                    } else {
+                        const pending = &self.events.pending_events[cached_idx];
+                        if (pending.typ == .send_ready and pending.conn != null and pending.conn.?.slot == conn.slot and pending.conn.?.generation == conn.generation) {
+                            pending.writable_bytes +|= ev.writable_bytes;
+                            return;
+                        }
+                        self.events.send_ready_event_idx[conn.slot] = invalid_idx;
+                    }
+                }
             }
         }
     }
@@ -1135,6 +1151,8 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
         if (conn.slot < self.events.recv_ready_event_idx.len) {
             if (ev.typ == .recv_ready) {
                 self.events.recv_ready_event_idx[conn.slot] = @intCast(tail);
+            } else if (ev.typ == .send_ready) {
+                self.events.send_ready_event_idx[conn.slot] = @intCast(tail);
             }
         }
     }
@@ -1143,45 +1161,43 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 /// 终结队列化发送：入队 TX Ring 并发送事件通知
 /// 将构建好的帧推入 TX Ring，更新统计计数。
 /// TCP 数据帧会自动加入重传队列并调度超时定时器。
-fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle) types.Error!void {
-    const t0 = self.perfNowNs();
+fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle, session_opt: ?*tcp_table.TcpSessionEntry) types.Error!void {
+    const t0 = probeNow(self);
     if (!self.tx.tx_ring.push(buf)) {
         self.getPool().free(buf);
         self.stats.tx_dropped_queue_full += 1;
         self.stats.stage_tx_ring_push_fail += 1;
-        _ = self.stats.send_finalize_tx_ns.fetchAdd(self.perfNowNs() - t0, .monotonic);
+        probeRecord(self, &self.stats.send_finalize_tx_ns, probeNow(self) - t0);
         return types.Error.NoMem;
     }
 
     self.stats.tx_frames += 1;
     self.stats.stage_tx_ring_push_ok += 1;
-    _ = self.stats.send_tx_push_ns.fetchAdd(self.perfNowNs() - t0, .monotonic);
+    probeRecord(self, &self.stats.send_tx_push_ns, probeNow(self) - t0);
 
     if (conn) |conn_handle| {
         if (meta.l4_proto == .tcp and meta.payload_len > 0) {
-            const t1 = self.perfNowNs();
-            if (self.sessions.getByConnHandle(conn_handle)) |session| {
-                _ = self.stats.send_finalize_lookup_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);
+            const t1 = probeNow(self);
+            const session_res = session_opt orelse self.sessions.getByConnHandle(conn_handle);
+            if (session_res) |session| {
+                probeRecord(self, &self.stats.send_finalize_lookup_ns, probeNow(self) - t1);
                 const tcp_ctrl = self.sessions.getTcpCtrl(session);
                 const is_first = tcp_ctrl.rtx_list == null;
                 buffer_mod.setTcpPayloadLenFlag(buf, meta.payload_len);
-                const t2 = self.perfNowNs();
+                const t2 = probeNow(self);
                 tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
                 tcp_ctrl.snd_nxt +%= meta.payload_len;
-                _ = self.stats.send_finalize_enqueue_ns.fetchAdd(self.perfNowNs() - t2, .monotonic);
+                probeRecord(self, &self.stats.send_finalize_enqueue_ns, probeNow(self) - t2);
 
                 if (is_first) {
-                    const t3 = self.perfNowNs();
+                    const t3 = probeNow(self);
                     const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
                     // 单飞重传定时器：重新挂载前先取消旧 id，避免同 pcb 堆积多个定时器。
                     if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
                     tcp_ctrl.rtx_timer_id = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch 0;
-                    const t3_end = self.perfNowNs();
-                    _ = self.stats.send_finalize_timer_ns.fetchAdd(t3_end - t3, .monotonic);
-                    // P0-SLOWTRACE 2026-08-02: 单次 timer.schedule > 100us 记录。
-                    // ENGINE_SEND_SLOW 显示 queue_tx=230-589us，需确认 timer.schedule
-                    // 是否为每次发送的固定 200-500us 开销。
-                    if (t3_end - t3 > 100_000) {
+                    const t3_end = probeNow(self);
+                    probeRecord(self, &self.stats.send_finalize_timer_ns, t3_end - t3);
+                    if (self.cfg.debug_mode and t3_end - t3 > 100_000) {
                         std.log.warn("TIMER_SCHEDULE_SLOW: conn_slot={d} gen={d} rto_ms={d} schedule={d}us active={d} heap={d}", .{
                             conn_handle.slot,         conn_handle.generation, rto / 1_000_000, (t3_end - t3) / 1000,
                             self.timer.activeCount(), self.timer.heapLen(),
@@ -1189,7 +1205,7 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
                     }
                 }
             } else {
-                _ = self.stats.send_finalize_lookup_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);
+                probeRecord(self, &self.stats.send_finalize_lookup_ns, probeNow(self) - t1);
             }
         }
     }
@@ -1197,7 +1213,7 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
     self.tx.pending_tx = meta;
 
     if (conn) |conn_handle| {
-        const t2 = self.perfNowNs();
+        const t2 = probeNow(self);
         try pushEvent(self, .{
             .typ = .send_ready,
             .conn = conn_handle,
@@ -1205,8 +1221,12 @@ fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta
             .l4_proto = meta.l4_proto,
             .writable_bytes = meta.payload_len,
         });
-        _ = self.stats.send_push_event_ns.fetchAdd(self.perfNowNs() - t2, .monotonic);
+        probeRecord(self, &self.stats.send_push_event_ns, probeNow(self) - t2);
     }
+}
+
+fn finalizeQueuedTx(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle) types.Error!void {
+    return finalizeQueuedTxWithSession(self, buf, meta, conn, null);
 }
 
 /// 尝试使用 TCP 模板构建帧（快速路径）
@@ -1285,24 +1305,15 @@ fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
     return true;
 }
 
-/// 入队 TX 帧到发送 Ring
-/// 将元数据 + 负载序列化为帧并入队发送。
-/// 优先尝试使用 TCP/UDP 模板加速序列化。
-/// TCP 数据帧会自动加入重传队列并调度超时定时器。
-///
-/// 参数：
-/// - self: Engine 实例
-/// - meta: 发送帧元数据
-/// - conn: 可选连接句柄（TCP 路径需要用于重传管理）
-/// - payload: 待发送负载数据
-pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
+/// 入队 TX 帧到发送 Ring (支持复用外部查找的 session)
+pub fn queueTxFrameWithSession(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, session_opt: ?*tcp_table.TcpSessionEntry, payload: []const u8) types.Error!void {
     self.perf_probe.queue_tx_frame_calls += 1;
-    const t0 = self.perfNowNs();
+    const t0 = probeNow(self);
     const buf = self.allocPacket(meta.frame_len) catch {
         self.stats.pool_alloc_failures += 1;
         return types.Error.NoMem;
     };
-    _ = self.stats.send_alloc_packet_ns.fetchAdd(self.perfNowNs() - t0, .monotonic);
+    probeRecord(self, &self.stats.send_alloc_packet_ns, probeNow(self) - t0);
     errdefer self.getPool().free(buf);
     buf.data_off = 0;
     buf.data_len = 0;
@@ -1311,38 +1322,44 @@ pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload
     buf.tx_time_ns = 0;
 
     if (meta.l4_proto == .tcp and conn != null) {
-        if (self.sessions.getByConnHandle(conn.?)) |session| {
-            const t1 = self.perfNowNs();
+        const session_res = session_opt orelse self.sessions.getByConnHandle(conn.?);
+        if (session_res) |session| {
+            const t1 = probeNow(self);
             if (tryBuildTemplatedTcpFrame(self, session, meta, payload, buf)) {
-                _ = self.stats.send_build_frame_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);
-                const t2 = self.perfNowNs();
-                try finalizeQueuedTx(self, buf, meta, conn);
-                _ = self.stats.send_finalize_tx_ns.fetchAdd(self.perfNowNs() - t2, .monotonic);
+                probeRecord(self, &self.stats.send_build_frame_ns, probeNow(self) - t1);
+                const t2 = probeNow(self);
+                try finalizeQueuedTxWithSession(self, buf, meta, conn, session);
+                probeRecord(self, &self.stats.send_finalize_tx_ns, probeNow(self) - t2);
                 return;
             }
-            _ = self.stats.send_build_frame_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);
+            probeRecord(self, &self.stats.send_build_frame_ns, probeNow(self) - t1);
         }
     }
 
     if (meta.l4_proto == .udp and conn != null) {
         if (self.sessions.getByUdpConnHandle(conn.?)) |session| {
             if (tryBuildTemplatedUdpFrame(self, session, meta, payload, buf)) {
-                const t2 = self.perfNowNs();
-                try finalizeQueuedTx(self, buf, meta, conn);
-                _ = self.stats.send_finalize_tx_ns.fetchAdd(self.perfNowNs() - t2, .monotonic);
+                const t2 = probeNow(self);
+                try finalizeQueuedTxWithSession(self, buf, meta, conn, null);
+                probeRecord(self, &self.stats.send_finalize_tx_ns, probeNow(self) - t2);
                 return;
             }
         }
     }
 
-    const t1 = self.perfNowNs();
+    const t1 = probeNow(self);
     const frame_len = try tx_impl.serializeTx(buf.buf_addr[0..buf.buf_len], meta, payload, self.cfg, &self.arp_cache);
     buf.data_off = 0;
     buf.data_len = @intCast(frame_len);
-    _ = self.stats.send_build_frame_ns.fetchAdd(self.perfNowNs() - t1, .monotonic);
-    const t2 = self.perfNowNs();
-    try finalizeQueuedTx(self, buf, meta, conn);
-    _ = self.stats.send_finalize_tx_ns.fetchAdd(self.perfNowNs() - t2, .monotonic);
+    probeRecord(self, &self.stats.send_build_frame_ns, probeNow(self) - t1);
+    const t2 = probeNow(self);
+    try finalizeQueuedTxWithSession(self, buf, meta, conn, session_opt);
+    probeRecord(self, &self.stats.send_finalize_tx_ns, probeNow(self) - t2);
+}
+
+/// 入队 TX 帧到发送 Ring
+pub fn queueTxFrame(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle, payload: []const u8) types.Error!void {
+    return queueTxFrameWithSession(self, meta, conn, null, payload);
 }
 
 /// 构建 UDP TX 模板（42 字节固定头部）

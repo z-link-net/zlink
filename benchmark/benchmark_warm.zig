@@ -80,6 +80,24 @@ test "warm_tcp_tx" {
     tcp_ctrl.snd_wnd = 1 << 30;
     tcp_ctrl.rcv_wnd = 65535;
     tcp_ctrl.dst_mac = fake_mac;
+
+    // 初始化 TCP ACK 模板（快速路径）
+    var template: [54]u8 = [_]u8{0} ** 54;
+    @memcpy(template[0..6], &fake_mac);
+    @memcpy(template[6..12], &engine.cfg.iface.mac);
+    template[12] = 0x08;
+    template[13] = 0x00;
+    template[14] = 0x45;
+    template[23] = 6;
+    std.mem.writeInt(u32, template[26..30], engine.cfg.iface.ip, .big);
+    std.mem.writeInt(u32, template[30..34], remote_ip, .big);
+    std.mem.writeInt(u16, template[34..36], 12345, .big);
+    std.mem.writeInt(u16, template[36..38], 80, .big);
+    template[46] = 0x50;
+    template[47] = 0x10;
+    @memcpy(tcp_ctrl.ack_template[0..54], &template);
+    tcp_ctrl.ack_template_valid = true;
+
     drainTx(&engine);
     drainEvents(&engine);
 
@@ -114,7 +132,84 @@ test "warm_tcp_tx" {
     const frame_bytes: u64 = payload.len + 14 + 20 + 20;
     const gbps = (@as(f64, @floatFromInt(BENCH_ITERS * frame_bytes)) * 8.0) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
     const stats = engine.getStats();
-    std.debug.print("TCP TX [Warm, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B) [pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, gbps, payload.len, frame_bytes, stats.pool_alloc_failures, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
+    std.debug.print("TCP TX [Warm 9B, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B) [pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, gbps, payload.len, frame_bytes, stats.pool_alloc_failures, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
+}
+
+// 预热基准：TCP 发送吞吐量 (1KB 真实业务/HTTP 报文)
+test "warm_tcp_tx_1kb" {
+    const allocator = std.heap.page_allocator;
+    std.debug.print("\n--- ZLink Warm TCP TX 1KB Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
+
+    const remote_ip: u32 = 0x01010101;
+    const fake_mac = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    const payload_1k = [_]u8{'X'} ** 1024;
+
+    const cfg = config_mod.defaultConfig();
+    var engine = try engine_mod.Engine.init(allocator, cfg);
+    defer engine.deinit();
+
+    engine.arp_cache.insert(remote_ip, fake_mac, 0);
+    const handle = try engine.connect(remote_ip, 80);
+
+    const session = engine.sessions.getByConnHandle(handle).?;
+    session.tcp_state = .established;
+    const tcp_ctrl = engine.sessions.getTcpCtrl(session);
+    tcp_ctrl.snd_wnd = 1 << 30;
+    tcp_ctrl.rcv_wnd = 65535;
+    tcp_ctrl.dst_mac = fake_mac;
+
+    // 初始化 TCP ACK 模板（快速路径）
+    var template: [54]u8 = [_]u8{0} ** 54;
+    @memcpy(template[0..6], &fake_mac);
+    @memcpy(template[6..12], &engine.cfg.iface.mac);
+    template[12] = 0x08;
+    template[13] = 0x00;
+    template[14] = 0x45;
+    template[23] = 6;
+    std.mem.writeInt(u32, template[26..30], engine.cfg.iface.ip, .big);
+    std.mem.writeInt(u32, template[30..34], remote_ip, .big);
+    std.mem.writeInt(u16, template[34..36], 12345, .big);
+    std.mem.writeInt(u16, template[36..38], 80, .big);
+    template[46] = 0x50;
+    template[47] = 0x10;
+    @memcpy(tcp_ctrl.ack_template[0..54], &template);
+    tcp_ctrl.ack_template_valid = true;
+
+    drainTx(&engine);
+    drainEvents(&engine);
+
+    // 预热阶段
+    var wi: usize = 0;
+    while (wi < WARMUP_ITERS) : (wi += 1) {
+        _ = try engine.send(handle, &payload_1k);
+        if (wi % BATCH == BATCH - 1) {
+            _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+            drainTx(&engine);
+            drainEvents(&engine);
+        }
+    }
+    _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+    drainTx(&engine);
+    drainEvents(&engine);
+
+    // 计时阶段
+    const batch_iters = BENCH_ITERS / BATCH;
+    const start = getTimeNs();
+    for (0..batch_iters) |_| {
+        for (0..BATCH) |_| {
+            _ = try engine.send(handle, &payload_1k);
+        }
+        _ = tcp_rtx.ackRtx(tcp_ctrl, tcp_ctrl.snd_nxt, &engine.pool, 0);
+        drainTx(&engine);
+        drainEvents(&engine);
+    }
+    const elapsed_ns = getTimeNs() - start;
+
+    const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
+    const frame_bytes: u64 = payload_1k.len + 14 + 20 + 20;
+    const gbps = (@as(f64, @floatFromInt(BENCH_ITERS * frame_bytes)) * 8.0) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9) / 1e9;
+    const stats = engine.getStats();
+    std.debug.print("TCP TX [Warm 1KB, Batch={d}]: {d:2.3} Mpps  |  {d:2.2} Gbps  (payload={d}B frame={d}B) [pool_fail={d} ring_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, gbps, payload_1k.len, frame_bytes, stats.pool_alloc_failures, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
 }
 
 // 预热基准：UDP 接收吞吐量（先 10K 预热，再 500K 计时）

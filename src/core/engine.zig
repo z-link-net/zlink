@@ -2447,6 +2447,39 @@ pub const Engine = struct {
         return last;
     }
 
+    /// 批量申请 PacketBuf 缓冲区
+    pub fn allocPacketBatch(self: *Engine, size: u16, out: []*buffer_mod.PacketBuf) usize {
+        if (out.len == 0) return 0;
+        var count: usize = 0;
+        const needed = size + self.pool.packet_headroom;
+
+        // 快速路径：先从 tx_buf_cache 提取
+        while (self.tx.tx_buf_cache_count > 0 and count < out.len) {
+            const buf = self.tx.tx_buf_cache[self.tx.tx_buf_cache_count - 1];
+            if (buf.buf_len >= needed) {
+                self.tx.tx_buf_cache_count -= 1;
+                buf.refcnt = 1;
+                buf.ol_flags = 0;
+                buf.free_cb = null;
+                buf.free_ctx = null;
+                out[count] = buf;
+                count += 1;
+            } else {
+                self.pool.freeBatch(self.tx.tx_buf_cache[0..self.tx.tx_buf_cache_count]);
+                self.tx.tx_buf_cache_count = 0;
+                break;
+            }
+        }
+
+        if (count == out.len) return count;
+
+        // 批量从底层 Pool 申请剩余部分
+        const remaining = out[count..];
+        const n = self.pool.allocBatch(size, remaining);
+        count += n;
+        return count;
+    }
+
     /// 发送数据（通过字节切片）
     pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) types.Error!usize {
         return session_api.send(self, conn, data);
@@ -2580,17 +2613,9 @@ pub const Engine = struct {
     }
 
     /// 暴露给外部或测试使用的 flushTx (原逻辑是出队一个 packet 然后通过 out_array 返回，现在也可以支持链式)
-    /// Flush pending TX packets from tx_ring into out_array
+    /// Flush pending TX packets from tx_ring into out_array using vectorized popBatch
     pub fn flushTx(self: *Engine, out_array: []*buffer_mod.PacketBuf) usize {
-        var count: usize = 0;
-        while (count < out_array.len) : (count += 1) {
-            if (self.tx.tx_ring.pop()) |pkt| {
-                out_array[count] = pkt;
-            } else {
-                break;
-            }
-        }
-        return count;
+        return self.tx.tx_ring.popBatch(out_array);
     }
 
     /// 将下一个待发送帧写入调用方提供的缓冲区

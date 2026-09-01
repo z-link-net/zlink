@@ -87,6 +87,25 @@ pub const SpscRing = struct {
         return true;
     }
 
+    /// 生产者向队列批量推送多个数据包，单次写屏障
+    pub fn pushBatch(self: *SpscRing, pkts: []const *buffer_mod.PacketBuf) usize {
+        if (pkts.len == 0) return 0;
+        const current_head = @atomicLoad(u32, &self.head, .monotonic);
+        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
+        const used = current_head - current_tail;
+        if (used >= self.capacity) return 0;
+
+        const avail_space = self.capacity - used;
+        const to_push: u32 = @intCast(@min(pkts.len, avail_space));
+
+        var i: u32 = 0;
+        while (i < to_push) : (i += 1) {
+            self.buffer[(current_head + i) & self.mask] = pkts[i];
+        }
+        @atomicStore(u32, &self.head, current_head + to_push, .release);
+        return to_push;
+    }
+
     /// 消费者从队列头部取出一个数据包
     /// 如果队列为空则返回 null
     pub fn pop(self: *SpscRing) ?*buffer_mod.PacketBuf {
@@ -100,10 +119,28 @@ pub const SpscRing = struct {
         return pkt;
     }
 
+    /// 消费者从队列批量取出多个数据包，单次写屏障
+    pub fn popBatch(self: *SpscRing, out: []*buffer_mod.PacketBuf) usize {
+        if (out.len == 0) return 0;
+        const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
+        const current_head = @atomicLoad(u32, &self.head, .acquire);
+
+        const avail_cnt = current_head - current_tail;
+        if (avail_cnt == 0) return 0;
+
+        const to_pop: u32 = @intCast(@min(out.len, avail_cnt));
+        var i: u32 = 0;
+        while (i < to_pop) : (i += 1) {
+            out[i] = self.buffer[(current_tail + i) & self.mask];
+        }
+        @atomicStore(u32, &self.tail, current_tail + to_pop, .release);
+        return to_pop;
+    }
+
     /// 获取当前队列深度（元素数量）
     pub fn depth(self: *const SpscRing) u32 {
-        const current_head = @atomicLoad(u32, &self.head, .acquire);
-        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
+        const current_head = @atomicLoad(u32, &self.head, .monotonic);
+        const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
         return current_head - current_tail;
     }
 

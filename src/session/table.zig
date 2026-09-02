@@ -113,6 +113,11 @@ pub const SessionTable = struct {
     ipv4_wildcard_port_index: common.WayCache = undefined,
     /// 缓存的 IPv4 通配符连接（优化单通配符场景）
     cached_wildcard_ipv4: ?*TcpSessionEntry = null,
+    /// 当前 IPv4 通配符（pre-accept / remote_port==0 且非 listening）连接的
+    /// hot 槽位列表。与 ipv4_wildcard_conn_count 并行维护，避免高压连接建立
+    /// 时 findTcpWildcardConnByLocalPortFamily 退化为对整张 hot 表的线性扫描。
+    /// 仅在槽位创建/绑定/关闭时维护，扫描该列表比扫描 16384 槽位快得多。
+    ipv4_wildcard_slots: []u32 = &.{},
 
     /// 计算大于等于 min_value 的最小 2 的幂
     fn nextPow2AtLeast(value: u32, min_value: u32) u32 {
@@ -151,6 +156,27 @@ pub const SessionTable = struct {
     inline fn recordListenerLookupMiss(self: *const SessionTable) void {
         const mutable: *SessionTable = @constCast(self);
         if (mutable.lookup_stats_enabled) mutable.listener_lookup_misses += 1;
+    }
+
+    /// 向 IPv4 通配符槽位列表添加一个 hot 槽位（与 ipv4_wildcard_conn_count 同步）。
+    fn wildcardSlotPush(self: *SessionTable, slot_idx: u32) void {
+        const n = self.ipv4_wildcard_conn_count;
+        if (n < self.ipv4_wildcard_slots.len) {
+            self.ipv4_wildcard_slots[n] = slot_idx;
+        }
+    }
+
+    /// 从 IPv4 通配符槽位列表移除一个 hot 槽位（swap-remove，保持紧凑）。
+    fn wildcardSlotRemove(self: *SessionTable, slot_idx: u32) void {
+        const n = self.ipv4_wildcard_conn_count;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (self.ipv4_wildcard_slots[i] == slot_idx) {
+                self.ipv4_wildcard_slots[i] = self.ipv4_wildcard_slots[n - 1];
+                self.ipv4_wildcard_slots[n - 1] = common.INVALID_IDX;
+                return;
+            }
+        }
     }
 
     fn bucketStats(table: anytype) struct { max_chain: u32, avg_depth_x100: u32 } {
@@ -356,6 +382,9 @@ pub const SessionTable = struct {
         self.udp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(udp_slots * 2, 64))) catch return core.Error.NoMem;
         self.ipv4_wildcard_port_index = common.WayCache.init(allocator, @max(1, nextPow2AtLeast(tcp_slots * 2, 64))) catch return core.Error.NoMem;
 
+        self.ipv4_wildcard_slots = allocator.alloc(u32, tcp_slots) catch return core.Error.NoMem;
+        @memset(self.ipv4_wildcard_slots, INVALID_IDX);
+
         self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
 
@@ -383,6 +412,7 @@ pub const SessionTable = struct {
         self.udp_v6_exact.deinit();
         self.udp_v6_wildcard.deinit();
         self.ipv4_wildcard_port_index.deinit();
+        self.allocator.free(self.ipv4_wildcard_slots);
         self.allocator.free(self.listener_buckets);
         self.allocator.free(self.pending_tcp_buckets);
         self.allocator.free(self.socket_index);
@@ -561,14 +591,36 @@ pub const SessionTable = struct {
                 }
             }
         }
-        for (self.tcp.hot) |*session| {
-            if (!session.in_use) continue;
-            if (session.state == .listening) continue;
-            if (session.addr_family != family) continue;
-            if (session.key.local_port != local_port) continue;
-            if (session.key.remote_port == 0) {
-                self.recordLookupHit();
-                return session;
+        // IPv4：扫描有界通配符槽位列表（与 ipv4_wildcard_conn_count 并行维护），
+        // 替代历史上对整张 hot 表的 O(N) 线性扫描。高压连接建立（大量并发
+        // pre-accept / SYN_RECEIVED）时 8-way 端口索引会溢出，扫描整表成为
+        // daemon 最大热点；本列表使回退查找变为 O(#wildcards)。
+        if (family == .ipv4) {
+            const n = @min(self.ipv4_wildcard_conn_count, @as(u32, @intCast(self.ipv4_wildcard_slots.len)));
+            var i: u32 = 0;
+            while (i < n) : (i += 1) {
+                const slot_idx = self.ipv4_wildcard_slots[i];
+                if (slot_idx == common.INVALID_IDX or slot_idx >= self.tcp.hot.len) continue;
+                const session = &self.tcp.hot[slot_idx];
+                if (!session.in_use) continue;
+                if (session.state == .listening) continue;
+                if (session.addr_family != family) continue;
+                if (session.key.local_port != local_port) continue;
+                if (session.key.remote_port == 0) {
+                    self.recordLookupHit();
+                    return session;
+                }
+            }
+        } else {
+            for (self.tcp.hot) |*session| {
+                if (!session.in_use) continue;
+                if (session.state == .listening) continue;
+                if (session.addr_family != family) continue;
+                if (session.key.local_port != local_port) continue;
+                if (session.key.remote_port == 0) {
+                    self.recordLookupHit();
+                    return session;
+                }
             }
         }
         self.recordLookupMiss();
@@ -797,6 +849,7 @@ pub const SessionTable = struct {
         tcp_ctrl.snd_wnd = 65535;
         tcp_ctrl.rcv_wnd = 65535;
         tcp_ctrl.rx_queue_id = rx_queue_id;
+        self.wildcardSlotPush(idx);
         self.ipv4_wildcard_conn_count += 1;
         self.ipv4_wildcard_port_index.put(local_port, idx);
         if (self.ipv4_wildcard_conn_count == 1) {
@@ -813,6 +866,7 @@ pub const SessionTable = struct {
             s.key.family = .ipv6;
             self.bindTcpV6Wildcard(s);
             self.ipv4_wildcard_conn_count -%= 1;
+            self.wildcardSlotRemove(s.slot_index - 1);
             self.ipv4_wildcard_port_index.remove(s.key.local_port);
             if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
         }
@@ -976,6 +1030,7 @@ pub const SessionTable = struct {
                         self.tcp.unbind(s, h1);
                     } else {
                         self.ipv4_wildcard_conn_count -%= 1;
+                        self.wildcardSlotRemove(slot);
                         self.ipv4_wildcard_port_index.remove(s.key.local_port);
                         if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
                     }
@@ -1011,6 +1066,7 @@ pub const SessionTable = struct {
         }
         if (session.key.remote_port == 0 and session.state != .listening) {
             self.ipv4_wildcard_conn_count -%= 1;
+            self.wildcardSlotRemove(session.slot_index - 1);
             self.ipv4_wildcard_port_index.remove(session.key.local_port);
             if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
         }
@@ -1040,6 +1096,7 @@ pub const SessionTable = struct {
                         self.tcp.unbind(s, h1);
                     } else {
                         self.ipv4_wildcard_conn_count -%= 1;
+                        self.wildcardSlotRemove(slot_idx);
                         self.ipv4_wildcard_port_index.remove(s.key.local_port);
                         if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
                     }

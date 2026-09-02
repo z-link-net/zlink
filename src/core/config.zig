@@ -225,9 +225,9 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.tables.max_udp_sessions == 0) return types.Error.Invalid;
     if (cfg.tables.max_udp_sessions > 1048576) return types.Error.Invalid;
     if (cfg.tables.max_listeners == 0) return types.Error.Invalid;
-    if (cfg.tables.max_listeners > 65536) return types.Error.Invalid;
+    if (cfg.tables.max_listeners > 1048576) return types.Error.Invalid;
     if (cfg.tables.max_pending_accepts == 0) return types.Error.Invalid;
-    if (cfg.tables.max_pending_accepts > 65536) return types.Error.Invalid;
+    if (cfg.tables.max_pending_accepts > 1048576) return types.Error.Invalid;
     if (cfg.tables.max_events == 0) return types.Error.Invalid;
     if (cfg.tables.max_events > 1048576) return types.Error.Invalid;
     if ((cfg.tables.max_events & (cfg.tables.max_events - 1)) != 0) return types.Error.Invalid;

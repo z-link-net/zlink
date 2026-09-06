@@ -2388,6 +2388,11 @@ pub const Engine = struct {
         return session_api.countActiveNonListenerSessions(self);
     }
 
+    /// 检查监听器是否有待接受的连接
+    pub fn hasPendingAccept(self: *Engine, listener: ListenerHandle) bool {
+        return session_api.hasPendingAccept(self, listener);
+    }
+
     /// 接受连接
     /// Accept a pending connection
     pub fn accept(self: *Engine, listener: ListenerHandle) types.Error!ConnHandle {

@@ -325,27 +325,40 @@ fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.Tcp
     }
 }
 
-/// 从监听器中弹出最早的 pending accept 请求，分配 TCP 连接句柄并设置连接参数。
-/// 如果监听器没有 pending 连接或 TCP 连接已达上限，返回错误。
+/// 检查监听器是否有待接受的连接
+pub fn hasPendingAccept(self: anytype, listener: ListenerHandle) bool {
+    const session = self.sessions.getByListenerHandle(listener) orelse return false;
+    const listener_ctrl = self.sessions.getTcpCtrl(session);
+    return listener_ctrl.hasAnyPendingAccept();
+}
+
+/// 从监听器中弹出最早的有效 pending accept 请求，分配 TCP 连接句柄并设置连接参数。
+/// 遇到已被对端关闭/超时的失效连接时跳过并继续弹出下一个，避免单条陈旧连接阻塞全队。
+/// 如果监听器没有有效 pending 连接或 TCP 连接已达上限，返回错误。
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
     const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const listener_ctrl = self.sessions.getTcpCtrl(session);
-    const pending = listener_ctrl.popPendingAccept() orelse return types.Error.NotFound;
-    // P0-FIX 2026-08-04: 复用预建 session（SYN Cookie 纯 ACK 路径已在 ACK 时
-    // createAcceptedTcpHandle）。若 accept 时新建 conn，预建 session 的 conn_id
-    // 与 app 映射的 conn_id 分裂，数据交付 no_app、请求丢失。
-    const conn = if (pending.conn_id.slot != 0)
-        pending.conn_id
-    else switch (session.addr_family) {
-        .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
-        .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
-    };
+    while (listener_ctrl.popPendingAccept()) |pending| {
+        // P0-FIX 2026-08-04: 复用预建 session（SYN Cookie 纯 ACK 路径已在 ACK 时
+        // createAcceptedTcpHandle）。若 accept 时新建 conn，预建 session 的 conn_id
+        // 与 app 映射的 conn_id 分裂，数据交付 no_app、请求丢失。
+        const conn = if (pending.conn_id.slot != 0)
+            pending.conn_id
+        else switch (session.addr_family) {
+            .ipv4 => try self.sessions.createAcceptedTcpHandle(session.key.local_port, pending.rx_queue_id),
+            .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
+        };
 
-    const accepted = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
-    finalizeAcceptedConn(self, accepted, pending, session.addr_family);
+        // P0-FIX 2026-09-06: 队列中连接可能已被对端 RST/FIN 关闭或超时回收，
+        // getByConnHandle 返回 null 时必须 continue 跳过陈旧条目，而不是直接 NotFound 截断队列。
+        const accepted = self.sessions.getByConnHandle(conn) orelse continue;
+        finalizeAcceptedConn(self, accepted, pending, session.addr_family);
 
-    return conn;
+        return conn;
+    }
+
+    return types.Error.NotFound;
 }
 
 /// 发起 TCP 连接（IPv4）

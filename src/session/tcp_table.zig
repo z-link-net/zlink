@@ -262,6 +262,14 @@ pub const TcpSession = struct {
         return false;
     }
 
+    /// Check whether any pending accepts are queued.
+    pub fn hasAnyPendingAccept(self: *const TcpSession) bool {
+        const mutable = @constCast(self);
+        mutable.lockPendingAccept();
+        defer mutable.unlockPendingAccept();
+        return self.pending_accept_len > 0;
+    }
+
     /// 将待接受连接信息入队（用于 listen 场景回调通知）
     pub fn enqueuePendingAccept(self: *TcpSession, pending: TablePendingAccept, max_limit: u32) bool {
         self.lockPendingAccept();

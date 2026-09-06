@@ -798,7 +798,11 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
         self.sessions.getTcpCtrl(session).snd_nxt +%= 1;
 
         const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
-        _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
+        _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {
+            // If timer scheduling fails (e.g. capacity full), close immediately rather than leaking the session forever in TIME_WAIT
+            closeTimedOutTcpSession(self, session);
+            return;
+        };
 
         clearPartialRxSlot(self, conn.slot);
         self.rx.tcp_rx_flow_cache.invalidate(conn);
@@ -1438,7 +1442,7 @@ pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
 }
 
 /// 关闭超时 TCP 连接（清理所有资源并关闭会话）
-fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
+pub fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     const conn = session.connHandle();
     // 单飞语义：超时关闭前取消该 pcb 仍挂起的 RTO 定时器。
     const to_ctrl = self.sessions.getTcpCtrl(session);

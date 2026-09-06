@@ -1581,7 +1581,13 @@ pub fn handleTcpRx(
             break :blk unified;
         };
         if (matched_fast) |session| {
-            if (session.state == .listening) matched_fast = null;
+            if (session.state == .listening) {
+                matched_fast = null;
+            } else if (session.tcp_state == .time_wait or session.tcp_state == .closed) {
+                if ((tcp.flags & (tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0) {
+                    matched_fast = null;
+                }
+            }
         }
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
 
@@ -1638,6 +1644,16 @@ pub fn handleTcpRx(
             self.perf_probe.tcp_syn_rx_tx_meta_build_calls += 1;
         }
         if (result.event_type == .accept_ready) {
+            // TCP_TW_REUSE: If a new SYN arrives for a tuple currently occupied by a
+            // terminating or TIME_WAIT session, clean up the old session immediately so
+            // the new connection can establish cleanly without port collision.
+            if (self.cfg.timers.tcp_tw_reuse and family == .ipv4) {
+                if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)) |old_s| {
+                    if (old_s.tcp_state == .time_wait or old_s.tcp_state == .closed or old_s.tcp_state == .fin_wait_1 or old_s.tcp_state == .fin_wait_2 or old_s.tcp_state == .last_ack or old_s.tcp_state == .closing) {
+                        session_api.closeTimedOutTcpSession(self, old_s);
+                    }
+                }
+            }
             const accept_ready_total_t0 = probeNow(self.platform, debug_mode);
             defer {
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_accept_ready_total_ns, accept_ready_total_t0);
@@ -1759,7 +1775,13 @@ pub fn handleTcpRx(
     var matched_conn = result.matched_conn;
     if (matched_conn) |conn| {
         if (self.sessions.getByConnHandle(conn)) |session| {
-            if (session.state == .listening) matched_conn = null;
+            if (session.state == .listening) {
+                matched_conn = null;
+            } else if (session.tcp_state == .time_wait or session.tcp_state == .closed) {
+                if ((tcp.flags & (tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) == 0) {
+                    matched_conn = null;
+                }
+            }
         }
     }
     if (family == .ipv4 and matched_conn != null and !has_control_flags) {
@@ -1870,6 +1892,13 @@ pub fn handleTcpRx(
                         src_ip6 orelse [_]u8{0} ** 16,
                         tcp.hdr.src_port,
                     );
+                    if (self.cfg.timers.tcp_tw_reuse and family == .ipv4) {
+                        if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)) |old_s| {
+                            if (old_s.tcp_state == .time_wait or old_s.tcp_state == .closed or old_s.tcp_state == .fin_wait_1 or old_s.tcp_state == .fin_wait_2 or old_s.tcp_state == .last_ack or old_s.tcp_state == .closing) {
+                                session_api.closeTimedOutTcpSession(self, old_s);
+                            }
+                        }
+                    }
                     const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
                         if (builtin.mode == .Debug and cookie_diag < 16) std.log.warn("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
                         self.pool.free(buf);
@@ -1961,6 +1990,13 @@ pub fn handleTcpRx(
                         src_ip6 orelse [_]u8{0} ** 16,
                         tcp.hdr.src_port,
                     );
+                    if (self.cfg.timers.tcp_tw_reuse and family == .ipv4) {
+                        if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)) |old_s| {
+                            if (old_s.tcp_state == .time_wait or old_s.tcp_state == .closed or old_s.tcp_state == .fin_wait_1 or old_s.tcp_state == .fin_wait_2 or old_s.tcp_state == .last_ack or old_s.tcp_state == .closing) {
+                                session_api.closeTimedOutTcpSession(self, old_s);
+                            }
+                        }
+                    }
                     const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
                         if (builtin.mode == .Debug and cookie_diag < 16) std.log.warn("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
                         self.pool.free(buf);

@@ -1062,6 +1062,14 @@ pub const Engine = struct {
         }
     }
 
+    inline fn filterActiveTcpSession(entry: ?*session_table_mod.TcpSessionEntry) ?*session_table_mod.TcpSessionEntry {
+        if (entry) |s| {
+            if (s.tcp_state == .time_wait or s.tcp_state == .closed) return null;
+            return s;
+        }
+        return null;
+    }
+
     /// 批量处理帧（向量化处理语义 - 64 报文流水线）
     fn processFrameBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, processed_count: *usize) types.Error!void {
         processed_count.* = 0;
@@ -1262,7 +1270,7 @@ pub const Engine = struct {
                         self.rx.last_flow_dst_port == m.meta.dst_port)
                     {
                         self.stats.tcp_last_flow_hits += 1;
-                        tcp_ptrs[idx] = self.sessions.getByConnHandle(self.rx.last_flow_conn);
+                        tcp_ptrs[idx] = filterActiveTcpSession(self.sessions.getByConnHandle(self.rx.last_flow_conn));
                         self.probeAdd(debug_mode, &self.perf_probe.session_lookup_last_flow_hit_ns, lookup_t0);
                         if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_last_flow_hit_calls += 1;
                     } else {
@@ -1278,7 +1286,7 @@ pub const Engine = struct {
                             self.rx.last_flow_src_port = m.meta.src_port;
                             self.rx.last_flow_dst_port = m.meta.dst_port;
                             self.stats.tcp_flow_cache_hits += 1;
-                            tcp_ptrs[idx] = self.sessions.getByConnHandle(cached_conn);
+                            tcp_ptrs[idx] = filterActiveTcpSession(self.sessions.getByConnHandle(cached_conn));
                             self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hit_ns, cache_lookup_t0);
                             if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
                             self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
@@ -1311,14 +1319,14 @@ pub const Engine = struct {
                                     const table_probe_t0 = self.probeNow(debug_mode);
                                     tcp_ptrs[idx] = blk3: {
                                         const local = self.sessions.findTcpConnForPacketFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
-                                        if (local) |s| break :blk3 s;
+                                        if (local) |s| break :blk3 filterActiveTcpSession(s);
                                         // Phase 3: 共享会话查找兜底
                                         if (self.shared_session_lookup_fn) |fn_ptr| {
                                             if (fn_ptr(self.shared_session_lookup_ctx.?, m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, 6, m.meta.flow_hash)) |ss_result| {
                                                 if (ss_result.shard_idx == self.shard_idx) {
                                                     self.stats.tcp_flow_cache_hits += 1;
                                                     self.rx.tcp_rx_flow_cache.insert(m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port, ss_result.conn);
-                                                    if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk3 s;
+                                                    if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk3 filterActiveTcpSession(s);
                                                 }
                                                 self.stats.tcp_flow_cache_misses += 1;
                                             }
@@ -1338,14 +1346,14 @@ pub const Engine = struct {
                                 const table_probe_t0 = self.probeNow(debug_mode);
                                 tcp_ptrs[idx] = blk4: {
                                     const local = self.sessions.findTcpConnForPacketFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
-                                    if (local) |s| break :blk4 s;
+                                    if (local) |s| break :blk4 filterActiveTcpSession(s);
                                     // Phase 3: 共享会话查找兜底
                                     if (self.shared_session_lookup_fn) |fn_ptr| {
                                         if (fn_ptr(self.shared_session_lookup_ctx.?, m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, 6, m.meta.flow_hash)) |ss_result| {
                                             if (ss_result.shard_idx == self.shard_idx) {
                                                 self.stats.tcp_flow_cache_hits += 1;
                                                 self.rx.tcp_rx_flow_cache.insert(m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port, ss_result.conn);
-                                                if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk4 s;
+                                                if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk4 filterActiveTcpSession(s);
                                             }
                                             self.stats.tcp_flow_cache_misses += 1;
                                         }
@@ -1859,7 +1867,7 @@ pub const Engine = struct {
                                 self.stats.tcp_last_flow_hits += 1;
                                 self.probeAdd(debug_mode, &self.perf_probe.session_lookup_last_flow_hit_ns, lookup_t0);
                                 if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_last_flow_hit_calls += 1;
-                                break :blk self.sessions.getByConnHandle(self.rx.last_flow_conn);
+                                break :blk filterActiveTcpSession(self.sessions.getByConnHandle(self.rx.last_flow_conn));
                             } else blk: {
                                 const lookup_key_t0 = self.probeNow(debug_mode);
                                 const cached_conn_opt = self.rx.tcp_rx_flow_cache.lookup(src_ip, dst_ip, src_port, dst_port);
@@ -1877,7 +1885,7 @@ pub const Engine = struct {
                                     if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
                                     self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
                                     if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
-                                    break :blk self.sessions.getByConnHandle(cached_conn);
+                                    break :blk filterActiveTcpSession(self.sessions.getByConnHandle(cached_conn));
                                 }
                                 // 本地 miss → 尝试共享流缓存 (Phase 2+)
                                 {
@@ -1898,7 +1906,7 @@ pub const Engine = struct {
                                             if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hit_calls += 1;
                                             self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
                                             if (probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
-                                            break :blk self.sessions.getByConnHandle(res.conn);
+                                            break :blk filterActiveTcpSession(self.sessions.getByConnHandle(res.conn));
                                         }
                                         // 异 shard 命中 → 回退本地 session 查找
                                     }
@@ -1907,7 +1915,7 @@ pub const Engine = struct {
                                 const table_probe_t0 = self.probeNow(debug_mode);
                                 const found = blk2: {
                                     const local = self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash);
-                                    if (local) |s| break :blk2 s;
+                                    if (local) |s| break :blk2 filterActiveTcpSession(s);
                                     // Phase 3: 共享会话查找兜底 — 本地 miss 时尝试跨 shard 查找
                                     if (self.shared_session_lookup_fn) |fn_ptr| {
                                         if (fn_ptr(self.shared_session_lookup_ctx.?, dst_ip, dst_port, src_ip, src_port, 6, flow_hash)) |res| {
@@ -1919,7 +1927,7 @@ pub const Engine = struct {
                                                 self.rx.last_flow_dst_ip = dst_ip;
                                                 self.rx.last_flow_src_port = src_port;
                                                 self.rx.last_flow_dst_port = dst_port;
-                                                if (self.sessions.getByConnHandle(res.conn)) |s| break :blk2 s;
+                                                if (self.sessions.getByConnHandle(res.conn)) |s| break :blk2 filterActiveTcpSession(s);
                                             }
                                             // 异 shard 命中 — 无法直接使用
                                             self.stats.tcp_flow_cache_misses += 1;

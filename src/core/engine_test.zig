@@ -1152,9 +1152,45 @@ test "engine send serializes tcp payload into tx frame" {
     try testing.expect(std.mem.indexOf(u8, out[0..frame_len], "payload") != null);
 }
 
-// 测试 engine send 创建待发送的 TX 元数据并生成 send_ready 事件
-test "engine send creates pending tx metadata and send_ready event" {
+// 测试 engine sendExternal 把 TCP 帧构建到外部缓冲区（零拷贝借出路径）
+test "engine sendExternal builds tcp frame into external buffer without tx ring push" {
     const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+
+    var drain: [1518]u8 = undefined;
+    _ = try engine.writeNextTx(drain[0..]);
+
+    var chunk: [4096]u8 = [_]u8{0} ** 4096;
+    const frame_len = try engine.sendExternal(conn, chunk[0..], "payload");
+    // 14(L2) + 20(IPv4) + 20(TCP) + 7(payload)
+    try testing.expectEqual(@as(usize, 61), frame_len);
+    // 帧构建在外部缓冲区（零拷贝），payload 已打包进帧
+    try testing.expect(std.mem.indexOf(u8, chunk[0..frame_len], "payload") != null);
+    // sendExternal 不 push 到本地 TX ring（由物理 owner 直提）
+    try testing.expectEqual(@as(usize, 0), engine.tx.tx_ring.depth());
+    // 生成了 send_ready 事件
+    const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.send_ready, ev.typ);
+    // rtx 镜像已入队（重传安全），snd_nxt 已推进
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const ctrl = engine.sessions.getTcpCtrl(session);
+    try testing.expect(ctrl.rtx_list != null);
+    // 再次 sendExternal 推进 seq（snd_nxt 前进 7）
+    const frame_len2 = try engine.sendExternal(conn, chunk[0..], "hello!");
+    try testing.expectEqual(@as(usize, 60), frame_len2);
+    try testing.expect(std.mem.eql(u8, chunk[54..59], "hello"));
+    // 不 push TX ring，帧由外部提交
+    try testing.expectEqual(@as(usize, 0), engine.tx.tx_ring.depth());
+}
+
+// 测试 engine send 创建待发送的 TX 元数据并生成 send_ready 事件
+test "engine send creates pending tx metadata and send_ready event" {    const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();

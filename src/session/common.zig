@@ -216,24 +216,25 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         cold: []TCold align(64),
         /// 分片数组
         shards: []Shard,
-        /// 空闲链表的头指针
+        /// 空闲链表头指针（复用已释放的槽位）
         free_head: u32,
+        /// 已使用槽位上界（high-water mark）。P0-TASK10 2026-09-09:
+        /// 原实现在 init 时把 all 槽位串进自由链表 + 全量 memset cold，
+        /// 导致 max_sessions 个槽位的物理页在启动瞬间全部提交
+        /// （16384 槽 ≈ 16MB/engine；131072 槽 ≈ 500MB/engine）。
+        /// 现改为惰性高水位分配：物理页只在槽位首次 alloc 时触碰。
+        next_free: u32,
+        /// 最大槽位数
+        max_sessions: u32,
         /// 当前已分配的会话数量
         count: u32 = 0,
 
         /// 初始化协议表
         pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !Self {
+            // P0-TASK10: 仅预留虚拟地址空间，不触碰物理页。
+            // allocator.alloc 不写内存 → 惰性按需提交（Linux demand paging）。
             const hot = try allocator.alloc(THot, max_sessions);
-            for (hot, 0..) |*h, i| {
-                @memset(std.mem.asBytes(h), 0);
-                h.key.proto = Proto;
-                h.slot_index = @as(u32, @intCast(i + 1));
-                h.next = if (i < max_sessions - 1) @as(u32, @intCast(i + 1)) else INVALID_IDX;
-                h.in_use = false;
-            }
-
             const cold = try allocator.alloc(TCold, max_sessions);
-            @memset(std.mem.sliceAsBytes(cold), 0);
 
             const shard_size = size / TABLE_SHARD_COUNT;
             const group_count = shard_size / 8;
@@ -263,7 +264,9 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
                 .hot = hot,
                 .cold = cold,
                 .shards = shards,
-                .free_head = 0,
+                .free_head = INVALID_IDX,
+                .next_free = 0,
+                .max_sessions = max_sessions,
             };
         }
 
@@ -279,19 +282,47 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             self.allocator.free(self.cold);
         }
 
-        /// 从空闲链表中分配一个会话槽位
+        /// 从空闲链表（复用槽）或高水位光标（新增槽）分配会话槽位。
+        /// P0-TASK10: 高水位槽首次 alloc 时才初始化热数据字段并触碰 cold 页，
+        /// 使物理内存与真实会话数成正比，消除启动即全量提交。
         pub fn alloc(self: *Self) !u32 {
-            if (self.free_head == INVALID_IDX) return core.Error.NoMem;
-            const idx = self.free_head;
-            self.free_head = self.hot[idx].next;
+            const idx = self.takeFreeSlot() orelse return core.Error.NoMem;
             self.count += 1;
+            self.initHotOnAlloc(idx);
+            self.initColdOnAlloc(idx);
+            return idx;
+        }
 
-            self.hot[idx].in_use = true;
-            self.hot[idx].next = INVALID_IDX;
+        /// 从空闲链表或高水位取槽（不递增 count，不初始化）。
+        fn takeFreeSlot(self: *Self) ?u32 {
+            if (self.free_head != INVALID_IDX) {
+                const idx = self.free_head;
+                self.free_head = self.hot[idx].next;
+                return idx;
+            }
+            if (self.next_free < self.max_sessions) {
+                const idx = self.next_free;
+                self.next_free += 1;
+                return idx;
+            }
+            return null;
+        }
 
-            // 优化：若 TCold 提供 reset() 方法，使用类型感知的部分清零替代全量 memset。
-            // 对 TCP 而言，这意味着只清零指针字段与少量关键标志/计数，避免 ~1KB 的冷数据全清零。
-            // 若不存在 reset()，回退到之前的 pending_accepts 分段清零或全量 memset。
+        /// 初始化（或重置）热数据槽位为待用状态。
+        /// P0-TASK10: 高水位槽的物理页此前从未触碰，内存为 undefined，
+        /// 必须用字段默认值整体重置（.= .{}），否则垃圾数据会污染
+        /// last_rx_ns/pcb_id/generation/state 等非显式设置字段。
+        fn initHotOnAlloc(self: *Self, idx: u32) void {
+            self.hot[idx] = .{};
+            const h = &self.hot[idx];
+            h.key.proto = Proto;
+            h.slot_index = @as(u32, @intCast(idx + 1));
+            h.next = INVALID_IDX;
+            h.in_use = true;
+        }
+
+        /// 清零（或调用 reset()）冷数据槽位。
+        fn initColdOnAlloc(self: *Self, idx: u32) void {
             if (@hasDecl(TCold, "reset")) {
                 self.cold[idx].reset();
             } else if (@hasField(TCold, "pending_accepts")) {
@@ -303,7 +334,6 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             } else {
                 @memset(std.mem.asBytes(&self.cold[idx]), 0);
             }
-            return idx;
         }
 
         /// 释放会话槽位，将其加回空闲链表

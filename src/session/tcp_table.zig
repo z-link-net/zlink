@@ -234,6 +234,25 @@ pub const TcpSession = struct {
         @memset(std.mem.asBytes(&self.ooo_bitmap_slots), 0);
         self.pending_accept_len = 0;
         self.pending_accept_head = 0;
+        // P0-TASK10-FIX 2026-09-09: 惰性池化后新槽位的 cold 内存此前未被
+        // 全量清零，必须显式复位 pending_accept_lock，否则 spinlock 初值
+        // 为未定义内存，cmpxchgWeak(false,...) 永不成功 → 无限自旋。
+        self.pending_accept_lock.store(false, .release);
+        // P0-TASK10-FIX 2026-09-09: 序列号字段必须归零。
+        // 原 init @memset(cold,0) 保证了 rcv_nxt/snd_nxt/snd_una 初值为 0，
+        // 惰性池化后新槽位为未定义内存；pending-accept 播种逻辑依赖
+        // "== 0 表示未初始化"（table.zig createAcceptedTcpHandle 补种），
+        // 垃圾值会导致三次握手 ACK 无法正确建立连接（WouldBlock 回归）。
+        self.rcv_nxt = 0;
+        self.snd_nxt = 0;
+        self.snd_una = 0;
+        // P0-TASK10-FIX 2026-09-09: 恢复原 @memset(cold,0) 的 backlog_pool_idx=0
+        // 语义。结构体默认值是 0xFF（表示"未分配、需从池中取新"），但原 init
+        // 全量清零使其恒为 0 → 所有监听器共享 backlog 池 0，永不触发
+        // listener_backlog_in_use 分配且永不释放；若保留 0xFF，每个监听器
+        // 都会尝试占用一个独立池，16 池上限在长时间运行的 test 进程中耗尽
+        // （enqueuePendingAccept 返回 false → accept() WouldBlock）。
+        self.backlog_pool_idx = 0;
         self.pending_valid = false;
         self.ack_template_valid = false;
         self.fast_retx_sent = false;

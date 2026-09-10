@@ -261,6 +261,9 @@ pub const Stats = struct {
     stage_tx_ring_push_ok: u64 = 0,     // tx_ring.push 成功
     stage_tx_ring_push_fail: u64 = 0,   // tx_ring.push 失败 (队列满)
     stage_send_wouldblock: u64 = 0,     // engine.send 返回 WouldBlock (cwnd/wnd=0)
+    // === 用户态 TSO（软件 GSO）统计 (P0-TASK7) ===
+    tcp_tso_sends: u64 = 0,         // 命中 TSO 分段路径的 send 调用次数
+    tcp_tso_segments: u64 = 0,      // 由此产生的 TX 分段（MSS 帧）总数
 
     // === TX send 子阶段耗时 (ns) — 由 engine_session_api.send 累计 ===
     // 原子计数器，支持多线程（多个 IO worker 共享同一 engine）并发累加

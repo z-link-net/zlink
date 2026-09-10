@@ -40,6 +40,16 @@ pub fn txInlinePayloadCap(cfg: Config) u16 {
     return @min(cfg.tcp.tx_inline_payload_cap, cfg.iface.mtu);
 }
 
+/// 获取软件 GSO 的最大分段负载（MSS）
+/// 当 offload_tx_tso 开启时，大于 MSS 的逻辑发送被切分为 MSS 帧批量入队
+/// （用户态 TSO：AF_XDP xdp_desc 无 gso_size 元数据通道，硬件 TSO 无法直通）。
+/// MSS = MTU - IP(20) - TCP(20)；上限取内联 cap 与 MSS 的较小值，保证单帧合法。
+pub fn tsoSegmentPayload(cfg: Config) u16 {
+    const mss: u16 = if (cfg.iface.mtu > 40) cfg.iface.mtu - 40 else 0;
+    const cap = txInlinePayloadCap(cfg);
+    return if (mss == 0) cap else @min(cap, mss);
+}
+
 /// 计算 TCP Persist 间隔（纳秒）
 /// Calculate TCP persist interval in nanoseconds
 pub fn persistIntervalNs(cfg: Config) u64 {

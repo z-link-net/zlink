@@ -2498,6 +2498,13 @@ pub const Engine = struct {
         return session_api.send(self, conn, data);
     }
 
+    /// P0-TASK15: build a TCP/UDP frame into an external buffer (shared UMEM
+    /// lend chunk) without pushing to the local TX ring. See
+    /// session_api.sendExternal for the full contract.
+    pub fn sendExternal(self: *Engine, conn: ConnHandle, out_buf: []u8, payload: []const u8) types.Error!usize {
+        return session_api.sendExternal(self, conn, out_buf, payload);
+    }
+
     /// 发送UDP数据（单发，无连接状态）
     /// Send UDP datagram statelessly
     pub fn sendTo(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {

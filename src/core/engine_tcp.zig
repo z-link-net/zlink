@@ -65,6 +65,14 @@ inline fn pendingAcceptLimit(cfg_limit: u32) u16 {
 
 /// Called after any state change that could affect the fast path.
 /// Cost: 4 compares + 4 bitops — far cheaper than 10+ serial checks per packet.
+///
+/// Header prediction (P0-TASK6 2026-09-09): fast_path_expected mirrors the
+/// authoritative rcv_nxt in the HOT session entry. The data hot path compares
+/// packet seq against this field FIRST (no cold TcpSession load to reject a
+/// retransmit/ooo segment); only after it matches do we pay the cold-line
+/// reads for window/ooo validation. Every rcv_nxt advance in a hot path must
+/// bump fast_path_expected too, otherwise a stale prediction would silently
+/// reject valid in-order segments.
 pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tcp_ctrl: *const session_table_mod.TcpSession) void {
     var mask: u32 = 0;
     if (session.tcp_state == .established) mask |= FP_BIT_ESTABLISHED;
@@ -72,7 +80,7 @@ pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tc
     if (!tcp_ctrl.sack_permitted) mask |= FP_BIT_NO_SACK;
     if (tcp_ctrl.rtx_list == null) mask |= FP_BIT_NO_RTX;
     session.fast_path_mask = mask;
-    session.fast_path_expected = FP_MASK_STABLE;
+    session.fast_path_expected = tcp_ctrl.rcv_nxt;
 }
 
 inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) void {
@@ -895,17 +903,24 @@ inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_tab
     return tcp_mod.seqLe(ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, ctrl.snd_nxt);
 }
 
-/// Data hot path: single mask check + seq validation
+/// Data hot path: header-prediction seq gate (hot field) + in-order/window validation.
+/// The predicted next RX seq is mirrored in the HOT entry (fast_path_expected) so a
+/// retransmit/OOO segment can be rejected with a single hot-line compare before any
+/// cold TcpSession read; only after the prediction matches do we pay the cold-line
+/// loads for ooo_bytes / snd window. (P0-TASK6 2026-09-09)
 inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or !has_payload) return false;
     if (session.fast_path_mask != FP_MASK_STABLE) return false;
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
     if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
+    // Header prediction: reject out-of-order / retransmitted segments with the HOT
+    // mirrored expected seq only. Only when it matches do we validate the cold state.
+    if (tcp.seq_num != session.fast_path_expected) return false;
     const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
     if (tcp_ctrl.ooo_bytes != 0) return false;
     // payload 必须严格按序；ACK 允许在 [snd_una, snd_nxt] 窗口内（keep-alive 下
     // 请求通常携带对前一响应的确认），避免整个 HTTP 周期都走慢路径。
-    return tcp.seq_num == tcp_ctrl.rcv_nxt and
+    return tcp_ctrl.rcv_nxt == session.fast_path_expected and
         tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);
 }
 
@@ -947,7 +962,6 @@ fn processMatchedSession(
     has_ack: bool,
     max_ooo_bytes: u32,
     persist_interval_ns: u64,
-    fast_candidate: bool,
 ) types.Error!SessionRxOutcome {
     var outcome = SessionRxOutcome{};
     const state_t0 = probeNow(self.platform, debug_mode);
@@ -1026,6 +1040,7 @@ fn processMatchedSession(
                 return outcome;
             };
             self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
+            session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = false;
         } else {
@@ -1049,6 +1064,7 @@ fn processMatchedSession(
                 return outcome;
             };
             self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
+            session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
         }
@@ -1123,6 +1139,7 @@ fn processMatchedSession(
                 return outcome;
             };
             tcp_ctrl.rcv_nxt += tcp.payload_len;
+            session.fast_path_expected = tcp_ctrl.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = false;
         } else {
@@ -1146,6 +1163,7 @@ fn processMatchedSession(
                 return outcome;
             };
             tcp_ctrl.rcv_nxt += tcp.payload_len;
+            session.fast_path_expected = tcp_ctrl.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
         }
@@ -1174,54 +1192,12 @@ fn processMatchedSession(
         return outcome;
     }
 
-    if (fast_candidate and has_payload and has_ack and
-        !tcp_ctrl.ts_enabled and
-        tcp.tsval == null and
-        !tcp.sack_permitted and
-        tcp.sack_blocks_len == 0 and
-        tcp_ctrl.rtx_list == null and
-        tcp_ctrl.ooo_bytes == 0 and
-        tcp_ctrl.snd_una == 0 and
-        tcp_ctrl.snd_nxt == 0 and
-        session.tcp_state == .established)
-    {
-        tcp_ctrl.snd_wnd = if (tcp_ctrl.wscale_ok)
-            @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
-        else
-            @as(u32, tcp.window);
-
-        const ring_t0 = probeNow(self.platform, debug_mode);
-        buf.data_off += tcp.payload_offset;
-        buf.data_len = tcp.payload_len;
-
-        if (self.cfg.zero_copy) {
-            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
-                outcome.free_buf = true;
-                return outcome;
-            };
-            outcome.delivered = tcp.payload_len;
-            outcome.free_buf = false;
-        } else {
-            const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
-                outcome.free_buf = true;
-                return outcome;
-            };
-            deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
-                self.pool.free(stable_buf);
-                outcome.free_buf = true;
-                return outcome;
-            };
-            outcome.delivered = tcp.payload_len;
-            outcome.free_buf = true;
-        }
-
-        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
-        noteDeliveredDataAck(self, session, l3_proto, true);
-        probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
-        probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
-        if (queueReadableBytes(self, conn) > 0) outcome.event_type = .recv_ready;
-        return outcome;
-    }
+    // P0-TASK6 2026-09-09: 移除遗留 fast_candidate 重复块。该块无条件投递
+    // payload 但不校验 seq==rcv_nxt 也不推进 rcv_nxt，在弱乱序/首次数据段上
+    // 会导致数据流错位（交付重复或乱序段且 ACK 不前进）。现在由上方的
+    // isDataOnlyEstablishedHotPath（严格 in-order + 头部预测）与 timestamp
+    // hot path、以及下方通用慢路径（含 insertAndDeliverOoo 正确推进 rcv_nxt）
+    // 完整覆盖，保证快速路径只有一条且语义严格。
 
     const prev_state = session.tcp_state;
 
@@ -1600,7 +1576,7 @@ pub fn handleTcpRx(
             slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
             slow_tcp_state = @intFromEnum(session.tcp_state);
             slow_reason = "fast_path";
-            const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, has_payload, has_ack, max_ooo_bytes, persist_interval_ns, true);
+            const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, has_payload, has_ack, max_ooo_bytes, persist_interval_ns);
             if (outcome.free_buf) self.pool.free(buf);
             if (outcome.event_type) |event_type| {
                 if (event_type == .recv_ready and outcome.delivered == 0) return;
@@ -1742,7 +1718,7 @@ pub fn handleTcpRx(
                 slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
                 slow_tcp_state = @intFromEnum(session.tcp_state);
                 slow_reason = "syn_matched";
-                const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
+                const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns);
                 if (outcome.free_buf) self.pool.free(buf);
                 if (outcome.event_type) |event_type| {
                     if (event_type == .recv_ready and outcome.delivered == 0) return;
@@ -1942,7 +1918,6 @@ pub fn handleTcpRx(
                             has_ack,
                             max_ooo_bytes,
                             persist_interval_ns,
-                            false,
                         ) catch {
                             self.pool.free(buf);
                             return;
@@ -2064,7 +2039,7 @@ pub fn handleTcpRx(
             slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
             slow_tcp_state = @intFromEnum(session.tcp_state);
             slow_reason = "slow_path";
-            const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns, false);
+            const outcome = try processMatchedSession(self, session, conn, l3_proto, family, src_ip, dst_ip, peer_mac, tcp, buf, debug_mode, result.payload_len > 0, has_ack, max_ooo_bytes, persist_interval_ns);
             if (outcome.free_buf) self.pool.free(buf);
             // 事件合并逻辑：
             // - 如果 processMatchedSession 产生了事件（如 recv_ready），优先使用它

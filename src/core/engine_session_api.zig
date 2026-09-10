@@ -596,6 +596,49 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         const payload_len: u16 = @intCast(chunk_size);
         const l3_proto = sessionL3Proto(session);
         const frame_len = send_impl.frameLen(l3_proto, .tcp, payload_len);
+
+        // P0-TASK7 2026-09-09: 用户态 TSO（软件 GSO 分段）。
+        // offload_tx_tso 开启且逻辑发送超过 MSS 时，将 payload 切分为 MSS 帧
+        // 批量入队（一次 send 调用 = N 个 TX ring 描述符）。单帧仍保持
+        // ≤ MSS ≤ inline cap，后端逐帧投递；语义等价 TCP 分段，且首次
+        // 破除了 exceedsInlineCap=1500 对 >1 MSS 逻辑发送的硬拒绝。
+        // AF_XDP xdp_desc 无 gso_size/option 元数据通道（ixgbe 无 XDP TX TSO），
+        // 故硬件直通路径不可用，软件分段是本数据平面的唯一 TSO 形态。
+        if (self.cfg.offload.tx_tso and payload_len > helpers.tsoSegmentPayload(self.cfg)) {
+            const seg_cap = helpers.tsoSegmentPayload(self.cfg);
+            var sent: usize = 0;
+            var base_seq = tcp_ctrl.snd_nxt;
+            while (sent < chunk_size) : (sent += seg_cap) {
+                const seg_len = @min(@as(usize, seg_cap), chunk_size - sent);
+                const seg_payload: u16 = @intCast(seg_len);
+                const seg_frame_len = send_impl.frameLen(l3_proto, .tcp, seg_payload);
+                const is_last = sent + seg_len >= chunk_size;
+                const t_flags: u8 = if (is_last)
+                    tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH
+                else
+                    tcp_mod.TCP_FLAG_ACK;
+                try queueTxFrameWithSession(self, .{
+                    .frame_len = seg_frame_len,
+                    .payload_len = seg_payload,
+                    .tx_ol_flags = buffer_mod.OL_TX_TSO,
+                    .l3_proto = l3_proto,
+                    .l4_proto = .tcp,
+                    .src_port = sessionLocalPort(session),
+                    .dst_port = sessionRemotePort(session),
+                    .dst_ip = sessionRemoteIpv4(session),
+                    .dst_ip6 = sessionRemoteIpv6(self, session),
+                    .tcp_flags = t_flags,
+                    .tcp_seq_num = base_seq,
+                    .tcp_ack_num = tcp_ctrl.rcv_nxt,
+                    .dst_mac = tcp_ctrl.dst_mac,
+                }, conn, session, data[sent .. sent + seg_len]);
+                base_seq +%= seg_payload;
+            }
+            self.stats.tcp_tso_sends += 1;
+            self.stats.tcp_tso_segments += @intCast((chunk_size + seg_cap - 1) / seg_cap);
+            return chunk_size;
+        }
+
         if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
         const t2 = probeNow(self);
@@ -662,6 +705,127 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         return data.len;
     }
 
+    return types.Error.NotFound;
+}
+
+/// P0-TASK15: build a TCP/UDP frame directly into a caller-provided external
+/// buffer (a shared UMEM lend chunk), advancing protocol state without pushing
+/// to the local TX ring. The caller submits the external buffer to the
+/// physical QueueOwner for zero-copy DMA (`is_inside` fast path).
+///
+/// Retransmission safety: TCP frames are mirrored into a pool-backed packet
+/// that is enqueued into the session rtx list. The external chunk is returned
+/// to the lend pool once the TX completes, so rtx must reference an owned
+/// copy. Only single-frame (non-TSO) sends are supported; larger payloads
+/// return NoMem so the caller can fall back to the regular copy path.
+///
+/// Returns the total frame length (>= payload + headers) on success.
+pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []const u8) types.Error!usize {
+    self.perf_probe.engine_send_calls += 1;
+    if (payload.len == 0) return types.Error.Invalid;
+    if (payload.len > std.math.maxInt(u16)) return types.Error.Invalid;
+
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        const tcp_ctrl = self.sessions.getTcpCtrl(session);
+        var chunk_size = @min(payload.len, tcp_ctrl.snd_wnd);
+        const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
+        const cwnd_val = self.cc.cwnd(self.cc.ctx);
+        const allowed = if (cwnd_val > inflight) cwnd_val - inflight else 0;
+        chunk_size = @min(chunk_size, allowed);
+        if (chunk_size == 0) {
+            self.stats.stage_send_wouldblock += 1;
+            return types.Error.WouldBlock;
+        }
+
+        const payload_len: u16 = @intCast(chunk_size);
+        const l3_proto = sessionL3Proto(session);
+        // TSO needs frame segmentation; the external lend path only supports
+        // one contiguous frame, so fall back to the copy path.
+        if (self.cfg.offload.tx_tso and payload_len > helpers.tsoSegmentPayload(self.cfg))
+            return types.Error.NoMem;
+        if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
+
+        const frame_len = send_impl.frameLen(l3_proto, .tcp, payload_len);
+        if (out_buf.len < frame_len) return types.Error.NoMem;
+
+        const meta = TxFrameMeta{
+            .frame_len = frame_len,
+            .payload_len = payload_len,
+            .tx_ol_flags = 0,
+            .l3_proto = l3_proto,
+            .l4_proto = .tcp,
+            .src_port = sessionLocalPort(session),
+            .dst_port = sessionRemotePort(session),
+            .dst_ip = sessionRemoteIpv4(session),
+            .dst_ip6 = sessionRemoteIpv6(self, session),
+            .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
+            .tcp_seq_num = tcp_ctrl.snd_nxt,
+            .tcp_ack_num = tcp_ctrl.rcv_nxt,
+            .dst_mac = tcp_ctrl.dst_mac,
+        };
+        _ = try tx_impl.serializeTx(out_buf[0..frame_len], meta, payload[0..payload_len], self.cfg, &self.arp_cache);
+
+        // Pool mirror for retransmission. The external frame is already built,
+        // but TCP state must not advance without an rtx mirror: on completion
+        // the chunk is returned to the lend pool and may be overwritten.
+        const mirror = self.allocPacket(frame_len) catch {
+            self.stats.pool_alloc_failures += 1;
+            return types.Error.NoMem;
+        };
+        mirror.data_off = 0;
+        mirror.data_len = frame_len;
+        mirror.l2_len = 14;
+        mirror.l3_len = if (l3_proto == .ipv4) @as(u8, 20) else @as(u8, 40);
+        mirror.l4_len = @intCast(if (meta.l4_proto == .tcp) @as(u8, 20) else @as(u8, 8));
+        mirror.ol_flags = 0;
+        mirror.seq = meta.tcp_seq_num;
+        @memcpy(mirror.buf_addr[0..frame_len], out_buf[0..frame_len]);
+        buffer_mod.setTcpPayloadLenFlag(mirror, payload_len);
+
+        const is_first = tcp_ctrl.rtx_list == null;
+        tcp_rtx.enqueueRtx(tcp_ctrl, mirror, meta.tcp_seq_num, self.getPool(), self.last_now_ns);
+        tcp_ctrl.snd_nxt +%= payload_len;
+        if (is_first) {
+            const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+            if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
+            tcp_ctrl.rtx_timer_id = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch 0;
+        }
+
+        self.stats.tx_frames += 1;
+        self.tx.pending_tx = meta;
+        try pushEvent(self, .{
+            .typ = .send_ready,
+            .conn = conn,
+            .l3_proto = meta.l3_proto,
+            .l4_proto = meta.l4_proto,
+            .writable_bytes = payload_len,
+        });
+        return frame_len;
+    } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        const payload_len: u16 = @intCast(payload.len);
+        if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
+        const l3_proto: EventL3Proto = switch (session.addr_family) {
+            .ipv4 => .ipv4,
+            .ipv6 => .ipv6,
+        };
+        const frame_len = send_impl.frameLen(l3_proto, .udp, payload_len);
+        if (out_buf.len < frame_len) return types.Error.NoMem;
+        const meta = TxFrameMeta{
+            .frame_len = frame_len,
+            .payload_len = payload_len,
+            .tx_ol_flags = 0,
+            .l3_proto = l3_proto,
+            .l4_proto = .udp,
+            .src_port = sessionLocalPort(session),
+            .dst_port = sessionRemotePort(session),
+            .dst_ip = sessionRemoteIpv4(session),
+            .dst_ip6 = udpSessionRemoteIpv6(self, session),
+        };
+        _ = try tx_impl.serializeTx(out_buf[0..frame_len], meta, payload[0..payload_len], self.cfg, &self.arp_cache);
+        self.stats.tx_frames += 1;
+        self.tx.pending_tx = meta;
+        return frame_len;
+    }
     return types.Error.NotFound;
 }
 

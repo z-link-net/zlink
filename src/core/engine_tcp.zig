@@ -1248,6 +1248,14 @@ fn processMatchedSession(
         const transition = handleFinWaitAck(session, tcp);
         if (transition.notify_closed) {
             if (debug_mode) std.log.info("[TCP_CLOSE] path=last_ack_ack conn_slot={} prev_state={any} new_state={any} flags=0x{x}\n", .{ conn.slot, prev_state, session.tcp_state, tcp.flags });
+            pushEventBestEffort(self, .{
+                .typ = .closed,
+                .conn = conn,
+                .listener = null,
+                .l3_proto = l3_proto,
+                .l4_proto = .tcp,
+                .readable_bytes = 0,
+            });
             session_api.releaseSessionTcpBuffers(self, session);
             // The connection RX queue is indexed by the reusable session slot.
             // Drain it before closing the session, otherwise queued PacketBufs
@@ -1269,6 +1277,12 @@ fn processMatchedSession(
         // so that ack_num == peer_seq + 1 (the next expected byte).
         self.sessions.getTcpCtrl(session).rcv_nxt +%= 1;
         enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
+        // 对端发送 FIN 进入 close_wait 状态：启动 close_timeout 定时器（2MSL），
+        // 防止应用层由于未 accept 或异常未调用 close 导致连接和 PacketBuf 在 CLOSE_WAIT 永久泄漏。
+        if (session.tcp_state == .close_wait) {
+            const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
+            _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
+        }
     }
 
     if (has_ack) {

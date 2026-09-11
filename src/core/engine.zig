@@ -2545,6 +2545,24 @@ pub const Engine = struct {
         return session_api.abort(self, conn);
     }
 
+    /// 彻底清理并终结连接槽位（释放所有待读包，取消重传定时器，释放 rtx/ooo，关闭会话）
+    pub fn purgeConn(self: *Engine, conn: ConnHandle) void {
+        if (!conn.isValid()) return;
+        if (self.sessions.getByConnHandle(conn)) |session| {
+            session_api.closeTimedOutTcpSession(self, session);
+        } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
+            session_api.clearPartialRxSlot(self, conn.slot);
+            self.rx.udp_rx_flow_cache.invalidate(conn);
+            self.sessions.close(session.socket_id);
+            if (conn.slot < self.rx.rx_rings.len) {
+                if (self.rx.rx_rings[conn.slot]) |ring| session_api.drainRing(self, ring);
+            }
+            deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
+        } else {
+            deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
+        }
+    }
+
     /// 获取 Socket 选项
     pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!session_types.SockOpt {
         return session_api.getSockOpt(self, conn);

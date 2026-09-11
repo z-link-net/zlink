@@ -535,6 +535,7 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         buffer_mod.setTcpPayloadLenFlag(hdr_buf, payload_len);
         tcp_rtx.enqueueRtx(ctrl, hdr_buf, ctrl.snd_nxt, self.getPool(), self.last_now_ns);
         ctrl.snd_nxt +%= payload_len;
+        ctrl.unacked_pkts = 0;
 
         if (is_first) {
             const rto = if (ctrl.rto > 0) ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
@@ -785,6 +786,7 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
         const is_first = tcp_ctrl.rtx_list == null;
         tcp_rtx.enqueueRtx(tcp_ctrl, mirror, meta.tcp_seq_num, self.getPool(), self.last_now_ns);
         tcp_ctrl.snd_nxt +%= payload_len;
+        tcp_ctrl.unacked_pkts = 0;
         if (is_first) {
             const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
             if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
@@ -1368,6 +1370,7 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
                 const t2 = probeNow(self);
                 tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
                 tcp_ctrl.snd_nxt +%= meta.payload_len;
+                tcp_ctrl.unacked_pkts = 0;
                 probeRecord(self, &self.stats.send_finalize_enqueue_ns, probeNow(self) - t2);
 
                 if (is_first) {

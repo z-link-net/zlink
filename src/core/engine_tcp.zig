@@ -1073,7 +1073,7 @@ fn processMatchedSession(
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
             self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len) * 2048;
-            noteDeliveredDataAck(self, session, l3_proto, true);
+            noteDeliveredDataAck(self, session, l3_proto, !self.cfg.tcp.enable_delayed_ack);
         }
         // keep-alive 请求携带对上一响应的确认：推进 snd_una、释放 rtx 并收缩 RTO。
         // 若不处理，rtx_list 永远非空导致 timer/重传状态不健康。
@@ -1170,7 +1170,7 @@ fn processMatchedSession(
 
         self.stats.stage_deliver_ok += 1;
         tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
-        noteDeliveredDataAck(self, session, l3_proto, true);
+        noteDeliveredDataAck(self, session, l3_proto, !self.cfg.tcp.enable_delayed_ack);
         if (tcp.ack_num != tcp_ctrl.snd_una) {
             _ = processTcpAck(
                 &self.sessions,

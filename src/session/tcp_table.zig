@@ -262,6 +262,7 @@ pub const TcpSession = struct {
         self.dup_ack_cnt = 0;
         self.retrans_count = 0;
         self.keepalive_probe_count = 0;
+        self.unacked_pkts = 0;
     }
 
     /// Check whether an equivalent pending accept is already queued without

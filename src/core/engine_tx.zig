@@ -134,34 +134,47 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
             const use_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_UDP_CSUM) != 0 or
                                 (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
                                 cfg.offload.tx_udp_checksum;
-            const checksum: u16 = if (use_offload) 0 else switch (meta.l3_proto) {
-                .ipv4 => blk: {
-                    const p = if (payload_data) |d| d else out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len];
-                    break :blk udp_mod.checksumIpv4(
-                        cfg.iface.ip,
-                        meta.dst_ip orelse 0,
-                        udp_len,
-                        p,
-                    );
-                },
-                .ipv6 => blk: {
-                    const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
-                    const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
-                    const p = if (payload_data) |d| d else out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len];
-                    break :blk udp_mod.checksumIpv6(src6, dst6, udp_len, p);
-                },
-                .arp => 0,
-            };
+
             std.mem.writeInt(u16, out[off .. off + 2][0..2], meta.src_port, .big);
             std.mem.writeInt(u16, out[off + 2 .. off + 4][0..2], meta.dst_port, .big);
             std.mem.writeInt(u16, out[off + 4 .. off + 6][0..2], udp_len, .big);
-            std.mem.writeInt(u16, out[off + 6 .. off + 8][0..2], checksum, .big);
-            off += udp_mod.UDP_HDR_SIZE;
+            std.mem.writeInt(u16, out[off + 6 .. off + 8][0..2], 0, .big);
+
+            if (meta.payload_len > 0) {
+                if (payload_data) |p| {
+                    if (p.ptr != out[off + udp_mod.UDP_HDR_SIZE ..].ptr) {
+                        @memcpy(out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len], p[0..meta.payload_len]);
+                    }
+                }
+            }
+
+            if (!use_offload) {
+                const udp_slice = out[off .. off + udp_len];
+                const raw_csum: u16 = switch (meta.l3_proto) {
+                    .ipv4 => ~udp_mod.checksumIpv4(
+                        cfg.iface.ip,
+                        meta.dst_ip orelse 0,
+                        udp_len,
+                        udp_slice,
+                    ),
+                    .ipv6 => blk: {
+                        const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
+                        const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
+                        break :blk ~udp_mod.checksumIpv6(src6, dst6, udp_len, udp_slice);
+                    },
+                    .arp => 0,
+                };
+                const checksum: u16 = if (raw_csum == 0) 0xFFFF else raw_csum;
+                std.mem.writeInt(u16, out[off + 6 .. off + 8][0..2], checksum, .big);
+            }
+            off += udp_len;
         },
         .tcp => {
             const use_tcp_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_TCP_CSUM) != 0 or
                                 (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
                                 cfg.offload.tx_tcp_checksum;
+            const tcp_len: u16 = tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len;
+
             std.mem.writeInt(u16, out[off .. off + 2][0..2], meta.src_port, .big);
             std.mem.writeInt(u16, out[off + 2 .. off + 4][0..2], meta.dst_port, .big);
             std.mem.writeInt(u32, out[off + 4 .. off + 8][0..4], meta.tcp_seq_num, .big);
@@ -169,37 +182,33 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
             const offset_flags: u16 = (5 << 12) | @as(u16, meta.tcp_flags);
             std.mem.writeInt(u16, out[off + 12 .. off + 14][0..2], offset_flags, .big);
             std.mem.writeInt(u16, out[off + 14 .. off + 16][0..2], 65535, .big);
+            std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], 0, .big);
+            std.mem.writeInt(u16, out[off + 18 .. off + 20][0..2], 0, .big);
+
+            if (meta.payload_len > 0) {
+                if (payload_data) |p| {
+                    if (p.ptr != out[off + tcp_mod.TCP_HDR_MIN_SIZE ..].ptr) {
+                        @memcpy(out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len], p[0..meta.payload_len]);
+                    }
+                }
+            }
+
             if (!use_tcp_offload) {
-                const tcp_len: u16 = tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len;
+                const tcp_slice = out[off .. off + tcp_len];
                 const tcp_checksum: u16 = switch (meta.l3_proto) {
-                    .ipv4 => blk: {
-                        const p = if (payload_data) |d| d else out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len];
-                        break :blk tcp_mod.checksumIpv4(cfg.iface.ip, meta.dst_ip orelse 0, tcp_len, p);
-                    },
+                    .ipv4 => ~tcp_mod.checksumIpv4(cfg.iface.ip, meta.dst_ip orelse 0, tcp_len, tcp_slice),
                     .ipv6 => blk: {
                         const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
                         const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
-                        const p = if (payload_data) |d| d else out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len];
-                        break :blk tcp_mod.checksumIpv6(src6, dst6, tcp_len, p);
+                        break :blk ~tcp_mod.checksumIpv6(src6, dst6, tcp_len, tcp_slice);
                     },
                     .arp => 0,
                 };
                 std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], tcp_checksum, .big);
-            } else {
-                std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], 0, .big);
             }
-            std.mem.writeInt(u16, out[off + 18 .. off + 20][0..2], 0, .big);
-            off += tcp_mod.TCP_HDR_MIN_SIZE;
+            off += tcp_len;
         },
         .icmpv6 => return types.Error.NotSupported,
-    }
-
-    // payload
-    if (meta.payload_len > 0) {
-        if (payload_data) |p| {
-            @memcpy(out[off .. off + meta.payload_len], p[0..meta.payload_len]);
-        }
-        off += meta.payload_len;
     }
 
     return off;

@@ -24,6 +24,8 @@ const config_mod = @import("../core/config.zig");
 const tcp_table_mod = @import("tcp_table.zig");
 const udp_table_mod = @import("udp_table.zig");
 
+pub const DEFAULT_TABLE_SIZE = common.DEFAULT_TABLE_SIZE;
+pub const DEFAULT_MAX_SESSIONS = common.DEFAULT_MAX_SESSIONS;
 pub const TABLE_SIZE = common.TABLE_SIZE;
 pub const MAX_SESSIONS = common.MAX_SESSIONS;
 pub const INVALID_IDX = common.INVALID_IDX;

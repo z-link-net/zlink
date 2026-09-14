@@ -15,10 +15,14 @@ const core = @import("../core/types.zig");
 const buffer = @import("buffer.zig");
 const linux = std.os.linux;
 
-/// 内存池配置常量
-pub const POOL_SIZE_2048 = 8192; // 默认数据包缓冲池大小（匹配 MAX_SESSIONS）
-pub const POOL_SIZE_512 = 8192; // 小包缓冲池大小
-pub const POOL_SIZE_256 = 8192; // 控制报文缓冲池大小
+/// 默认内存池配置常量（缺省回退值，可在配置中覆盖）
+pub const DEFAULT_POOL_SIZE_2048: u32 = 32768; // 默认数据包缓冲池大小
+pub const DEFAULT_POOL_SIZE_512: u32 = 32768; // 小包缓冲池大小
+pub const DEFAULT_POOL_SIZE_256: u32 = 32768; // 控制报文缓冲池大小
+
+pub const POOL_SIZE_2048 = DEFAULT_POOL_SIZE_2048;
+pub const POOL_SIZE_512 = DEFAULT_POOL_SIZE_512;
+pub const POOL_SIZE_256 = DEFAULT_POOL_SIZE_256;
 
 pub const BUFFER_SIZE_2048 = 2048;
 pub const BUFFER_SIZE_512 = 512;

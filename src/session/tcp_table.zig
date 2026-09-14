@@ -560,9 +560,9 @@ pub const TcpTable = struct {
         return self.inner.hashKey(key, seed);
     }
 
-    /// 根据连接句柄查找 UDP 会话
+    /// 根据连接句柄查找 TCP 会话
     pub fn getByConnHandle(self: *const TcpTable, conn: types.ConnHandle) ?*TcpSessionEntry {
-        if (conn.slot == 0 or conn.slot > common.MAX_SESSIONS) return null;
+        if (conn.slot == 0 or conn.slot > self.inner.hot.len) return null;
         const s = &self.inner.hot[conn.slot - 1];
         if (s.in_use and s.conn_generation == conn.generation) return s;
         return null;
@@ -570,7 +570,7 @@ pub const TcpTable = struct {
 
     /// 根据监听器句柄查找监听器会话
     pub fn getByListenerHandle(self: *const TcpTable, listener: types.ListenerHandle) ?*TcpSessionEntry {
-        if (listener.slot == 0 or listener.slot > common.MAX_SESSIONS) return null;
+        if (listener.slot == 0 or listener.slot > self.inner.hot.len) return null;
         const s = &self.inner.hot[listener.slot - 1];
         if (s.in_use and s.listener_generation == listener.generation) return s;
         return null;

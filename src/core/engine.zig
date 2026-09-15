@@ -729,11 +729,7 @@ pub const Engine = struct {
     }
 
     fn prefaultRuntimeState(state: *const InitRuntimeState) void {
-        prefaultSlice(std.mem.sliceAsBytes(state.rx_rings));
-        prefaultSlice(std.mem.sliceAsBytes(state.partial_rx));
-        prefaultSlice(std.mem.sliceAsBytes(state.rx_ring_storage));
-        prefaultSlice(std.mem.sliceAsBytes(state.recv_ready_event_idx));
-        prefaultSlice(std.mem.sliceAsBytes(state.send_ready_event_idx));
+        // Only prefault actively cycled event rings; connection slot tables are demand-paged
         prefaultSlice(std.mem.sliceAsBytes(state.pending_events));
     }
 

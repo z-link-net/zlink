@@ -365,22 +365,23 @@ pub const SessionTable = struct {
         self.tcp = ProtocolTable(.tcp, TcpSessionEntry, TcpSession).init(allocator, table_size, tcp_slots) catch return core.Error.NoMem;
         self.udp = ProtocolTable(.udp, UdpSessionEntry, UdpSession).init(allocator, table_size, udp_slots) catch return core.Error.NoMem;
 
-        self.listener_buckets = allocator.alloc(u32, table_size) catch return core.Error.NoMem;
+        self.listener_buckets = allocator.alloc(u32, listener_table_size) catch return core.Error.NoMem;
         @memset(self.listener_buckets, INVALID_IDX);
 
         self.pending_tcp_buckets = allocator.alloc(u32, table_size) catch return core.Error.NoMem;
         @memset(self.pending_tcp_buckets, INVALID_IDX);
 
-        self.socket_index = allocator.alloc(SocketIndexEntry, table_size * 2) catch return core.Error.NoMem;
+        const socket_index_size = nextPow2AtLeast(exact_entries * 2, 64);
+        self.socket_index = allocator.alloc(SocketIndexEntry, socket_index_size) catch return core.Error.NoMem;
         @memset(self.socket_index, .{ .id = SOCKET_ID_INVALID, .slot = INVALID_IDX });
 
         self.pcb_index = allocator.alloc(u32, tcp_slots * 2) catch return core.Error.NoMem;
         @memset(self.pcb_index, INVALID_IDX);
 
-        self.tcp_v6_exact = tcp_table_mod.TcpProtocolTableV6.init(allocator, table_size) catch return core.Error.NoMem;
+        self.tcp_v6_exact = tcp_table_mod.TcpProtocolTableV6.init(allocator, 256) catch return core.Error.NoMem;
         self.tcp_v6_listeners = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(listener_slots * 2, 64))) catch return core.Error.NoMem;
         self.tcp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(exact_entries * 2, 64))) catch return core.Error.NoMem;
-        self.udp_v6_exact = udp_table_mod.UdpProtocolTableV6.init(allocator, table_size) catch return core.Error.NoMem;
+        self.udp_v6_exact = udp_table_mod.UdpProtocolTableV6.init(allocator, 256) catch return core.Error.NoMem;
         self.udp_v6_wildcard = common.PortMap.init(allocator, @max(1, nextPow2AtLeast(udp_slots * 2, 64))) catch return core.Error.NoMem;
         self.ipv4_wildcard_port_index = common.WayCache.init(allocator, @max(1, nextPow2AtLeast(tcp_slots * 2, 64))) catch return core.Error.NoMem;
 
@@ -390,7 +391,7 @@ pub const SessionTable = struct {
         self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
 
-        self.listener_groups = allocator.alloc(SessionGroup, table_size / 16) catch return core.Error.NoMem;
+        self.listener_groups = allocator.alloc(SessionGroup, listener_table_size / 16) catch return core.Error.NoMem;
         for (self.listener_groups) |*g| {
             @memset(&g.control, 0x80);
             @memset(&g.slots, 0);

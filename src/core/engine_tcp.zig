@@ -244,7 +244,8 @@ pub fn generateSynAckFast(
     std.mem.writeInt(u16, hdr[tcp_off + 18 .. tcp_off + 20], 0, .big);
 
     if (!ctx.cfg.offload.tx_tcp_checksum) {
-        const tcp_checksum = tcp_mod.checksumIpv4(dst_ip, src_ip, 20, hdr[tcp_off..54]);
+        const raw_csum = ~tcp_mod.checksumIpv4(dst_ip, src_ip, 20, hdr[tcp_off..54]);
+        const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
         std.mem.writeInt(u16, hdr[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
     }
 
@@ -560,7 +561,8 @@ pub fn enqueueTemplatedAck(
                 std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
                 const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
                 const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
-                const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, 20, frame[tcp_off..54]);
+                const raw_csum = ~tcp_mod.checksumIpv4(src_ip, dst_ip, 20, frame[tcp_off..54]);
+                const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
                 std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
             }
 

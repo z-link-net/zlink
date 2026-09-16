@@ -34,7 +34,7 @@ fn sumPayload(payload: []const u8) u32 {
     var sum: u32 = 0;
     var i: usize = 0;
 
-    // SIMD 优化路径 (AVX2)
+    // SIMD 优化路径 (AVX2: 32 bytes/iter)
     // SIMD Optimized Path (AVX2)
     if (builtin.cpu.arch.isX86() and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
         while (i + 31 < payload.len) : (i += 32) {
@@ -53,11 +53,34 @@ fn sumPayload(payload: []const u8) u32 {
             const partial = (even32 << shift) + odd32;
             sum += @reduce(.Add, partial);
         }
+    } else if (builtin.cpu.arch.isX86()) {
+        // SIMD 128-bit 路径 (SSE/AVX: 16 bytes/iter，兼容所有现代 x86_64)
+        while (i + 15 < payload.len) : (i += 16) {
+            const chunk: @Vector(16, u8) = payload[i..][0..16].*;
+            const even = @shuffle(u8, chunk, undefined, @Vector(8, i32){ 0, 2, 4, 6, 8, 10, 12, 14 });
+            const odd = @shuffle(u8, chunk, undefined, @Vector(8, i32){ 1, 3, 5, 7, 9, 11, 13, 15 });
+
+            const even32: @Vector(8, u32) = even;
+            const odd32: @Vector(8, u32) = odd;
+
+            const shift: @Vector(8, u5) = @splat(8);
+            const partial = (even32 << shift) + odd32;
+            sum += @reduce(.Add, partial);
+        }
     }
 
-    // 处理剩余字节 (或非 SIMD 路径)
+    // 64-bit 块累加处理剩余字节 (4 words/iter)
+    while (i + 7 < payload.len) : (i += 8) {
+        const w0 = std.mem.readInt(u16, payload[i..][0..2], .big);
+        const w1 = std.mem.readInt(u16, payload[i + 2 ..][0..2], .big);
+        const w2 = std.mem.readInt(u16, payload[i + 4 ..][0..2], .big);
+        const w3 = std.mem.readInt(u16, payload[i + 6 ..][0..2], .big);
+        sum += @as(u32, w0) + @as(u32, w1) + @as(u32, w2) + @as(u32, w3);
+    }
+
+    // 处理最终剩余字节
     while (i + 1 < payload.len) : (i += 2) {
-        sum += @as(u32, payload[i]) << 8 | @as(u32, payload[i + 1]);
+        sum += std.mem.readInt(u16, payload[i..][0..2], .big);
     }
     if (i < payload.len) {
         sum += @as(u32, payload[i]) << 8;

@@ -232,10 +232,27 @@ pub fn writeRaw(out: *[IPV4_HDR_MIN_SIZE]u8, hdr: Ipv4Hdr, use_offload: bool) vo
 /// Compute IP header checksum from a raw network-byte-order byte slice
 /// 传入时校验和字段应已置零
 pub fn computeChecksumBytes(bytes: []const u8) u16 {
+    if (bytes.len == 20) {
+        // FAST-PATH: Standard 20-byte IPv4 header (no loop, unrolled 32-bit reads)
+        const w0 = std.mem.readInt(u32, bytes[0..4], .big);
+        const w1 = std.mem.readInt(u32, bytes[4..8], .big);
+        const w2 = std.mem.readInt(u32, bytes[8..12], .big);
+        const w3 = std.mem.readInt(u32, bytes[12..16], .big);
+        const w4 = std.mem.readInt(u32, bytes[16..20], .big);
+        var sum: u64 = @as(u64, (w0 >> 16) + (w0 & 0xFFFF)) +
+                       @as(u64, (w1 >> 16) + (w1 & 0xFFFF)) +
+                       @as(u64, (w2 >> 16) + (w2 & 0xFFFF)) +
+                       @as(u64, (w3 >> 16) + (w3 & 0xFFFF)) +
+                       @as(u64, (w4 >> 16) + (w4 & 0xFFFF));
+        while (sum >> 16 != 0) {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        return ~@as(u16, @truncate(sum));
+    }
     var sum: u32 = 0;
     var i: usize = 0;
     while (i + 1 < bytes.len) : (i += 2) {
-        sum += @as(u32, bytes[i]) << 8 | @as(u32, bytes[i + 1]);
+        sum += std.mem.readInt(u16, bytes[i..][0..2], .big);
     }
     if (bytes.len % 2 == 1) {
         sum += @as(u32, bytes[bytes.len - 1]) << 8;

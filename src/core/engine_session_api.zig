@@ -484,7 +484,8 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
             const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
             const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
             const tcp_len: u16 = @intCast(frame_len - tcp_off);
-            const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..frame_len]);
+            const raw_csum = ~tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..frame_len]);
+            const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
             std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
         }
         if (!self.cfg.offload.tx_ip_checksum) {
@@ -1435,7 +1436,8 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
         const src_ip = std.mem.readInt(u32, frame[14 + 12 ..][0..4], .big);
         const dst_ip = std.mem.readInt(u32, frame[14 + 16 ..][0..4], .big);
         const tcp_len: u16 = @intCast(meta.frame_len - tcp_off);
-        const tcp_checksum = tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..meta.frame_len]);
+        const raw_csum = ~tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_len, frame[tcp_off..meta.frame_len]);
+        const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
         std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
     }
     if (!self.cfg.offload.tx_ip_checksum) {

@@ -1,0 +1,202 @@
+//! BBR 拥塞控制与 Packet Pacing 单元测试套件
+
+const std = @import("std");
+const testing = std.testing;
+const traits = @import("../core/traits.zig");
+const bbr_mod = @import("bbr.zig");
+const bbr_types = @import("bbr_types.zig");
+const estimator_mod = @import("estimator.zig");
+const pacer_mod = @import("pacer.zig");
+
+const Bbr = bbr_mod.Bbr;
+const BbrMode = bbr_types.BbrMode;
+const BbrConstants = bbr_types.BbrConstants;
+const BtlBwFilter = estimator_mod.BtlBwFilter;
+const MinRttFilter = estimator_mod.MinRttFilter;
+const RateEstimator = estimator_mod.RateEstimator;
+const Pacer = pacer_mod.Pacer;
+
+test "BtlBwFilter: 10-round max window filter" {
+    var filter = BtlBwFilter{};
+
+    // 初始应为 0
+    try testing.expectEqual(@as(u64, 0), filter.get());
+
+    // 在同轮次插入多个采样，应取最大值
+    filter.update(1, 1000);
+    filter.update(1, 2500);
+    filter.update(1, 1500);
+    try testing.expectEqual(@as(u64, 2500), filter.get());
+
+    // 插入更多轮次直到填满 10 个条目
+    var r: u64 = 2;
+    while (r <= 10) : (r += 1) {
+        filter.update(r, r * 1000);
+    }
+    // 当前最大值应为轮次 10 的 10000
+    try testing.expectEqual(@as(u64, 10000), filter.get());
+
+    // 插入第 11 轮，轮次 1 应该被淘汰
+    filter.update(11, 8000);
+    try testing.expectEqual(@as(u64, 10000), filter.get());
+
+    // 连续插入淘汰掉之前的最大值 10000
+    r = 12;
+    while (r <= 21) : (r += 1) {
+        filter.update(r, 5000);
+    }
+    try testing.expectEqual(@as(u64, 5000), filter.get());
+
+    // 重置后归零
+    filter.reset();
+    try testing.expectEqual(@as(u64, 0), filter.get());
+}
+
+test "MinRttFilter: 10-second min RTT tracking and expiration" {
+    var filter = MinRttFilter{};
+
+    // 未采样时返回保底 MIN_RTT_FLOOR_NS
+    try testing.expectEqual(BbrConstants.MIN_RTT_FLOOR_NS, filter.get());
+
+    // 首次采样 (10ms)
+    const t0: u64 = 1_000_000_000;
+    const rtt1: u64 = 10 * std.time.ns_per_ms;
+    filter.update(rtt1, t0);
+    try testing.expectEqual(rtt1, filter.get());
+    try testing.expect(!filter.isExpired(t0 + 5 * std.time.ns_per_s));
+
+    // 采样更小值 (5ms)
+    const rtt2: u64 = 5 * std.time.ns_per_ms;
+    filter.update(rtt2, t0 + 1 * std.time.ns_per_s);
+    try testing.expectEqual(rtt2, filter.get());
+
+    // 采样较大值 (20ms)，不应覆盖最小值
+    const rtt3: u64 = 20 * std.time.ns_per_ms;
+    filter.update(rtt3, t0 + 2 * std.time.ns_per_s);
+    try testing.expectEqual(rtt2, filter.get());
+
+    // 超过 10 秒未更新，判断过期
+    const t_expired = t0 + 1 * std.time.ns_per_s + BbrConstants.PROBE_RTT_INTERVAL_NS + 10;
+    try testing.expect(filter.isExpired(t_expired));
+
+    // 调用 touch 显式刷新时间戳（模拟 ProbeRTT 结束）
+    filter.touch(t_expired);
+    try testing.expect(!filter.isExpired(t_expired));
+}
+
+test "RateEstimator: compute delivery rate" {
+    // 1460 字节，耗时 1ms (1,000,000ns)
+    // 速率应为 1460 * 1000 = 1,460,000 bytes/sec
+    const sample = RateEstimator.computeSample(1 * std.time.ns_per_ms, 1460);
+    try testing.expectEqual(@as(u32, 1460), sample.bytes_acked);
+    try testing.expectEqual(@as(u64, 1_460_000), sample.delivery_rate_bps);
+
+    // 边界：0 耗时或 0 字节
+    const zero_sample = RateEstimator.computeSample(0, 1460);
+    try testing.expectEqual(@as(u64, 0), zero_sample.delivery_rate_bps);
+}
+
+test "Pacer: microsecond token bucket rate control and burst limiting" {
+    const t0: u64 = 1_000_000_000;
+    const rate_bps: u64 = 1_000_000; // 1 MB/s
+    const max_burst: u32 = 3000;
+
+    var pacer = Pacer.init(rate_bps, max_burst, t0);
+
+    // 初始令牌为 max_burst，可以立即发送
+    try testing.expect(pacer.canSend(t0));
+    try testing.expectEqual(@as(u64, 0), pacer.timeUntilNextPacketNs(t0));
+
+    // 发送一包 1500 字节
+    pacer.onPacketSent(1500, t0);
+    try testing.expectEqual(@as(i64, 1500), pacer.tokens);
+
+    // 发送第二包 1500 字节，剩余令牌归 0
+    pacer.onPacketSent(1500, t0);
+    try testing.expectEqual(@as(i64, 0), pacer.tokens);
+
+    // 发送第三包 1500 字节，允许透支，令牌变 -1500
+    pacer.onPacketSent(1500, t0);
+    try testing.expectEqual(@as(i64, -1500), pacer.tokens);
+
+    // 此时不可再发，需要等待
+    try testing.expect(!pacer.canSend(t0));
+    // 欠 1500 字节，按 1MB/s 速率需要等待 1.5ms = 1,500,000ns
+    const wait_ns = pacer.timeUntilNextPacketNs(t0);
+    try testing.expectEqual(@as(u64, 1_500_000), wait_ns);
+
+    // 时间推进 1.5ms，令牌补齐至 0，可再次发包
+    const t1 = t0 + wait_ns;
+    try testing.expect(pacer.canSend(t1));
+
+    // 时间大幅推进 10s，突发不应超过 max_burst
+    const t2 = t1 + 10 * std.time.ns_per_s;
+    pacer.refill(t2);
+    try testing.expectEqual(@as(i64, @intCast(max_burst)), pacer.tokens);
+}
+
+test "BBR: state machine transitions and trait integration" {
+    const mss: u32 = 1460;
+    var now_ns: u64 = 1_000_000_000;
+    var bbr = Bbr.init(mss, now_ns);
+    var cc = bbr.interface();
+
+    // 验证 Trait 属性
+    try testing.expectEqual(traits.AlgorithmId.bbr, cc.algo);
+
+    // 初始状态：Startup，初始 cwnd = 10 MSS
+    try testing.expectEqual(BbrMode.startup, bbr.mode);
+    try testing.expectEqual(mss * 10, cc.cwnd(cc.ctx));
+
+    // 模拟持续稳定的带宽交付，直到连续 3 轮未达 25% 增长
+    // 假设瓶颈带宽稳定在 10MB/s，RTT 为 10ms
+    const rtt_10ms = 10 * std.time.ns_per_ms;
+    const packet_size: u32 = 1460;
+
+    // 注入持续 ACK，驱动 round_count 推进并填满管道
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        now_ns += 1 * std.time.ns_per_ms;
+        cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+    }
+
+    // 管道已满，应当已经退出 Startup 进入 Drain 甚至 ProbeBW
+    try testing.expect(bbr.filled_pipe);
+    try testing.expect(bbr.mode == .drain or bbr.mode == .probe_bw);
+
+    // 继续注入 ACK，确保平稳进入 ProbeBW
+    while (bbr.mode == .drain) {
+        now_ns += 1 * std.time.ns_per_ms;
+        cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+    }
+    try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
+
+    // 验证 ProbeBW 巡航阶段：CWND 依据 BDP 计算且大于最小保底 (4 MSS)
+    const cwnd_in_probe_bw = cc.cwnd(cc.ctx);
+    try testing.expect(cwnd_in_probe_bw >= mss * BbrConstants.MIN_CWND_SEGMENTS);
+
+    // 模拟 10 秒内无更小的 RTT 刷新，触发 ProbeRTT
+    now_ns += BbrConstants.PROBE_RTT_INTERVAL_NS + 10;
+    bbr.now_ns = now_ns;
+    cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+
+    try testing.expectEqual(BbrMode.probe_rtt, bbr.mode);
+    // ProbeRTT 阶段 CWND 必须被压降至 4 MSS
+    try testing.expectEqual(mss * BbrConstants.MIN_CWND_SEGMENTS, cc.cwnd(cc.ctx));
+
+    // 持续满 200ms 后退出 ProbeRTT 恢复到 ProbeBW
+    now_ns += BbrConstants.PROBE_RTT_DURATION_NS + 100;
+    bbr.now_ns = now_ns;
+    cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+
+    try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
+
+    // 验证丢包处理：DupACK 不会像 Reno 那样盲目折半，Timeout 会保底
+    cc.on_loss(cc.ctx);
+    try testing.expect(cc.cwnd(cc.ctx) >= mss * BbrConstants.MIN_CWND_SEGMENTS);
+
+    if (cc.on_loss_ex) |loss_ex| {
+        loss_ex(cc.ctx, .timeout);
+        try testing.expectEqual(mss * BbrConstants.MIN_CWND_SEGMENTS, cc.cwnd(cc.ctx));
+    }
+}

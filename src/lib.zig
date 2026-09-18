@@ -74,6 +74,12 @@ pub const udp = @import("l4/udp/udp.zig");
 pub const tcp = @import("l4/tcp/tcp.zig");
 pub const tcp_state = @import("l4/tcp/tcp_state.zig");
 pub const cc_newreno = @import("l4/tcp/cc_newreno.zig");
+pub const tcp_scoreboard = @import("l4/tcp/tcp_scoreboard.zig");
+pub const tcp_dsack = @import("l4/tcp/tcp_dsack.zig");
+pub const bbr = @import("cc/bbr.zig");
+pub const bbr_types = @import("cc/bbr_types.zig");
+pub const estimator = @import("cc/estimator.zig");
+pub const pacer = @import("cc/pacer.zig");
 
 pub const buffer = @import("mem/buffer.zig");
 pub const timer = @import("timer/timer.zig");
@@ -151,4 +157,12 @@ test {
 
 test {
     @import("std").testing.refAllDecls(flow_ctrl);
+}
+
+test {
+    _ = @import("cc/bbr_test.zig");
+}
+
+test {
+    _ = @import("l4/tcp/tcp_scoreboard_test.zig");
 }

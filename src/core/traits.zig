@@ -15,6 +15,14 @@ pub const LossReason = enum(u8) {
     timeout,
 };
 
+/// 拥塞控制算法标识
+pub const AlgorithmId = enum(u8) {
+    noop,
+    newreno,
+    bbr,
+    custom,
+};
+
 /// 拥塞控制接口
 ///
 /// 采用函数指针表（vtable）实现策略模式，允许外部注入不同的拥塞控制算法。
@@ -22,6 +30,8 @@ pub const LossReason = enum(u8) {
 pub const CongestionControl = struct {
     /// 注入的具体状态对象指针
     ctx: *anyopaque,
+    /// 算法类型标识
+    algo: AlgorithmId = .noop,
 
     /// 初始化/连接建立时调用，注入 cwnd 等初始状态
     init: *const fn (ctx: *anyopaque) void,

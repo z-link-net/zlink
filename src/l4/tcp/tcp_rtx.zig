@@ -11,6 +11,8 @@ const buffer_mod = @import("../../mem/buffer.zig");
 const table_mod = @import("../../session/table.zig");
 const pool_mod = @import("../../mem/pool.zig");
 const tcp_mod = @import("tcp.zig");
+const scoreboard_mod = @import("tcp_scoreboard.zig");
+const dsack_mod = @import("tcp_dsack.zig");
 
 /// 获取报文的实际载荷长度（处理 TSO 场景下编码在 ol_flags 中的载荷长度）
 inline fn payloadLen(pkt: *const buffer_mod.PacketBuf) u32 {
@@ -32,6 +34,9 @@ pub fn enqueueRtx(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, se
         session.rtx_list = pkt;
     }
     session.rtx_tail = pkt;
+
+    const pl_len = payloadLen(pkt);
+    session.scoreboard.insertTx(seq, pl_len, now_ns);
 }
 
 /// 收到 ACK 时清理已确认的报文
@@ -43,6 +48,9 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
         session.last_ack = ack;
         session.retrans_count = 0;
         session.fast_retx_sent = false;
+
+        // 记分板同步推进累计确认
+        session.scoreboard.onCumulativeAck(ack);
 
         // 遍历并释放已被确认的报文
         var curr_opt = session.rtx_list;
@@ -152,14 +160,40 @@ pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool
     _ = now_ns;
     if (session.fast_retx_sent) return null;
 
-    // SACK 恢复机制：如果允许 SACK 并且收到了 SACK 块，遍历 rtx_list，
-    // 找到第一个未被 SACK 的报文进行重传。
+    // SACK 恢复机制：如果允许 SACK 并且收到了 SACK 块
     if (session.sack_permitted and session.recv_sack_blocks_len > 0) {
+        const blocks = session.recv_sack_blocks[0..session.recv_sack_blocks_len];
+
+        // RFC 2883 DSACK 识别：如果第一个块是重复确认，说明之前发生了伪重传
+        const dsack_verdict = dsack_mod.DsackDetector.checkDsack(blocks, session.snd_una);
+        if (dsack_verdict.is_dsack) {
+            // 检测到 DSACK，说明网络发生了轻微乱序但被误触发重传，避免再次触发虚假重传
+            return null;
+        }
+
+        // 更新 RFC 6675 Scoreboard
+        session.scoreboard.updateSackBlocks(blocks, session.snd_una, 1460);
+
+        // 如果记分板依据 RFC 6675 IsLost 规则识别出了丢失空洞
+        if (session.scoreboard.getNextRetransmit()) |hole| {
+            // 在 rtx_list 快速查找对应 seq 的数据包并重传
+            var curr_opt = session.rtx_list;
+            while (curr_opt) |curr| {
+                if (curr.seq == hole.seq or (tcp_mod.seqLe(curr.seq, hole.seq) and tcp_mod.seqLt(hole.seq, curr.seq +% payloadLen(curr)))) {
+                    curr.tx_time_ns = 0;
+                    session.fast_retx_sent = true;
+                    pool.ref(curr);
+                    return curr;
+                }
+                curr_opt = curr.next;
+            }
+        }
+
+        // 小窗口/微数据包场景兼容：若已有后方 SACK，重传第一个未 SACK 的报文
         var curr_opt = session.rtx_list;
         while (curr_opt) |curr| {
             const payload_len = payloadLen(curr);
             if (!isSacked(session, curr.seq, payload_len)) {
-                // 这个包未被 SACK 确认，且前面的包已经被 ACK，大概率是丢了
                 curr.tx_time_ns = 0;
                 session.fast_retx_sent = true;
                 pool.ref(curr);

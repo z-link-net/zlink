@@ -12,6 +12,7 @@ const types = @import("types.zig");
 const common = @import("common.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const buffer_mod = @import("../mem/buffer.zig");
+const scoreboard_mod = @import("../l4/tcp/tcp_scoreboard.zig");
 
 /// TCP 会话热数据（每次数据包处理都需要访问）
 pub const TcpSessionEntry = struct {
@@ -122,6 +123,8 @@ pub const TcpSession = struct {
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     /// SACK 块数量
     recv_sack_blocks_len: u8 = 0,
+    /// RFC 6675 SACK 记分板
+    scoreboard: scoreboard_mod.Scoreboard = scoreboard_mod.Scoreboard.init(),
     /// 重传链表头
     rtx_list: ?*buffer_mod.PacketBuf = null,
     /// 重传链表尾
@@ -225,6 +228,7 @@ pub const TcpSession = struct {
         self.rtx_list = null;
         self.rtx_tail = null;
         self.rtx_timer_id = 0;
+        self.scoreboard.reset();
         self.ooo_list = null;
         self.ooo_bytes = 0;
         self.recv_sack_blocks_len = 0;

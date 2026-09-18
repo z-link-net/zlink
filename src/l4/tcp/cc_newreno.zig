@@ -45,6 +45,7 @@ pub const NewReno = struct {
     pub fn interface(self: *NewReno) traits.CongestionControl {
         return .{
             .ctx = self,
+            .algo = .newreno,
             .init = ccInit,
             .on_ack = ccOnAck,
             .on_loss = ccOnLoss,

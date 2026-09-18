@@ -378,8 +378,10 @@ pub fn processTcpAck(
 
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
         notifyLoss(cc, .dup_ack);
-        const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
-        newreno.recover_seq = tcp_ctrl.snd_nxt;
+        if (cc.algo == .newreno) {
+            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
+            newreno.recover_seq = tcp_ctrl.snd_nxt;
+        }
 
         if (!tx_ring.push(rtx_pkt)) {
             tcp_ctrl.fast_retx_sent = false;
@@ -394,11 +396,13 @@ pub fn processTcpAck(
         }
     }
     if (tcp.ack_num > prev_snd_una) {
-        const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
-        if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
-            newreno.in_recovery = false;
-            newreno.recover_seq = 0;
-            newreno.cwnd = newreno.ssthresh;
+        if (cc.algo == .newreno) {
+            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
+            if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
+                newreno.in_recovery = false;
+                newreno.recover_seq = 0;
+                newreno.cwnd = newreno.ssthresh;
+            }
         }
         cc.on_ack(cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una);
         // 单飞重传定时器：向 snd_una 推进的 ACK 只需把唯一 RTO 定时器移到新

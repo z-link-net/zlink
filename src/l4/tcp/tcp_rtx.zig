@@ -112,8 +112,8 @@ pub fn updateRto(session: *table_mod.TcpSession, rtt_ns: u64) void {
     // RTO = SRTT + 4 * RTTVAR
     session.rto = @as(u64, session.srtt) + (@as(u64, session.rttvar) * 4);
 
-    // 边界限制: 最小 200ms, 最大 60s
-    const min_rto = 200 * std.time.ns_per_ms;
+    // 边界限制: 最小 20ms (数据中心/局域网快速重传消除 P99 长尾), 最大 60s
+    const min_rto = 20 * std.time.ns_per_ms;
     const max_rto = 60 * std.time.ns_per_s;
     session.rto = @max(min_rto, @min(session.rto, max_rto));
 }
@@ -123,7 +123,7 @@ pub fn handleRtoTimeout(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*
     if (session.rtx_list) |head| {
         // 指数退避 (Exponential Backoff)
         if (session.rto == 0) {
-            session.rto = 200 * std.time.ns_per_ms;
+            session.rto = 20 * std.time.ns_per_ms;
         } else {
             session.rto = @min(session.rto * 2, 60 * std.time.ns_per_s);
         }

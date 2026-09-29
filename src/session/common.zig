@@ -18,10 +18,10 @@ const core = @import("../core/types.zig");
 const types = @import("types.zig");
 
 /// 默认哈希表大小（缺省回退值，可在配置中覆盖）
-pub const DEFAULT_TABLE_SIZE: u32 = 131072;
+pub const DEFAULT_TABLE_SIZE: u32 = 262144;
 pub const TABLE_SIZE = DEFAULT_TABLE_SIZE;
 /// 默认最大会话数（缺省回退值，可在配置中覆盖）
-pub const DEFAULT_MAX_SESSIONS: u32 = 65536;
+pub const DEFAULT_MAX_SESSIONS: u32 = 131072;
 pub const MAX_SESSIONS = DEFAULT_MAX_SESSIONS;
 /// 无效索引标记
 pub const INVALID_IDX = 0xFFFFFFFF;

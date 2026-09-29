@@ -160,24 +160,46 @@ pub const SessionTable = struct {
         if (mutable.lookup_stats_enabled) mutable.listener_lookup_misses += 1;
     }
 
-    /// 向 IPv4 通配符槽位列表添加一个 hot 槽位（与 ipv4_wildcard_conn_count 同步）。
+    /// 向 IPv4 通配符槽位列表添加一个 hot 槽位（O(1) 更新）。
     fn wildcardSlotPush(self: *SessionTable, slot_idx: u32) void {
         const n = self.ipv4_wildcard_conn_count;
         if (n < self.ipv4_wildcard_slots.len) {
             self.ipv4_wildcard_slots[n] = slot_idx;
+            if (slot_idx < self.tcp.cold.len) {
+                self.tcp.cold[slot_idx].wildcard_slot_pos = n;
+            }
         }
     }
 
-    /// 从 IPv4 通配符槽位列表移除一个 hot 槽位（swap-remove，保持紧凑）。
+    /// 从 IPv4 通配符槽位列表移除一个 hot 槽位（O(1) 绝对常数时间 swap-remove，保持紧凑）。
     fn wildcardSlotRemove(self: *SessionTable, slot_idx: u32) void {
+        if (slot_idx >= self.tcp.cold.len) return;
+        const pos = self.tcp.cold[slot_idx].wildcard_slot_pos;
+        if (pos == common.INVALID_IDX) return;
+        self.tcp.cold[slot_idx].wildcard_slot_pos = common.INVALID_IDX;
         const n = self.ipv4_wildcard_conn_count;
-        var i: u32 = 0;
-        while (i < n) : (i += 1) {
-            if (self.ipv4_wildcard_slots[i] == slot_idx) {
-                self.ipv4_wildcard_slots[i] = self.ipv4_wildcard_slots[n - 1];
-                self.ipv4_wildcard_slots[n - 1] = common.INVALID_IDX;
-                return;
+        if (pos < n) {
+            const last_slot = self.ipv4_wildcard_slots[n - 1];
+            self.ipv4_wildcard_slots[pos] = last_slot;
+            if (last_slot != common.INVALID_IDX and last_slot < self.tcp.cold.len) {
+                self.tcp.cold[last_slot].wildcard_slot_pos = pos;
             }
+            self.ipv4_wildcard_slots[n - 1] = common.INVALID_IDX;
+        }
+    }
+
+    /// 若会话当前位于 IPv4 通配符表中，则将其安全移除（O(1) 清收 + 引用计数同步）。
+    pub fn removeIfWildcard(self: *SessionTable, session: *TcpSessionEntry) void {
+        if (session.addr_family != .ipv4) return;
+        const slot_idx = session.slot_index - 1;
+        if (slot_idx >= self.tcp.cold.len) return;
+        if (self.tcp.cold[slot_idx].wildcard_slot_pos != common.INVALID_IDX) {
+            if (self.ipv4_wildcard_conn_count > 0) {
+                self.ipv4_wildcard_conn_count -= 1;
+            }
+            self.wildcardSlotRemove(slot_idx);
+            self.ipv4_wildcard_port_index.remove(session.key.local_port);
+            if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
         }
     }
 
@@ -485,6 +507,7 @@ pub const SessionTable = struct {
     /// 绑定待决 TCP 连接的五元组
     pub fn bindPendingTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv4Addr, remote_ip: core.Ipv4Addr, remote_port: core.Port) void {
         if (session.addr_family != .ipv4) return;
+        self.removeIfWildcard(session);
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
         session.key.remote_port = remote_port;
@@ -526,6 +549,7 @@ pub const SessionTable = struct {
     /// 提升待决 TCP 连接为正选连接（正式绑定五元组）
     pub fn promotePendingTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry) void {
         if (session.addr_family != .ipv4) return;
+        self.removeIfWildcard(session);
         self.unbindPendingTcpConnTuple(session);
         const h1 = self.tcp.hashKey(session.key, self.hash_seed);
         self.tcp.bind(session, h1);
@@ -852,6 +876,7 @@ pub const SessionTable = struct {
         tcp_ctrl.snd_wnd = 65535;
         tcp_ctrl.rcv_wnd = 65535;
         tcp_ctrl.rx_queue_id = rx_queue_id;
+        tcp_ctrl.wildcard_slot_pos = common.INVALID_IDX;
         self.wildcardSlotPush(idx);
         self.ipv4_wildcard_conn_count += 1;
         self.ipv4_wildcard_port_index.put(local_port, idx);
@@ -867,11 +892,8 @@ pub const SessionTable = struct {
         if (self.getByConnHandle(conn)) |s| {
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
+            self.removeIfWildcard(s);
             self.bindTcpV6Wildcard(s);
-            self.ipv4_wildcard_conn_count -%= 1;
-            self.wildcardSlotRemove(s.slot_index - 1);
-            self.ipv4_wildcard_port_index.remove(s.key.local_port);
-            if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
         }
         return conn;
     }
@@ -879,6 +901,7 @@ pub const SessionTable = struct {
     /// 完成已接受 TCP 连接的会话态初始化（绑定五元组、状态推进、ACK 模板准备）。
     pub fn finalizeAcceptedTcpConn(self: *SessionTable, session: *TcpSessionEntry, pending: tcp_table_mod.TcpSession.PendingAccept, now_ns: u64) void {
         session.last_rx_ns = now_ns;
+        self.removeIfWildcard(session);
         session.key.remote_port = pending.remote_port;
         const tcp_ctrl = self.getTcpCtrl(session);
         if (pending.conn_id.slot == 0 or tcp_ctrl.rcv_nxt == 0) {
@@ -1028,14 +1051,10 @@ pub const SessionTable = struct {
                         self.unbindTcpV6Exact(s);
                     }
                 } else {
+                    self.removeIfWildcard(s);
                     if (s.state == .listening or s.key.remote_port != 0) {
                         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
                         self.tcp.unbind(s, h1);
-                    } else {
-                        self.ipv4_wildcard_conn_count -%= 1;
-                        self.wildcardSlotRemove(slot);
-                        self.ipv4_wildcard_port_index.remove(s.key.local_port);
-                        if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
@@ -1067,12 +1086,7 @@ pub const SessionTable = struct {
         if (session.key.local_ip == local_ip and session.key.remote_ip == remote_ip and session.key.remote_port == remote_port) {
             return;
         }
-        if (session.key.remote_port == 0 and session.state != .listening) {
-            self.ipv4_wildcard_conn_count -%= 1;
-            self.wildcardSlotRemove(session.slot_index - 1);
-            self.ipv4_wildcard_port_index.remove(session.key.local_port);
-            if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
-        }
+        self.removeIfWildcard(session);
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;
         session.key.remote_port = remote_port;
@@ -1085,6 +1099,7 @@ pub const SessionTable = struct {
         if (slot_idx < self.tcp.hot.len) {
             const s = &self.tcp.hot[slot_idx];
             if (s.in_use) {
+                self.removeIfWildcard(s);
                 if (s.addr_family == .ipv6) {
                     if (s.state == .listening) {
                         self.unbindTcpV6Listener(s);
@@ -1097,11 +1112,6 @@ pub const SessionTable = struct {
                     if (s.state == .listening or s.key.remote_port != 0) {
                         const h1 = self.tcp.hashKey(s.key, self.hash_seed);
                         self.tcp.unbind(s, h1);
-                    } else {
-                        self.ipv4_wildcard_conn_count -%= 1;
-                        self.wildcardSlotRemove(slot_idx);
-                        self.ipv4_wildcard_port_index.remove(s.key.local_port);
-                        if (self.ipv4_wildcard_conn_count == 0) self.cached_wildcard_ipv4 = null;
                     }
                 }
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);

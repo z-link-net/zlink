@@ -195,6 +195,8 @@ pub const TcpSession = struct {
     ack_template_headroom: u16 = 0,
     /// 收到该连接包的 AF_XDP 队列 ID
     rx_queue_id: u16 = 0,
+    /// 位于 SessionTable.ipv4_wildcard_slots 中的位置下标（common.INVALID_IDX 表示未入通配表，用于 O(1) 清收）
+    wildcard_slot_pos: u32 = common.INVALID_IDX,
 
     fn getBacklogSlice(self: *const TcpSession) ?[]TablePendingAccept {
         if (self.backlog_pool_idx >= MAX_BACKLOG_POOLS_COUNT) return null;

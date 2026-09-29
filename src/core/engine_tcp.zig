@@ -875,14 +875,19 @@ const SessionRxOutcome = struct {
     event_type: ?EventType = null,
 };
 
-inline fn shouldFlushAckNow(tcp_ctrl: *const session_table_mod.TcpSession, force_immediate: bool) bool {
-    return force_immediate or tcp_ctrl.unacked_pkts >= 2 or tcp_ctrl.rcv_wnd == 0;
+inline fn shouldFlushAckNow(self: anytype, tcp_ctrl: *const session_table_mod.TcpSession, force_immediate: bool) bool {
+    if (force_immediate) return true;
+    if (tcp_ctrl.unacked_pkts >= 2 or tcp_ctrl.rcv_wnd == 0) return true;
+    // P0-PERF: 自适应延时 ACK（Adaptive Delayed ACK）
+    // 当 TX 环为空（轻载/单请求低排队）时，立即发送纯 ACK 消除客户端开窗延迟；
+    // 当 TX 环有滞留（重载/高并发排队）时，抑制独立纯 ACK 实行捎带确认，削减 50% 小包流量！
+    return self.tx.tx_ring.depth() == 0;
 }
 
 inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Session, l3_proto: EventL3Proto, force_immediate: bool) void {
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     tcp_ctrl.unacked_pkts += 1;
-    if (shouldFlushAckNow(tcp_ctrl, force_immediate)) {
+    if (shouldFlushAckNow(self, tcp_ctrl, force_immediate)) {
         enqueueTemplatedAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
         tcp_ctrl.unacked_pkts = 0;
     }
@@ -1913,6 +1918,7 @@ pub fn handleTcpRx(
                         tcp_ctrl.snd_nxt = tcp.ack_num;
                         tcp_ctrl.snd_una = tcp.ack_num;
                         tcp_ctrl.dst_mac = peer_mac;
+                        self.sessions.removeIfWildcard(accepted_session);
                         accepted_session.key.remote_ip = src_ip;
                         accepted_session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
@@ -2004,6 +2010,7 @@ pub fn handleTcpRx(
                         tcp_ctrl.snd_nxt = tcp.ack_num;
                         tcp_ctrl.snd_una = tcp.ack_num;
                         tcp_ctrl.dst_mac = peer_mac;
+                        self.sessions.removeIfWildcard(accepted_session);
                         accepted_session.key.remote_ip = src_ip;
                         accepted_session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);

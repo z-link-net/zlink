@@ -123,7 +123,7 @@ pub fn handleRtoTimeout(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*
     if (session.rtx_list) |head| {
         // 指数退避 (Exponential Backoff)
         if (session.rto == 0) {
-            session.rto = 20 * std.time.ns_per_ms;
+            session.rto = 50 * std.time.ns_per_ms;
         } else {
             session.rto = @min(session.rto * 2, 60 * std.time.ns_per_s);
         }
@@ -158,7 +158,6 @@ fn isSacked(session: *table_mod.TcpSession, seq: u32, len: u32) bool {
 pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, now_ns: u64) ?*buffer_mod.PacketBuf {
     _ = ack;
     _ = now_ns;
-    if (session.fast_retx_sent) return null;
 
     // SACK 恢复机制：如果允许 SACK 并且收到了 SACK 块
     if (session.sack_permitted and session.recv_sack_blocks_len > 0) {
@@ -175,6 +174,7 @@ pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool
         session.scoreboard.updateSackBlocks(blocks, session.snd_una, 1460);
 
         // 如果记分板依据 RFC 6675 IsLost 规则识别出了丢失空洞
+        // 记分板内部会标记该条目为 .retransmitted，因此允许连续重传多个空洞
         if (session.scoreboard.getNextRetransmit()) |hole| {
             // 在 rtx_list 快速查找对应 seq 的数据包并重传
             var curr_opt = session.rtx_list;
@@ -190,21 +190,23 @@ pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool
         }
 
         // 小窗口/微数据包场景兼容：若已有后方 SACK，重传第一个未 SACK 的报文
-        var curr_opt = session.rtx_list;
-        while (curr_opt) |curr| {
-            const payload_len = payloadLen(curr);
-            if (!isSacked(session, curr.seq, payload_len)) {
-                curr.tx_time_ns = 0;
-                session.fast_retx_sent = true;
-                pool.ref(curr);
-                return curr;
+        if (!session.fast_retx_sent) {
+            var curr_opt = session.rtx_list;
+            while (curr_opt) |curr| {
+                const payload_len = payloadLen(curr);
+                if (!isSacked(session, curr.seq, payload_len)) {
+                    curr.tx_time_ns = 0;
+                    session.fast_retx_sent = true;
+                    pool.ref(curr);
+                    return curr;
+                }
+                curr_opt = curr.next;
             }
-            curr_opt = curr.next;
         }
     }
 
-    // 传统的 3 DupACK 快速重传
-    if (session.dup_ack_cnt >= 3) {
+    // 传统的 3 DupACK 快速重传（非 SACK 路径或无 SACK block 时的标准 Fast Retransmit）
+    if (!session.fast_retx_sent and session.dup_ack_cnt >= 3) {
         if (session.rtx_list) |head| {
             head.tx_time_ns = 0;
             session.fast_retx_sent = true;

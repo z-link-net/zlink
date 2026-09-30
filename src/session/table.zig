@@ -877,6 +877,7 @@ pub const SessionTable = struct {
         tcp_ctrl.rcv_wnd = 65535;
         tcp_ctrl.rx_queue_id = rx_queue_id;
         tcp_ctrl.wildcard_slot_pos = common.INVALID_IDX;
+        tcp_ctrl.rto = 50 * std.time.ns_per_ms;
         self.wildcardSlotPush(idx);
         self.ipv4_wildcard_conn_count += 1;
         self.ipv4_wildcard_port_index.put(local_port, idx);

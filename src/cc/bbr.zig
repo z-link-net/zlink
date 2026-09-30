@@ -160,13 +160,22 @@ pub const Bbr = struct {
         switch (reason) {
             .dup_ack => {
                 // BBR 不像 Reno 那样盲目折半 cwnd，
-                // 但为了避免在持续丢包时过载，适当保护，防止 cwnd 超过 2 倍 BDP
+                // 但在 Startup 阶段若发生丢包，说明瓶颈队列已有溢出迹象，
+                // 标记 filled_pipe 并提前转入 Drain 阶段，避免持续 2.88x 激进发包加剧丢包
+                if (self.mode == .startup) {
+                    self.filled_pipe = true;
+                    self.enterDrain();
+                }
                 self.updateTargetRates();
             },
             .timeout => {
                 // RTO 超时说明网络发生严重阻断或黑洞，收敛为保底窗口
                 self.cwnd_val = @max(self.mss * BbrConstants.MIN_CWND_SEGMENTS, self.mss);
                 self.pacer.setMaxBurst(self.mss);
+                if (self.mode == .startup) {
+                    self.filled_pipe = true;
+                    self.enterDrain();
+                }
             },
         }
     }

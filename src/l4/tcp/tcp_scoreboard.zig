@@ -249,17 +249,24 @@ pub const Scoreboard = struct {
             // 统计该 unacked 节点后方的高位 SACK 数据
             var sacked_segs_after: u32 = 0;
             var sacked_bytes_after: u32 = 0;
+            var total_segs_after: u32 = 0;
 
             var j: usize = i + 1;
             while (j < self.count) : (j += 1) {
+                total_segs_after += 1;
                 if (self.entries[j].state == .sacked) {
                     sacked_segs_after += 1;
                     sacked_bytes_after +|= self.entries[j].len();
                 }
             }
 
-            // RFC 6675 规则：满足 3-DupThresh 段数或 3*MSS 字节数
-            if (sacked_segs_after >= DUP_THRESH_SEGMENTS or sacked_bytes_after >= dup_thresh_bytes) {
+            // 1. 标准 RFC 6675 规则：满足 3-DupThresh 段数或 3*MSS 字节数
+            // 2. RFC 5827 早期重传 (Early Retransmit)：当后方总段数 < 3 但后方所有已发段均已被 SACK 确认时，
+            //    判定该空洞已丢失，消除小窗口/尾包 RTO 超时等待
+            if (sacked_segs_after >= DUP_THRESH_SEGMENTS or
+                sacked_bytes_after >= dup_thresh_bytes or
+                (total_segs_after > 0 and sacked_segs_after == total_segs_after))
+            {
                 self.entries[i].state = .lost;
             }
         }

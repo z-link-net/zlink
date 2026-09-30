@@ -36,7 +36,7 @@ pub const ScoreboardEntry = struct {
 
 /// RFC 6675 SACK 记分板
 pub const Scoreboard = struct {
-    pub const MAX_ENTRIES: usize = 128;
+    pub const MAX_ENTRIES: usize = 32;
     pub const DUP_THRESH_SEGMENTS: u32 = 3;
 
     entries: [MAX_ENTRIES]ScoreboardEntry = undefined,

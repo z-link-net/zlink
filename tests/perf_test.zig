@@ -398,13 +398,16 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     try server.setTcpRecvNext(conn, 1000);
     if (server.sessions.getByConnHandle(conn)) |session| {
         session.tcp_state = .established;
-        session.fast_path_mask = 0b1111;
         session.fast_path_expected = 1000;
         const tcp_ctrl = server.sessions.getTcpCtrl(session);
         tcp_ctrl.rcv_wnd = 65535;
         tcp_ctrl.snd_una = 1;
         tcp_ctrl.snd_nxt = 1;
+        // Exercise the SACK-enabled fast path (FP_MASK_STABLE_SACK): modern OS stacks
+        // always negotiate SACK in the handshake; this is the production-representative path.
+        tcp_ctrl.sack_permitted = true;
         server.sessions.bindTcpConnTuple(session, 0xC0A80102, 0xC0A80101, 12345);
+        zlink.engine_tcp.updateFastPathMask(session, tcp_ctrl);
         zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
     }
 
@@ -589,13 +592,13 @@ test "perf: tcp rx ooo stress" {
     try server.setTcpRecvNext(conn, 1000);
     if (server.sessions.getByConnHandle(conn)) |session| {
         session.tcp_state = .established;
-        session.fast_path_mask = 0b1111;
         session.fast_path_expected = 1000;
         const tcp_ctrl = server.sessions.getTcpCtrl(session);
         tcp_ctrl.rcv_wnd = 65535;
         tcp_ctrl.snd_una = 1;
         tcp_ctrl.snd_nxt = 1;
         server.sessions.bindTcpConnTuple(session, 0xC0A80102, 0xC0A80101, 12345);
+        zlink.engine_tcp.updateFastPathMask(session, tcp_ctrl);
         zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
     }
 
@@ -680,7 +683,6 @@ test "perf: tcp rx multi-conn stress" {
         try server.setTcpRecvNext(c.*, 1000);
         if (server.sessions.getByConnHandle(c.*)) |session| {
             session.tcp_state = .established;
-            session.fast_path_mask = 0b1111;
             session.fast_path_expected = 1000;
             const tcp_ctrl = server.sessions.getTcpCtrl(session);
             tcp_ctrl.rcv_wnd = 65535;
@@ -692,6 +694,7 @@ test "perf: tcp rx multi-conn stress" {
                 0x01020304 + @as(u32, @intCast(idx)),
                 @as(u16, @intCast(10000 + idx)),
             );
+            zlink.engine_tcp.updateFastPathMask(session, tcp_ctrl);
             zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
         }
         if (idx % 1000 == 0) {

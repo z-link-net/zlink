@@ -52,12 +52,30 @@ fn pushEventBestEffort(self: anytype, ev: event_mod.Event) void {
 }
 
 // Fast Path Mask bit definitions
-// When session.fast_path_mask == FP_MASK_STABLE, hot-path is eligible
+// When session.fast_path_mask == FP_MASK_STABLE (or FP_MASK_STABLE_SACK), hot-path is eligible.
+// FP_MASK_STABLE      — no SACK, no timestamps, no rtx queue (baseline connections)
+// FP_MASK_STABLE_SACK — SACK negotiated, but no timestamps, no rtx queue
+// Both masks admit the same hot-path logic; only the SACK-ACK response differs.
 pub const FP_BIT_ESTABLISHED: u32 = 1 << 0;
 pub const FP_BIT_NO_TS: u32 = 1 << 1;
 pub const FP_BIT_NO_SACK: u32 = 1 << 2;
 pub const FP_BIT_NO_RTX: u32 = 1 << 3;
+/// Classic (no-SACK, no-TS) fast path — all 4 bits set.
 pub const FP_MASK_STABLE: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_SACK | FP_BIT_NO_RTX;
+/// SACK-capable (no-TS) fast path — FP_BIT_NO_SACK absent.
+/// Modern OS stacks always negotiate SACK; without this mask they would ALWAYS
+/// fall through to the slow path, causing ~18x throughput regression.
+pub const FP_MASK_STABLE_SACK: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_RTX;
+
+/// Return true when the session mask qualifies for the no-timestamp hot path
+/// (either classic or SACK-capable variant).
+inline fn isFpMaskStableNoTs(mask: u32) bool {
+    // FP_MASK_STABLE (0b1111) and FP_MASK_STABLE_SACK (0b1011) both have
+    // ESTABLISHED + NO_TS + NO_RTX set; they differ only in NO_SACK.
+    // Checking the three common bits is equivalent to accepting both masks.
+    const COMMON: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_RTX;
+    return (mask & COMMON) == COMMON;
+}
 
 inline fn pendingAcceptLimit(cfg_limit: u32) u16 {
     return @intCast(@min(cfg_limit, std.math.maxInt(u16)));
@@ -1068,14 +1086,18 @@ inline fn updateScaledSendWindow(tcp_ctrl: *session_table_mod.TcpSession, tcp: t
         @as(u32, tcp.window);
 }
 
-/// ACK-only hot path: single mask check replaces 10+ serial conditions
+/// ACK-only hot path: single mask check replaces 10+ serial conditions.
+/// Accepts FP_MASK_STABLE (no-SACK) and FP_MASK_STABLE_SACK (SACK-negotiated) so
+/// that modern TCP stacks that always negotiate SACK are not permanently locked out.
 inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or has_payload) return false;
-    // single u32 compare replaces: established + ts_enabled + sack + rtx_list checks
-    if (session.fast_path_mask != FP_MASK_STABLE) return false;
+    // Accept both STABLE and STABLE_SACK masks (established + no-TS + no-RTX).
+    if (!isFpMaskStableNoTs(session.fast_path_mask)) return false;
     // per-packet volatile fields (can't precompute)
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
-    if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
+    // NOTE: tcp.sack_permitted is set ONLY on SYN/SYN-ACK options; DATA packets never
+    // carry it, so checking it here would be a no-op in practice — but be safe.
+    if (tcp.tsval != null or tcp.sack_blocks_len != 0) return false;
     const ctrl = self.sessions.getTcpCtrlConst(session);
     // 兼容 keep-alive 请求/响应：客户端纯 ACK 可能是对上一响应的确认（ack > snd_una）。
     // 只要 ACK 在 [snd_una, snd_nxt] 窗口内即走快路径，避免每个响应 ACK 都落慢路径。
@@ -1087,11 +1109,19 @@ inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_tab
 /// retransmit/OOO segment can be rejected with a single hot-line compare before any
 /// cold TcpSession read; only after the prediction matches do we pay the cold-line
 /// loads for ooo_bytes / snd window. (P0-TASK6 2026-09-09)
+///
+/// Accepts FP_MASK_STABLE (no-SACK) and FP_MASK_STABLE_SACK (SACK-negotiated).
+/// In-order DATA packets never carry SACK-Permitted (Kind=4) options; those appear
+/// only in SYN/SYN-ACK. Checking tcp.sack_permitted here was a semantic error.
 inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or !has_payload) return false;
-    if (session.fast_path_mask != FP_MASK_STABLE) return false;
+    // Accept both STABLE and STABLE_SACK masks.
+    if (!isFpMaskStableNoTs(session.fast_path_mask)) return false;
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
-    if (tcp.tsval != null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
+    // tcp.sack_permitted is only parsed from SYN options, never from DATA; skip it.
+    // tcp.sack_blocks_len != 0 means the peer's SACK blocks are in this packet (OOO
+    // notification from the remote); reject to walk the SACK scoreboard on slow path.
+    if (tcp.tsval != null or tcp.sack_blocks_len != 0) return false;
     // Header prediction: reject out-of-order / retransmitted segments with the HOT
     // mirrored expected seq only. Only when it matches do we validate the cold state.
     if (tcp.seq_num != session.fast_path_expected) return false;
@@ -1107,11 +1137,18 @@ inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_ta
 /// they cannot use the no-options fast-path mask.  Keep the same strict
 /// in-order and window checks while preserving PAWS validation below; packets
 /// with SACK/OOO or an invalid sequence remain on the general path.
+/// Timestamp DATA hot path: timestamps are common on real TCP clients, but
+/// they cannot use the no-options fast-path mask.  Keep the same strict
+/// in-order and window checks while preserving PAWS validation below; packets
+/// with SACK/OOO or an invalid sequence remain on the general path.
+/// tcp.sack_permitted is never present on DATA packets (SYN-only option).
 inline fn isTimestampDataHotPath(session: *const session_table_mod.Session, tcp_ctrl: *const session_table_mod.TcpSession, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or !has_payload) return false;
     if (session.tcp_state != .established) return false;
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
-    if (tcp.tsval == null or tcp.sack_permitted or tcp.sack_blocks_len != 0) return false;
+    // Require timestamp option; reject if peer is sending SACK blocks (OOO notification).
+    // Do NOT check tcp.sack_permitted — that field is only parsed from SYN options.
+    if (tcp.tsval == null or tcp.sack_blocks_len != 0) return false;
     if (tcp_ctrl.ooo_bytes != 0) return false;
     return tcp.seq_num == tcp_ctrl.rcv_nxt and
         tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);

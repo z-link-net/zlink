@@ -1711,7 +1711,8 @@ pub const Engine = struct {
             var peer_mac: types.MacAddr = undefined;
             @memcpy(&peer_mac, data[6..12]);
 
-            const options = parseTcpOptions(data, tcp_off, tcp_hlen);
+            _ = seed;
+            const options = if (tcp_hlen > 20) parseTcpOptions(data, tcp_off, tcp_hlen) else ParsedTcpOptions{};
             return .{
                 .src_ip = src_ip,
                 .dst_ip = dst_ip,
@@ -1725,13 +1726,7 @@ pub const Engine = struct {
                     .flags = tcp_flags,
                     .hlen = tcp_hlen,
                     .payload_len = if (ip_total_len > ip_hlen + tcp_hlen) ip_total_len - @as(u16, @intCast(ip_hlen + tcp_hlen)) else 0,
-                    .flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
-                        .proto = .tcp,
-                        .local_ip = dst_ip,
-                        .local_port = std.mem.readInt(u16, data[tcp_off + 2 .. tcp_off + 4], .big),
-                        .remote_ip = src_ip,
-                        .remote_port = std.mem.readInt(u16, data[tcp_off .. tcp_off + 2], .big),
-                    }, seed),
+                    .flow_hash = 0,
                     .sack_permitted = options.sack_permitted,
                     .sack_blocks = options.sack_blocks,
                     .sack_blocks_len = options.sack_blocks_len,

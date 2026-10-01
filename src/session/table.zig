@@ -466,9 +466,11 @@ pub const SessionTable = struct {
     pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (opt_hash) |h| {
-            if (self.tcp.findByHash(key, h)) |s| {
-                self.recordLookupHit();
-                return s;
+            if (h != 0) {
+                if (self.tcp.findByHash(key, h)) |s| {
+                    self.recordLookupHit();
+                    return s;
+                }
             }
         }
         if (self.tcp.find(key, self.hash_seed)) |s| {

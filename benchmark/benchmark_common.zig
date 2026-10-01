@@ -342,6 +342,7 @@ fn runUdpRxV4BenchmarkWithEngine(rx_engine: *engine_mod.Engine) !void {
         for (0..batch_size) |k| {
             const buf = try rx_engine.pool.alloc(0, @intCast(frame.len));
             @memcpy(buf.buf_addr[0..frame.len], &frame);
+            buf.data_off = 0;
             buf.data_len = @intCast(frame.len);
             batch[k] = buf;
         }

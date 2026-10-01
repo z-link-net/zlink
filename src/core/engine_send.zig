@@ -22,6 +22,7 @@ const tcp_mod = @import("../l4/tcp/tcp.zig");
 const udp_mod = @import("../l4/udp/udp.zig");
 const session_table_mod = @import("../session/table.zig");
 const helpers = @import("engine_helpers.zig");
+const traits_mod = @import("traits.zig");
 
 pub const TxFrameMeta = event_mod.TxFrameMeta;
 pub const EventL3Proto = event_mod.EventL3Proto;
@@ -160,6 +161,21 @@ pub fn canSendTcp(
     const chunk_size = @min(data_len, session.tcp_ctrl.snd_wnd);
     if (chunk_size == 0) return false;
     if (chunk_size > cc_cwnd) return false;
+    return true;
+}
+
+/// 检查 TCP 发送窗口及 Pacer 是否允许发送
+pub fn canSendTcpPaced(
+    session: *const session_table_mod.Session,
+    data_len: usize,
+    cc: traits_mod.CongestionControl,
+    now_ns: u64,
+) bool {
+    if (data_len == 0) return false;
+    const chunk_size = @min(data_len, session.tcp_ctrl.snd_wnd);
+    if (chunk_size == 0) return false;
+    if (chunk_size > cc.cwnd(cc.ctx)) return false;
+    if (!cc.canSend(now_ns)) return false;
     return true;
 }
 

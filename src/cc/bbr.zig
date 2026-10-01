@@ -93,7 +93,23 @@ pub const Bbr = struct {
             .on_loss = ccOnLoss,
             .on_loss_ex = ccOnLossEx,
             .cwnd = ccCwnd,
+            .can_send = ccCanSend,
+            .on_packet_sent = ccOnPacketSent,
         };
+    }
+
+    /// 检查 Pacer 发包节奏器是否允许发送
+    fn ccCanSend(ctx: *anyopaque, now_ns: u64) bool {
+        const self: *Bbr = @ptrCast(@alignCast(ctx));
+        const t = if (now_ns > 0) now_ns else self.now_ns;
+        return self.pacer.canSend(t);
+    }
+
+    /// 发送完成通知 Pacer 扣除令牌桶额度
+    fn ccOnPacketSent(ctx: *anyopaque, pkt_len: u32, now_ns: u64) void {
+        const self: *Bbr = @ptrCast(@alignCast(ctx));
+        const t = if (now_ns > 0) now_ns else self.now_ns;
+        self.pacer.onPacketSent(pkt_len, t);
     }
 
     /// 重新初始化拥塞控制状态
@@ -117,13 +133,19 @@ pub const Bbr = struct {
     }
 
     /// 收到 ACK 时推进 BBR 状态机
-    fn ccOnAck(ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
+    fn ccOnAck(ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32, now_ns: u64) void {
         const self: *Bbr = @ptrCast(@alignCast(ctx));
         if (bytes_acked == 0 and rtt_ns == 0) return;
 
+        // 优先使用平台真实单调时间戳；若外部未提供（如旧接口或离线单测），回退到累加推算
+        if (now_ns > 0) {
+            self.now_ns = now_ns;
+        } else if (rtt_ns > 0) {
+            self.now_ns +|= rtt_ns;
+        }
+
         // 更新时间估算
         if (rtt_ns > 0) {
-            self.now_ns +|= rtt_ns;
             self.min_rtt_filter.update(rtt_ns, self.now_ns);
 
             // 采样传输速率

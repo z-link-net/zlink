@@ -78,6 +78,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/perf_test.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     perf_test_root.addImport("zlink", zlink_mod);
 
@@ -110,6 +111,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/perf_test.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     perf_release_root.addImport("zlink", zlink_mod);
     const perf_release_tests = b.addTest(.{

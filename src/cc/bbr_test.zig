@@ -157,7 +157,7 @@ test "BBR: state machine transitions and trait integration" {
     var i: usize = 0;
     while (i < 300) : (i += 1) {
         now_ns += 1 * std.time.ns_per_ms;
-        cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+        cc.on_ack(cc.ctx, rtt_10ms, packet_size, now_ns);
     }
 
     // 管道已满，应当已经退出 Startup 进入 Drain 甚至 ProbeBW
@@ -167,7 +167,7 @@ test "BBR: state machine transitions and trait integration" {
     // 继续注入 ACK，确保平稳进入 ProbeBW
     while (bbr.mode == .drain) {
         now_ns += 1 * std.time.ns_per_ms;
-        cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+        cc.on_ack(cc.ctx, rtt_10ms, packet_size, now_ns);
     }
     try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
 
@@ -175,10 +175,15 @@ test "BBR: state machine transitions and trait integration" {
     const cwnd_in_probe_bw = cc.cwnd(cc.ctx);
     try testing.expect(cwnd_in_probe_bw >= mss * BbrConstants.MIN_CWND_SEGMENTS);
 
+    // 验证 Pacer 接口接入有效
+    try testing.expect(cc.can_send != null);
+    try testing.expect(cc.on_packet_sent != null);
+    try testing.expect(cc.can_send.?(cc.ctx, now_ns));
+    cc.on_packet_sent.?(cc.ctx, packet_size, now_ns);
+
     // 模拟 10 秒内无更小的 RTT 刷新，触发 ProbeRTT
     now_ns += BbrConstants.PROBE_RTT_INTERVAL_NS + 10;
-    bbr.now_ns = now_ns;
-    cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+    cc.on_ack(cc.ctx, rtt_10ms, packet_size, now_ns);
 
     try testing.expectEqual(BbrMode.probe_rtt, bbr.mode);
     // ProbeRTT 阶段 CWND 必须被压降至 4 MSS
@@ -186,8 +191,7 @@ test "BBR: state machine transitions and trait integration" {
 
     // 持续满 200ms 后退出 ProbeRTT 恢复到 ProbeBW
     now_ns += BbrConstants.PROBE_RTT_DURATION_NS + 100;
-    bbr.now_ns = now_ns;
-    cc.on_ack(cc.ctx, rtt_10ms, packet_size);
+    cc.on_ack(cc.ctx, rtt_10ms, packet_size, now_ns);
 
     try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
 

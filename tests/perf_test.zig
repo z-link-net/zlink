@@ -800,18 +800,23 @@ test "perf: udp rx throughput" {
 
 // 性能测试：UDP RX 多连接压力（10,000 个 UPD 会话，120,000 个报文）
 test "perf: udp rx multi-conn stress" {
-    var server = try zlink.Engine.init(std.testing.allocator, zlink.defaultConfig());
+    var cfg = zlink.defaultConfig();
+    cfg.tables.max_udp_sessions = 20000;
+    cfg.tables.max_events = 65536;
+    var server = try zlink.Engine.init(std.heap.page_allocator, cfg);
     defer server.deinit();
 
     const conn_count = 10000;
     const total_iterations = 120000;
-    var conns: [conn_count]zlink.ConnHandle = undefined;
+    const conns = try std.heap.page_allocator.alloc(zlink.ConnHandle, conn_count);
+    defer std.heap.page_allocator.free(conns);
 
     for (0..conn_count) |i| {
         conns[i] = try server.openUdp(@intCast(10000 + i));
     }
 
-    var templates: [conn_count][128]u8 = undefined;
+    const templates = try std.heap.page_allocator.alloc([128]u8, conn_count);
+    defer std.heap.page_allocator.free(templates);
     var frame_len: usize = 0;
     for (0..conn_count) |i| {
         var raw: [128]u8 = [_]u8{0} ** 128;

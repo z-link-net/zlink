@@ -167,6 +167,42 @@ fn parseOptions(view: *TcpView) void {
     }
 }
 
+/// 构造 RFC 2018 SACK 选项（至多 4 个块）
+/// Build RFC 2018 SACK option
+pub fn buildSackOption(blocks: []const SackBlock, out: []u8) usize {
+    if (blocks.len == 0) return 0;
+    const num_blocks: usize = @min(blocks.len, 4);
+    const opt_len = 2 + num_blocks * 8;
+    if (out.len < opt_len) return 0;
+    out[0] = OPT_SACK;
+    out[1] = @intCast(opt_len);
+    for (blocks[0..num_blocks], 0..) |block, idx| {
+        const off = 2 + idx * 8;
+        std.mem.writeInt(u32, out[off..][0..4], block.left, .big);
+        std.mem.writeInt(u32, out[off + 4 ..][0..4], block.right, .big);
+    }
+    return opt_len;
+}
+
+/// 构造 4 字节对齐的 RFC 2018 SACK 选项（前置 2 个 NOP 保证 4 字节边界）
+/// 1 块 = 12B (2 NOP + 10B SACK), 2 块 = 20B (2 NOP + 18B SACK), 3 块 = 28B, 4 块 = 36B
+pub fn buildSackOptionAligned(blocks: []const SackBlock, out: []u8) usize {
+    if (blocks.len == 0) return 0;
+    const num_blocks: usize = @min(blocks.len, 4);
+    const opt_len = 2 + 2 + num_blocks * 8; // 2 NOPs + Kind + Len + 8*N
+    if (out.len < opt_len) return 0;
+    out[0] = OPT_NOP;
+    out[1] = OPT_NOP;
+    out[2] = OPT_SACK;
+    out[3] = @intCast(2 + num_blocks * 8);
+    for (blocks[0..num_blocks], 0..) |block, idx| {
+        const off = 4 + idx * 8;
+        std.mem.writeInt(u32, out[off..][0..4], block.left, .big);
+        std.mem.writeInt(u32, out[off + 4 ..][0..4], block.right, .big);
+    }
+    return opt_len;
+}
+
 /// 获取数据偏移(字节)，输入字段为网络字节序
 /// Get data offset in bytes from a wire-order data_offset_flags value
 pub fn dataOffsetBytesWire(data_offset_flags_wire: u16) u8 {
@@ -272,6 +308,29 @@ pub fn write(buf: *mem.Buffer, hdr: TcpHdr) core.Error!void {
     // options 区域(bytes 20..offset_bytes) 由 prepend 零初始化
 }
 
+/// 写入带选项的 TCP 头
+/// Write TCP header with options to buffer
+pub fn writeWithOptions(buf: *mem.Buffer, hdr: TcpHdr, options: []const u8) core.Error!void {
+    const offset_bytes = dataOffsetBytesNative(hdr.data_offset_flags);
+    if (offset_bytes < TCP_HDR_MIN_SIZE or 20 + options.len > offset_bytes) return core.Error.Invalid;
+    const hdr_space = try mem.prepend(buf, offset_bytes);
+
+    std.mem.writeInt(u16, hdr_space[0..2], hdr.src_port, .big);
+    std.mem.writeInt(u16, hdr_space[2..4], hdr.dst_port, .big);
+    std.mem.writeInt(u32, hdr_space[4..8], hdr.seq_num, .big);
+    std.mem.writeInt(u32, hdr_space[8..12], hdr.ack_num, .big);
+    std.mem.writeInt(u16, hdr_space[12..14], hdr.data_offset_flags, .big);
+    std.mem.writeInt(u16, hdr_space[14..16], hdr.window, .big);
+    std.mem.writeInt(u16, hdr_space[16..18], hdr.checksum, .big);
+    std.mem.writeInt(u16, hdr_space[18..20], hdr.urgent_ptr, .big);
+    if (options.len > 0) {
+        @memcpy(hdr_space[20 .. 20 + options.len], options);
+    }
+    if (20 + options.len < offset_bytes) {
+        @memset(hdr_space[20 + options.len .. offset_bytes], 0);
+    }
+}
+
 /// 构建TCP头数据偏移和标志字段
 /// Build TCP header data offset and flags field
 pub fn buildOffsetFlags(data_offset_words: u8, tcp_flags: u8) u16 {
@@ -351,4 +410,59 @@ test "tcp parse and write" {
     try testing.expectEqual(@as(u32, 1000), view.seq_num);
     try testing.expectEqual(@as(u32, 2000), view.ack_num);
     try testing.expectEqual(TCP_FLAG_ACK, view.flags);
+}
+
+test "SACK option build and parse round-trip" {
+    const testing = std.testing;
+
+    const blocks = [_]SackBlock{
+        .{ .left = 1000, .right = 2000 },
+        .{ .left = 3000, .right = 4000 },
+    };
+
+    var opt_buf: [32]u8 = undefined;
+    const len = buildSackOptionAligned(&blocks, &opt_buf);
+    try testing.expectEqual(@as(usize, 20), len); // 2 NOP + 2 (kind+len) + 16 (2 blocks) = 20
+    try testing.expectEqual(@as(u8, OPT_NOP), opt_buf[0]);
+    try testing.expectEqual(@as(u8, OPT_NOP), opt_buf[1]);
+    try testing.expectEqual(@as(u8, OPT_SACK), opt_buf[2]);
+    try testing.expectEqual(@as(u8, 18), opt_buf[3]); // SACK opt len = 2 + 16 = 18
+
+    // 测试 writeWithOptions 与 parse
+    var data: [128]u8 = undefined;
+    var buf = mem.Buffer{
+        .buf_addr = &data,
+        .data_off = 64,
+        .data_len = 0,
+        .buf_len = 128,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+        .tx_time_ns = 0,
+    };
+
+    const offset_flags = buildOffsetFlags(10, TCP_FLAG_ACK);
+    const hdr = TcpHdr{
+        .src_port = 80,
+        .dst_port = 12345,
+        .seq_num = 5000,
+        .ack_num = 1000,
+        .data_offset_flags = offset_flags,
+        .window = 65535,
+        .checksum = 0,
+        .urgent_ptr = 0,
+    };
+    try writeWithOptions(&buf, hdr, opt_buf[0..len]);
+
+    const view = try parse(&buf);
+    try testing.expectEqual(@as(u8, 2), view.sack_blocks_len);
+    try testing.expectEqual(@as(u32, 1000), view.sack_blocks[0].left);
+    try testing.expectEqual(@as(u32, 2000), view.sack_blocks[0].right);
+    try testing.expectEqual(@as(u32, 3000), view.sack_blocks[1].left);
+    try testing.expectEqual(@as(u32, 4000), view.sack_blocks[1].right);
 }

@@ -161,6 +161,8 @@ pub const OooMode = enum {
 pub const TcpConfig = struct {
     /// 初始拥塞窗口大小 (MSS倍数)
     init_cwnd_segments: u32 = 10,
+    /// 默认 TCP 最大报文段大小 (MSS)
+    default_mss: u16 = 1460,
     /// 接收窗口缩放因子 (Window Scaling)
     rcv_wscale: u8 = 7,
     /// 是否开启 SACK 支持

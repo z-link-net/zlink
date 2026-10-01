@@ -13,6 +13,9 @@ const common = @import("common.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const scoreboard_mod = @import("../l4/tcp/tcp_scoreboard.zig");
+const bbr_mod = @import("../cc/bbr.zig");
+const newreno_mod = @import("../l4/tcp/cc_newreno.zig");
+const traits_mod = @import("../core/traits.zig");
 
 /// TCP 会话热数据（每次数据包处理都需要访问）
 pub const TcpSessionEntry = struct {
@@ -123,6 +126,12 @@ pub const TcpSession = struct {
     recv_sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     /// SACK 块数量
     recv_sack_blocks_len: u8 = 0,
+    /// 会话专属拥塞控制算法类型（支持 per-connection 独立 CC 状态）
+    cc_algo: traits_mod.AlgorithmId = .noop,
+    /// BBR 算法实例（per-connection）
+    bbr: bbr_mod.Bbr = undefined,
+    /// NewReno 算法实例（per-connection）
+    newreno: newreno_mod.NewReno = undefined,
     /// RFC 6675 SACK 记分板
     scoreboard: scoreboard_mod.Scoreboard = scoreboard_mod.Scoreboard.init(),
     /// 重传链表头
@@ -225,8 +234,32 @@ pub const TcpSession = struct {
         return listener_backlogs[self.backlog_pool_idx];
     }
 
+    /// 初始化连接级专属拥塞控制算法实例
+    pub fn initCc(self: *TcpSession, algo: traits_mod.AlgorithmId, mss: u32, now_ns: u64) void {
+        self.cc_algo = algo;
+        switch (algo) {
+            .bbr => {
+                self.bbr = bbr_mod.Bbr.init(mss, now_ns);
+            },
+            .newreno => {
+                self.newreno = newreno_mod.NewReno.init(mss);
+            },
+            .noop, .custom => {},
+        }
+    }
+
+    /// 获取连接专属拥塞控制接口（若为 .noop 或未初始化，回退到 fallback 默认实例）
+    pub fn getCc(self: *TcpSession, fallback: traits_mod.CongestionControl) traits_mod.CongestionControl {
+        return switch (self.cc_algo) {
+            .bbr => self.bbr.interface(),
+            .newreno => self.newreno.interface(),
+            .noop, .custom => fallback,
+        };
+    }
+
     /// 仅清零复用旧槽位时必须重置的指针与标志字段，避免全量 memset。
     pub fn reset(self: *TcpSession) void {
+        self.cc_algo = .noop;
         self.rtx_list = null;
         self.rtx_tail = null;
         self.rtx_timer_id = 0;

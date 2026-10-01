@@ -415,10 +415,11 @@ pub fn processTcpAck(
         tcp_rtx.updateRto(tcp_ctrl, rtt_ns);
     }
 
+    const conn_cc = tcp_ctrl.getCc(cc);
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
-        notifyLoss(cc, .dup_ack);
-        if (cc.algo == .newreno) {
-            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
+        notifyLoss(conn_cc, .dup_ack);
+        if (conn_cc.algo == .newreno) {
+            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
             newreno.recover_seq = tcp_ctrl.snd_nxt;
         }
 
@@ -435,15 +436,15 @@ pub fn processTcpAck(
         }
     }
     if (tcp.ack_num > prev_snd_una) {
-        if (cc.algo == .newreno) {
-            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(cc.ctx)));
+        if (conn_cc.algo == .newreno) {
+            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
             if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
                 newreno.in_recovery = false;
                 newreno.recover_seq = 0;
                 newreno.cwnd = newreno.ssthresh;
             }
         }
-        cc.on_ack(cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una);
+        conn_cc.on_ack(conn_cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una, now_ns);
         // 单飞重传定时器：向 snd_una 推进的 ACK 只需把唯一 RTO 定时器移到新
         // deadline。旧实现每个 ACK 挂一个 → timer heap 堆积。取消旧 id 再挂新 id
         // 会与自然到期（pollBatch 已消费、handleRawTimerEvent 已清 rtx_timer_id）
@@ -455,7 +456,7 @@ pub fn processTcpAck(
             tcp_ctrl.rtx_timer_id = timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch 0;
         }
     } else if (tcp.ack_num == prev_snd_una and tcp_ctrl.rtx_list != null) {
-        cc.on_ack(cc.ctx, 0, 0);
+        conn_cc.on_ack(conn_cc.ctx, 0, 0, now_ns);
     }
 
     return rtt_ns;
@@ -525,6 +526,74 @@ pub fn buildTcpControlPacket(
         pool.free(ctrl);
         return null;
     };
+
+    return ctrl;
+}
+
+/// 构造带 TCP 选项的控制包
+pub fn buildTcpControlPacketWithOptions(
+    pool: *pool_mod.Pool,
+    cfg: @import("config.zig").Config,
+    l3_proto: EventL3Proto,
+    src_port: types.Port,
+    dst_port: types.Port,
+    src_ip: u32,
+    dst_ip: u32,
+    peer_mac: types.MacAddr,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    packet_headroom: u16,
+    options: []const u8,
+) ?*buffer_mod.PacketBuf {
+    var ctrl = pool.alloc(pool.owner_core, 0) catch return null;
+    ctrl.data_off = packet_headroom;
+    ctrl.data_len = 0;
+
+    const opt_len_padded = (options.len + 3) & ~@as(usize, 3);
+    const tcp_hdr_len: u8 = @intCast(tcp_mod.TCP_HDR_MIN_SIZE + opt_len_padded);
+    const data_offset_words: u8 = tcp_hdr_len / 4;
+
+    tcp_mod.writeWithOptions(ctrl, .{
+        .src_port = src_port,
+        .dst_port = dst_port,
+        .seq_num = seq_num,
+        .ack_num = ack_num,
+        .data_offset_flags = tcp_mod.buildOffsetFlags(data_offset_words, flags),
+        .window = cfg.tcp.default_ctrl_window,
+        .checksum = 0,
+        .urgent_ptr = 0,
+    }, options) catch {
+        pool.free(ctrl);
+        return null;
+    };
+
+    switch (l3_proto) {
+        .ipv4 => {
+            ipv4_mod.write(ctrl, ipv4_mod.buildHeader(src_ip, dst_ip, @intFromEnum(types.Proto.tcp), tcp_hdr_len)) catch {
+                pool.free(ctrl);
+                return null;
+            };
+        },
+        .ipv6, .arp => {
+            pool.free(ctrl);
+            return null;
+        },
+    }
+
+    ethernet.buildFrame(ctrl, peer_mac, cfg.iface.mac, ethernet.ETHER_TYPE_IPV4) catch {
+        pool.free(ctrl);
+        return null;
+    };
+
+    if (!cfg.offload.tx_tcp_checksum and l3_proto == .ipv4) {
+        const frame = ctrl.buf_addr[ctrl.data_off .. ctrl.data_off + ctrl.data_len];
+        const tcp_off = 14 + 20;
+        std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
+        const raw_csum = ~tcp_mod.checksumIpv4(src_ip, dst_ip, tcp_hdr_len, frame[tcp_off .. tcp_off + tcp_hdr_len]);
+        const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
+        std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], tcp_checksum, .big);
+    }
 
     return ctrl;
 }
@@ -633,6 +702,49 @@ pub fn enqueueTemplatedAck(
         ack_num -% 1,
         tcp_mod.TCP_FLAG_ACK,
     );
+}
+
+/// 构造并发送携带 RFC 2018 SACK 选项的 ACK
+pub fn enqueueSackAck(
+    self: anytype,
+    session: *session_table_mod.Session,
+    l3_proto: EventL3Proto,
+    seq_num: u32,
+    ack_num: u32,
+) void {
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    var blocks: [4]tcp_mod.SackBlock = undefined;
+    const num_blocks = tcp_ooo.collectSackBlocks(tcp_ctrl, &blocks);
+    if (num_blocks == 0) {
+        enqueueTemplatedAck(self, session, l3_proto, seq_num, ack_num);
+        return;
+    }
+
+    var opt_buf: [40]u8 = undefined;
+    const opt_len = tcp_mod.buildSackOptionAligned(blocks[0..num_blocks], &opt_buf);
+
+    if (buildTcpControlPacketWithOptions(
+        self.getPool(),
+        self.cfg,
+        l3_proto,
+        session.key.local_port,
+        session.key.remote_port,
+        session.key.local_ip,
+        session.key.remote_ip,
+        tcp_ctrl.dst_mac,
+        seq_num,
+        ack_num,
+        tcp_mod.TCP_FLAG_ACK,
+        helpers.packetHeadroom(self.cfg),
+        opt_buf[0..opt_len],
+    )) |ctrl| {
+        if (!self.tx.tx_ring.push(ctrl)) {
+            self.pool.free(ctrl);
+            self.stats.tx_dropped_queue_full += 1;
+        } else {
+            self.stats.tx_frames += 1;
+        }
+    }
 }
 
 /// 更新 TCP PAWS 时间戳
@@ -927,7 +1039,11 @@ inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Sessio
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     tcp_ctrl.unacked_pkts += 1;
     if (shouldFlushAckNow(self, tcp_ctrl, force_immediate)) {
-        enqueueTemplatedAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
+        if (tcp_ctrl.sack_permitted and (tcp_ctrl.ooo_list != null or tcp_ctrl.ooo_bytes > 0)) {
+            enqueueSackAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
+        } else {
+            enqueueTemplatedAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
+        }
         tcp_ctrl.unacked_pkts = 0;
     }
 }
@@ -1262,6 +1378,7 @@ fn processMatchedSession(
             }
             if (transition.notify_established) {
                 outcome.event_type = .connected;
+                self.sessions.getTcpCtrl(session).initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
             }
             // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
             updateFastPathMask(session, self.sessions.getTcpCtrl(session));
@@ -1282,6 +1399,7 @@ fn processMatchedSession(
         }
         if (transition.notify_established) {
             self.sessions.promotePendingTcpConnTuple(session);
+            self.sessions.getTcpCtrl(session).initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
         }
         if (!has_payload and transition.notify_established) outcome.event_type = .connected;
         // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
@@ -1972,6 +2090,7 @@ pub fn handleTcpRx(
 
                         accepted_session.state = .established;
                         accepted_session.tcp_state = .established;
+                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
                         buildAckTemplate(self, accepted_session, l3_proto);
@@ -2071,6 +2190,7 @@ pub fn handleTcpRx(
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
                         accepted_session.state = .established;
                         accepted_session.tcp_state = .established;
+                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
                         buildAckTemplate(self, accepted_session, l3_proto);

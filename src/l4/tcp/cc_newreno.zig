@@ -67,8 +67,9 @@ pub const NewReno = struct {
     /// 慢启动阶段：每个 ACK 增加 min(bytes_acked, MSS)
     /// 拥塞避免阶段：每个 RTT 增加约 MSS^2 / cwnd
     /// 快速恢复阶段：每个 DupACK 增加 MSS，每个部分 ACK 递减 cwnd
-    fn ccOnAck(ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
+    fn ccOnAck(ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32, now_ns: u64) void {
         _ = rtt_ns;
+        _ = now_ns;
         const self: *NewReno = @ptrCast(@alignCast(ctx));
         if (bytes_acked == 0) {
             if (self.in_recovery) {
@@ -139,7 +140,7 @@ test "NewReno slow start and congestion avoidance" {
     iface.init(iface.ctx);
     try testing.expectEqual(@as(u32, 14600), iface.cwnd(iface.ctx));
 
-    iface.on_ack(iface.ctx, 0, 1460);
+    iface.on_ack(iface.ctx, 0, 1460, 0);
     try testing.expectEqual(@as(u32, 16060), iface.cwnd(iface.ctx));
 
     iface.on_loss(iface.ctx);
@@ -147,7 +148,7 @@ test "NewReno slow start and congestion avoidance" {
     try testing.expectEqual(@as(u32, 12410), iface.cwnd(iface.ctx));
 
     cc.recover_seq = 1460;
-    iface.on_ack(iface.ctx, 0, 1460);
+    iface.on_ack(iface.ctx, 0, 1460, 0);
     try testing.expectEqual(true, cc.in_recovery);
     try testing.expectEqual(@as(u32, 12410), iface.cwnd(iface.ctx));
 }

@@ -36,8 +36,8 @@ pub const CongestionControl = struct {
     /// 初始化/连接建立时调用，注入 cwnd 等初始状态
     init: *const fn (ctx: *anyopaque) void,
 
-    /// ZLink 通知外部：收到确认 (bytes_acked 为新确认的字节数)
-    on_ack: *const fn (ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32) void,
+    /// ZLink 通知外部：收到确认 (bytes_acked 为新确认的字节数，now_ns 为平台真实单调时间)
+    on_ack: *const fn (ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32, now_ns: u64) void,
 
     /// ZLink 通知外部：发生丢包 (超时或 DupACK)
     on_loss: *const fn (ctx: *anyopaque) void,
@@ -46,6 +46,20 @@ pub const CongestionControl = struct {
 
     /// ZLink 查询外部：当前允许的发送窗口大小
     cwnd: *const fn (ctx: *anyopaque) u32,
+
+    /// 可选扩展：检查当前发包节奏器是否允许发送（Pacer 速率控制）
+    can_send: ?*const fn (ctx: *anyopaque, now_ns: u64) bool = null,
+    /// 可选扩展：通知发包节奏器已发送一个报文，用于更新令牌桶
+    on_packet_sent: ?*const fn (ctx: *anyopaque, pkt_len: u32, now_ns: u64) void = null,
+
+    pub inline fn canSend(self: CongestionControl, now_ns: u64) bool {
+        if (self.can_send) |f| return f(self.ctx, now_ns);
+        return true;
+    }
+
+    pub inline fn onPacketSent(self: CongestionControl, pkt_len: u32, now_ns: u64) void {
+        if (self.on_packet_sent) |f| f(self.ctx, pkt_len, now_ns);
+    }
 };
 
 /// 空操作（noop）上下文，用于默认拥塞控制实现的占位
@@ -57,10 +71,11 @@ fn noopInit(ctx: *anyopaque) void {
 }
 
 /// 空 ACK 处理：不执行任何操作，忽略确认通知
-fn noopOnAck(ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
+fn noopOnAck(ctx: *anyopaque, rtt_ns: u64, bytes_acked: u32, now_ns: u64) void {
     _ = ctx;
     _ = rtt_ns;
     _ = bytes_acked;
+    _ = now_ns;
 }
 
 /// 空丢包处理：不执行任何操作，忽略丢包通知

@@ -185,7 +185,8 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                     }
                     if (tcp_rtx.handleRtoTimeout(tcp_ctrl, self.getPool())) |rtx_pkt| {
                         // 发生超时丢包，通知拥塞控制
-                        notifyLoss(self.cc, .timeout);
+                        const conn_cc = tcp_ctrl.getCc(self.cc);
+                        notifyLoss(conn_cc, .timeout);
                         if (!self.tx.tx_ring.push(rtx_pkt)) {
                             self.getPool().free(rtx_pkt);
                             self.stats.tx_dropped_queue_full += 1;
@@ -319,8 +320,10 @@ pub fn queuePendingAcceptAndNotify(self: anytype, listener: ListenerHandle, pend
 
 fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.TcpSession.PendingAccept, family: session_types.AddressFamily) void {
     self.sessions.finalizeAcceptedTcpConn(accepted, pending, self.last_now_ns);
+    const tcp_ctrl = self.sessions.getTcpCtrl(accepted);
+    tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
     if (family == .ipv4) {
-        tcp_impl.updateFastPathMask(accepted, self.sessions.getTcpCtrl(accepted));
+        tcp_impl.updateFastPathMask(accepted, tcp_ctrl);
         tcp_impl.buildAckTemplate(self, accepted, .ipv4);
     }
 }
@@ -584,12 +587,17 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         var chunk_size = @min(data.len, tcp_ctrl.snd_wnd);
 
         const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
-        const cwnd_val = self.cc.cwnd(self.cc.ctx);
+        const conn_cc = tcp_ctrl.getCc(self.cc);
+        const cwnd_val = conn_cc.cwnd(conn_cc.ctx);
         const allowed = if (cwnd_val > inflight) cwnd_val - inflight else 0;
 
         chunk_size = @min(chunk_size, allowed);
 
         if (chunk_size == 0) {
+            self.stats.stage_send_wouldblock += 1;
+            return types.Error.WouldBlock;
+        }
+        if (!conn_cc.canSend(self.last_now_ns)) {
             self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
         }
@@ -638,6 +646,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
             }
             self.stats.tcp_tso_sends += 1;
             self.stats.tcp_tso_segments += @intCast((chunk_size + seg_cap - 1) / seg_cap);
+            conn_cc.onPacketSent(@intCast(chunk_size), self.last_now_ns);
             return chunk_size;
         }
 
@@ -682,6 +691,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
                 });
             }
         }
+        conn_cc.onPacketSent(@intCast(chunk_size), self.last_now_ns);
         return chunk_size;
     } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
         const payload_len: u16 = @intCast(data.len);
@@ -731,10 +741,15 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
         const tcp_ctrl = self.sessions.getTcpCtrl(session);
         var chunk_size = @min(payload.len, tcp_ctrl.snd_wnd);
         const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
-        const cwnd_val = self.cc.cwnd(self.cc.ctx);
+        const conn_cc = tcp_ctrl.getCc(self.cc);
+        const cwnd_val = conn_cc.cwnd(conn_cc.ctx);
         const allowed = if (cwnd_val > inflight) cwnd_val - inflight else 0;
         chunk_size = @min(chunk_size, allowed);
         if (chunk_size == 0) {
+            self.stats.stage_send_wouldblock += 1;
+            return types.Error.WouldBlock;
+        }
+        if (!conn_cc.canSend(self.last_now_ns)) {
             self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
         }
@@ -803,6 +818,7 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
             .l4_proto = meta.l4_proto,
             .writable_bytes = payload_len,
         });
+        conn_cc.onPacketSent(@intCast(chunk_size), self.last_now_ns);
         return frame_len;
     } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
         const payload_len: u16 = @intCast(payload.len);

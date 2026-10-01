@@ -1239,10 +1239,11 @@ test "engine send enforces injected cwnd limit on tcp payload" {
             }
         }.f,
         .on_ack = struct {
-            fn f(p: *anyopaque, rtt_ns: u64, bytes_acked: u32) void {
+            fn f(p: *anyopaque, rtt_ns: u64, bytes_acked: u32, now_ns: u64) void {
                 _ = p;
                 _ = rtt_ns;
                 _ = bytes_acked;
+                _ = now_ns;
             }
         }.f,
         .on_loss = struct {

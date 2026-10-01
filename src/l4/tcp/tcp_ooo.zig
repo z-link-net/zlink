@@ -290,3 +290,56 @@ pub fn processRxData(
         .bitmap_segmented => processBitmap(session, pkt, seq, queue, pool, max_ooo_bytes),
     };
 }
+
+/// 遍历会话的乱序队列，提取至多 4 个不相交的 SACK 块
+/// Extract up to 4 non-overlapping SACK blocks from session's out-of-order queue
+pub fn collectSackBlocks(session: *const table_mod.TcpSession, out: []tcp_mod.SackBlock) usize {
+    if (out.len == 0) return 0;
+    var count: usize = 0;
+
+    // 1. 从 ooo_list 中提取（若存在）
+    if (session.ooo_list) |first| {
+        var curr: ?*buffer_mod.PacketBuf = first;
+        var cur_left: ?u32 = null;
+        var cur_right: u32 = 0;
+
+        while (curr) |pkt| : (curr = pkt.next) {
+            const seg_start = pkt.seq;
+            const seg_end = pkt.seq +% @as(u32, pkt.data_len);
+            if (cur_left) |left| {
+                if (seg_start == cur_right) {
+                    cur_right = seg_end;
+                } else {
+                    out[count] = .{ .left = left, .right = cur_right };
+                    count += 1;
+                    if (count >= out.len) return count;
+                    cur_left = seg_start;
+                    cur_right = seg_end;
+                }
+            } else {
+                cur_left = seg_start;
+                cur_right = seg_end;
+            }
+        }
+        if (cur_left) |left| {
+            out[count] = .{ .left = left, .right = cur_right };
+            count += 1;
+            if (count >= out.len) return count;
+        }
+    }
+
+    // 2. 检查 fast_slots（若 fast_slots 模式下有非空槽位且 ooo_list 为空）
+    if (count == 0) {
+        for (session.ooo_slots) |slot_opt| {
+            if (slot_opt) |pkt| {
+                const seg_start = pkt.seq;
+                const seg_end = pkt.seq +% @as(u32, pkt.data_len);
+                out[count] = .{ .left = seg_start, .right = seg_end };
+                count += 1;
+                if (count >= out.len) return count;
+            }
+        }
+    }
+
+    return count;
+}

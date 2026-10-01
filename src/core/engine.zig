@@ -280,7 +280,7 @@ const TcpRxFlowCache = struct {
 
     /// 计算流哈希（内联优化）
     /// Calculate flow hash (inline optimization)
-    inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, mask: usize) usize {
+    pub inline fn flowHash(src_ip: u32, dst_ip: u32, src_port: types.Port, dst_port: types.Port, mask: usize) usize {
         var h: usize = @as(usize, src_ip) *% 2654435761;
         h ^= @as(usize, dst_ip) *% 2246822519;
         h ^= @as(usize, src_port) *% 3266489917;
@@ -1210,14 +1210,21 @@ pub const Engine = struct {
                 const idx = @ctz(pf_mask);
                 pf_mask &= pf_mask - 1;
                 if (is_udp[idx]) continue;
-                const pf_hash = metas[idx].meta.flow_hash;
-                if (pf_hash != 0) {
-                    const pf_shard = self.sessions.tcp.getShard(pf_hash);
-                    @prefetch(pf_shard, .{ .cache = .data, .rw = .read, .locality = 2 });
-                    const pf_h1 = pf_hash & pf_shard.mask;
-                    @prefetch(&pf_shard.buckets[pf_h1 & ~@as(u32, 3)], .{ .cache = .data, .rw = .read, .locality = 2 });
-                    const pf_g1_idx = (pf_h1 / 8) % pf_shard.level1_groups.len;
-                    @prefetch(&pf_shard.level1_groups[pf_g1_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
+                if (self.rx.tcp_rx_flow_cache.sets.len > 0) {
+                    const m = &metas[idx];
+                    const set_idx = TcpRxFlowCache.flowHash(m.src_ip, m.dst_ip, m.meta.src_port, m.meta.dst_port, self.rx.tcp_rx_flow_cache.mask);
+                    const set_ptr = &self.rx.tcp_rx_flow_cache.sets[set_idx];
+                    @prefetch(set_ptr, .{ .cache = .data, .rw = .read, .locality = 2 });
+                } else {
+                    const pf_hash = metas[idx].meta.flow_hash;
+                    if (pf_hash != 0) {
+                        const pf_shard = self.sessions.tcp.getShard(pf_hash);
+                        @prefetch(pf_shard, .{ .cache = .data, .rw = .read, .locality = 2 });
+                        const pf_h1 = pf_hash & pf_shard.mask;
+                        @prefetch(&pf_shard.buckets[pf_h1 & ~@as(u32, 3)], .{ .cache = .data, .rw = .read, .locality = 2 });
+                        const pf_g1_idx = (pf_h1 / 8) % pf_shard.level1_groups.len;
+                        @prefetch(&pf_shard.level1_groups[pf_g1_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
+                    }
                 }
             }
         }

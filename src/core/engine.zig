@@ -1104,8 +1104,8 @@ pub const Engine = struct {
                     const ip_data = data[l3_off..];
                     const proto = ip_data[9];
 
-                    const tcp_diag_sample = if (proto == 6) ingest_tcp_diag.fetchAdd(1, .monotonic) else 16;
-                    if (proto == 6 and tcp_diag_sample < 16) {
+                    const tcp_diag_sample = if (debug_mode and proto == 6) ingest_tcp_diag.fetchAdd(1, .monotonic) else 16;
+                    if (debug_mode and proto == 6 and tcp_diag_sample < 16) {
                         std.log.warn("INGEST_TCP_DIAG preparse self=0x{x} idx={} off={} len={} eth=0x{x} ip=0x{x} proto={} bytes={x}", .{
                             @intFromPtr(self),                                       i, pkt.data_off, pkt.data_len, eth_type, ip_data[0], proto,
                             data[0..@min(@as(usize, pkt.data_len), @as(usize, 64))],

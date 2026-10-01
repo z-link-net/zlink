@@ -1489,11 +1489,12 @@ fn processMatchedSession(
         );
         outcome.free_buf = true;
         self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
+        session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
         noteDeliveredDataAck(self, session, l3_proto, true);
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         const readable = queueReadableBytes(self, conn);
-        // DIAG 2026-08-26: 慢路径 payload 交付诊断（区分首次 diff==0 vs 重传）。
-        {
+        // DIAG 2026-08-26: 慢路径 payload 交付诊断（仅 debug_mode 时启用，避免污染热路径性能）
+        if (debug_mode) {
             const dt = struct {
                 threadlocal var tick: u32 = 0;
             };
@@ -1509,7 +1510,7 @@ fn processMatchedSession(
         }
         // DIAG (bounded): payload accepted but no read event produced — the
         // freeze signature. Log conn/session/tcp state with sequence numbers.
-        if (readable == 0 and self.stats.payload_no_readable_log_tick % 64 == 0) {
+        if (debug_mode and readable == 0 and self.stats.payload_no_readable_log_tick % 64 == 0) {
             const ctrl = self.sessions.getTcpCtrl(session);
             std.log.warn("TCP_DIAG payload_no_readable conn_slot={} gen={} state={any} flags=0x{x} seq={d} ack={d} payload_len={d} delivered={d} rcv_nxt={d} rcv_wnd={d} ooo_bytes={d} l4_diag=conn_rx_cnt={d}", .{
                 conn.slot,       conn.generation,   session.tcp_state,

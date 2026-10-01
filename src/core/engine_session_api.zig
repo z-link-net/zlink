@@ -94,6 +94,7 @@ pub fn setTcpRecvNext(self: anytype, conn: ConnHandle, rcv_nxt: u32) types.Error
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
     if (session.key.proto != .tcp) return types.Error.NotSupported;
     self.sessions.getTcpCtrl(session).rcv_nxt = rcv_nxt;
+    session.fast_path_expected = rcv_nxt;
 }
 
 /// 统计活跃非监听会话数（TCP 连接 + UDP 会话）

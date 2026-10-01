@@ -107,15 +107,32 @@ pub fn build(b: *std.Build) void {
     const udp_perf_step = b.step("run-udp-perf", "Run the UDP performance benchmark");
     udp_perf_step.dependOn(&run_udp_perf.step);
 
+    const zlink_release_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .omit_frame_pointer = false,
+        .link_libc = true,
+    });
+    zlink_release_mod.addOptions("build_options", options);
+
     const perf_release_root = b.createModule(.{
         .root_source_file = b.path("tests/perf_test.zig"),
         .target = target,
         .optimize = .ReleaseFast,
         .link_libc = true,
     });
-    perf_release_root.addImport("zlink", zlink_mod);
+    perf_release_root.addImport("zlink", zlink_release_mod);
+    const perf_test_filter = b.option([]const u8, "test-filter", "Skip tests that do not match filter");
+    var filters_buf: [1][]const u8 = undefined;
+    const filters: []const []const u8 = if (perf_test_filter) |f| blk: {
+        filters_buf[0] = f;
+        break :blk filters_buf[0..1];
+    } else &.{};
+
     const perf_release_tests = b.addTest(.{
         .root_module = perf_release_root,
+        .filters = filters,
     });
     const run_perf_release_tests = b.addRunArtifact(perf_release_tests);
     const perf_release_step = b.step("test-perf-release", "Run performance tests in ReleaseFast without listen runner");

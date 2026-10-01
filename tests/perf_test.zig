@@ -388,13 +388,21 @@ test "perf: memcpy 64 bytes baseline" {
 test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const testing = std.testing;
     var cfg = zlink.defaultConfig();
-    cfg.debug_mode = true;
+    cfg.debug_mode = false;
+    cfg.zero_copy = true;
     var server = try zlink.Engine.init(testing.allocator, cfg);
     defer server.deinit();
 
     _ = try server.listen(8080);
     const conn = try server.createAcceptedTcp(8080);
     try server.setTcpRecvNext(conn, 1000);
+    if (server.sessions.getByConnHandle(conn)) |session| {
+        session.tcp_state = .established;
+        session.fast_path_mask = 0b1111;
+        session.fast_path_expected = 1000;
+        const tcp_ctrl = server.sessions.getTcpCtrl(session);
+        tcp_ctrl.rcv_wnd = 65535;
+    }
 
     // Pre-allocate a large chunk of payload to avoid overhead
     var payload: [1400]u8 = [_]u8{'X'} ** 1400;
@@ -445,10 +453,13 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         try zlink.ethernet.buildFrame(&buf, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb }, zlink.ethernet.ETHER_TYPE_IPV4);
         pkt.data_off = buf.data_off;
         pkt.data_len = buf.data_len;
+        pkt.ol_flags = zlink.buffer.OL_RX_CSUM_OK;
         pkt_ptr.* = pkt;
     }
 
     const batch_size = 64;
+    const orig_data_off = prebuilt_pkts[0].data_off;
+    const orig_data_len = prebuilt_pkts[0].data_len;
     var i: usize = 0;
 
     // Start timing ONLY the protocol processing
@@ -466,8 +477,11 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
 
             // 注意：ingestBatch 会在处理完后释放 PacketBuf
             // 但在我们的测试中，由于我们是循环复用，我们需要手动增加引用计数或者重新分配
-            // 为了最纯粹的测试协议栈，我们在这里简单的重新 ref 它们 (模拟从驱动环里拿出来)
+            // 为了最纯粹的测试协议栈，我们在这里简单的重新 ref 它们并恢复原始帧头偏移
             for (prebuilt_pkts[i .. i + current_batch]) |pkt| {
+                pkt.data_off = orig_data_off;
+                pkt.data_len = orig_data_len;
+                pkt.ol_flags = zlink.buffer.OL_RX_CSUM_OK;
                 server.pool.ref(pkt);
             }
 
@@ -542,12 +556,20 @@ test "perf: tcp rx ooo stress" {
     const testing = std.testing;
     var cfg = zlink.defaultConfig();
     cfg.debug_mode = false;
+    cfg.zero_copy = true;
     var server = try zlink.Engine.init(testing.allocator, cfg);
     defer server.deinit();
 
     // 直接构造已接受连接，避免在 perf harness 中因为未完成握手而触发 NotFound。
     const conn = try server.createAcceptedTcp(8080);
     try server.setTcpRecvNext(conn, 1000);
+    if (server.sessions.getByConnHandle(conn)) |session| {
+        session.tcp_state = .established;
+        session.fast_path_mask = 0b1111;
+        session.fast_path_expected = 1000;
+        const tcp_ctrl = server.sessions.getTcpCtrl(session);
+        tcp_ctrl.rcv_wnd = 65535;
+    }
 
     const iterations = 4096; // 必须小于 pool size
     const payload: [1400]u8 = [_]u8{'X'} ** 1400;
@@ -586,6 +608,7 @@ test "perf: tcp rx ooo stress" {
         try zlink.ethernet.buildFrame(&buf, [_]u8{0} ** 6, [_]u8{0} ** 6, zlink.ethernet.ETHER_TYPE_IPV4);
         pkt.data_off = buf.data_off;
         pkt.data_len = buf.data_len;
+        pkt.ol_flags = zlink.buffer.OL_RX_CSUM_OK;
         pkt_ptr.* = pkt;
     }
 
@@ -613,6 +636,8 @@ test "perf: tcp rx ooo stress" {
 // 性能测试：TCP RX 多连接压力（10,000 个连接，120,000 个报文）
 test "perf: tcp rx multi-conn stress" {
     var cfg = zlink.defaultConfig();
+    cfg.debug_mode = false;
+    cfg.zero_copy = true;
     cfg.tables.max_tcp_conn = 20000;
     cfg.tables.max_events = 65536;
     var server = try zlink.Engine.init(std.heap.page_allocator, cfg);
@@ -629,7 +654,7 @@ test "perf: tcp rx multi-conn stress" {
         if (server.sessions.getByConnHandle(c.*)) |session| {
             session.tcp_state = .established;
             session.fast_path_mask = 0b1111;
-            session.fast_path_expected = 0b1111;
+            session.fast_path_expected = 1000;
             const tcp_ctrl = server.sessions.getTcpCtrl(session);
             tcp_ctrl.rcv_wnd = 65535;
             server.sessions.bindTcpConnTuple(
@@ -688,6 +713,7 @@ test "perf: tcp rx multi-conn stress" {
         @memcpy(pkt.buf_addr[0..frame_len], templates[warm_idx][0..frame_len]);
         pkt.data_off = 0;
         pkt.data_len = @intCast(frame_len);
+        pkt.ol_flags = zlink.buffer.OL_RX_CSUM_OK;
         var one = [_]*zlink.buffer.PacketBuf{pkt};
         server.ingestBatch(one[0..], 0);
 
@@ -725,6 +751,7 @@ test "perf: tcp rx multi-conn stress" {
             @memcpy(pkt.buf_addr[0..frame_len], templates[conn_idx][0..frame_len]);
             pkt.data_off = 0;
             pkt.data_len = @intCast(frame_len);
+            pkt.ol_flags = zlink.buffer.OL_RX_CSUM_OK;
             batch_pkts[j] = pkt;
         }
 

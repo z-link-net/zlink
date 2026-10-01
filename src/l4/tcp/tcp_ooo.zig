@@ -237,6 +237,22 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
             return 0;
         };
         session.rcv_nxt +%= pkt.data_len;
+        if (session.ooo_bitmap != 0 and pkt.data_len > 0) {
+            const first_bit = @ctz(session.ooo_bitmap);
+            const first_phys = (session.ooo_bitmap_base + first_bit) & 63;
+            if (session.ooo_bitmap_slots[first_phys]) |first_pkt| {
+                const seg_size = @as(u32, first_pkt.data_len);
+                if (seg_size > 0 and pkt.data_len >= seg_size and pkt.data_len % seg_size == 0) {
+                    const shift_count = @min(64, pkt.data_len / seg_size);
+                    if (shift_count >= 64) {
+                        session.ooo_bitmap = 0;
+                    } else {
+                        session.ooo_bitmap >>= @intCast(shift_count);
+                    }
+                    session.ooo_bitmap_base = (session.ooo_bitmap_base + @as(u8, @intCast(shift_count & 63))) & 63;
+                }
+            }
+        }
         return pkt.data_len +% drainBuffered(session, queue, pool, .bitmap_segmented);
     }
 

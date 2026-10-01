@@ -1517,7 +1517,7 @@ fn processMatchedSession(
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
-        const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+        const stable_buf = if (self.cfg.zero_copy) buf else clonePayloadToStableBuffer(self.getPool(), buf) catch {
             outcome.free_buf = true;
             return outcome;
         };
@@ -1531,7 +1531,7 @@ fn processMatchedSession(
             max_ooo_bytes,
             self.cfg.tcp.ooo_mode,
         );
-        outcome.free_buf = true;
+        outcome.free_buf = !self.cfg.zero_copy;
         self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
         session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
         noteDeliveredDataAck(self, session, l3_proto, true);

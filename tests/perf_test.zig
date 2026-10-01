@@ -597,6 +597,7 @@ test "perf: tcp rx ooo stress" {
     var cfg = zlink.defaultConfig();
     cfg.debug_mode = false;
     cfg.zero_copy = true;
+    cfg.tables.max_rx_frames_per_conn = 8192;
     var server = try zlink.Engine.init(testing.allocator, cfg);
     defer server.deinit();
 
@@ -656,22 +657,28 @@ test "perf: tcp rx ooo stress" {
         pkt_ptr.* = pkt;
     }
 
-    const start_ns = PerfTimer.nowNs();
-
+    const t0 = PerfTimer.nowNs();
     server.ingestBatch(prebuilt_pkts, 0);
+    const ingest_ns = PerfTimer.nowNs() - t0;
     _ = server.pollEvent();
 
+    var received: usize = 0;
+    const t1 = PerfTimer.nowNs();
     while (true) {
         const pkt = server.recvPacket(conn) catch |err| {
             if (err == error.WouldBlock) break;
             return err;
         };
+        received += 1;
         server.releaseRxPacket(pkt);
     }
+    const recv_ns = PerfTimer.nowNs() - t1;
+    const total_ns = ingest_ns + recv_ns;
 
-    const total_ns = PerfTimer.nowNs() - start_ns;
     std.debug.print("\n[perf] TCP RX OOO Stress (100% reordered)\n", .{});
-    std.debug.print("  iterations : {d}\n", .{iterations});
+    std.debug.print("  iterations : {d} (received {d})\n", .{ iterations, received });
+    std.debug.print("  ingest_ns  : {d} ns/pkt ({d} pkts/s)\n", .{ ingest_ns / iterations, (iterations * 1_000_000_000) / ingest_ns });
+    std.debug.print("  recv_ns    : {d} ns/pkt\n", .{recv_ns / iterations});
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(iterations * 1_000_000_000) / total_ns});
 }
@@ -783,6 +790,9 @@ test "perf: tcp rx multi-conn stress" {
         warm_idx += 1;
     }
 
+    var prep_total_ns: u64 = 0;
+    var ingest_total_ns: u64 = 0;
+    var recv_total_ns: u64 = 0;
     const start_ns = PerfTimer.nowNs();
 
     var i: usize = 0;
@@ -790,6 +800,7 @@ test "perf: tcp rx multi-conn stress" {
         const batch = @min(64, total_iterations - i);
         var batch_pkts: [64]*zlink.buffer.PacketBuf = undefined;
 
+        const t_prep = PerfTimer.nowNs();
         for (0..batch) |j| {
             const conn_idx = (i + j) % conn_count;
             try server.setTcpRecvNext(conns[conn_idx], 1000);
@@ -800,9 +811,13 @@ test "perf: tcp rx multi-conn stress" {
             pkt.ol_flags = zlink.buffer.OL_RX_CSUM_OK;
             batch_pkts[j] = pkt;
         }
+        prep_total_ns += PerfTimer.nowNs() - t_prep;
 
+        const t_ingest = PerfTimer.nowNs();
         server.ingestBatch(batch_pkts[0..batch], 0);
+        ingest_total_ns += PerfTimer.nowNs() - t_ingest;
 
+        const t_recv = PerfTimer.nowNs();
         while (true) {
             const ev_count = server.pollEvents(events[0..]);
             if (ev_count == 0) break;
@@ -820,6 +835,7 @@ test "perf: tcp rx multi-conn stress" {
                 }
             }
         }
+        recv_total_ns += PerfTimer.nowNs() - t_recv;
 
         i += batch;
     }
@@ -828,6 +844,9 @@ test "perf: tcp rx multi-conn stress" {
 
     std.debug.print("\n[perf] TCP RX Multi-Conn Stress (10000 conns)\n", .{});
     std.debug.print("  iterations : {d}\n", .{total_iterations});
+    std.debug.print("  prep_ns    : {d} ns/pkt (alloc + memcpy + setRecvNext)\n", .{prep_total_ns / total_iterations});
+    std.debug.print("  ingest_ns  : {d} ns/pkt ({d} pkts/s pure stack)\n", .{ ingest_total_ns / total_iterations, (total_iterations * 1_000_000_000) / ingest_total_ns });
+    std.debug.print("  recv_ns    : {d} ns/pkt\n", .{recv_total_ns / total_iterations});
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
 }

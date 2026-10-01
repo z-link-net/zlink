@@ -1035,16 +1035,7 @@ fn findTcpConnForPacketUnifiedWithProbe(
 }
 
 fn queueReadableBytes(self: anytype, conn: session_types.ConnHandle) u32 {
-    if (!conn.isValid()) return 0;
-    const queue = &self.rx.conn_rx_queues[@intCast(conn.slot)];
-    var total: u32 = 0;
-    var idx = queue.head;
-    var remaining = queue.count;
-    while (remaining > 0) : (remaining -= 1) {
-        total +%= queue.entries[idx].pkt.data_len;
-        idx = (idx + 1) % queue.capacity;
-    }
-    return total;
+    return deliver_mod.queueTotalBytesConn(self.rx.conn_rx_queues, conn);
 }
 
 /// TCP 会话接收处理结果
@@ -1311,17 +1302,20 @@ fn processMatchedSession(
 
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
-        const qrb = queueReadableBytes(self, conn);
-        // DIAG 2026-08-26: 快路径 recv_ready 产生诊断（节流，仅在 debug_mode 开启时）。
-        if (debug_mode and qrb == 0 and self.stats.payload_no_readable_log_tick % 16 == 0) {
-            const ctrl = self.sessions.getTcpCtrl(session);
-            std.log.warn("TCP_DIAG hotpath qrb=0 conn_slot={} state={any} seq={d} rcv_nxt={d} payload_len={d} queue_len={d}", .{
-                conn.slot,                                              session.tcp_state, tcp.seq_num, ctrl.rcv_nxt, tcp.payload_len,
-                deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
-            });
+        if (debug_mode) {
+            const qrb = queueReadableBytes(self, conn);
+            if (qrb == 0 and self.stats.payload_no_readable_log_tick % 16 == 0) {
+                const ctrl = self.sessions.getTcpCtrl(session);
+                std.log.warn("TCP_DIAG hotpath qrb=0 conn_slot={} state={any} seq={d} rcv_nxt={d} payload_len={d} queue_len={d}", .{
+                    conn.slot,                                              session.tcp_state, tcp.seq_num, ctrl.rcv_nxt, tcp.payload_len,
+                    deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
+                });
+            }
+            self.stats.payload_no_readable_log_tick +%= 1;
+            if (qrb > 0) outcome.event_type = .recv_ready;
+        } else {
+            outcome.event_type = .recv_ready;
         }
-        if (debug_mode) self.stats.payload_no_readable_log_tick +%= 1;
-        if (qrb > 0) outcome.event_type = .recv_ready;
         return outcome;
     }
 

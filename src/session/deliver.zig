@@ -24,6 +24,7 @@ pub const RxQueue = struct {
     head: u16,
     tail: u16,
     count: u16,
+    total_bytes: u32 = 0,
     dropped_no_mem: u64,
     cleared_packets: u64,
     lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -50,6 +51,7 @@ pub const RxQueue = struct {
             .head = 0,
             .tail = 0,
             .count = 0,
+            .total_bytes = 0,
             .dropped_no_mem = 0,
             .cleared_packets = 0,
             .lock = std.atomic.Value(bool).init(false),
@@ -79,6 +81,7 @@ pub const RxQueue = struct {
         self.head = 0;
         self.tail = 0;
         self.count = 0;
+        self.total_bytes = 0;
         self.dropped_no_mem = 0;
         self.cleared_packets = 0;
     }
@@ -94,6 +97,7 @@ pub const RxQueue = struct {
         self.entries[self.tail] = entry;
         self.tail = (self.tail + 1) % self.capacity;
         self.count += 1;
+        self.total_bytes +%= entry.pkt.data_len;
     }
 
         /// 从队列头部弹出一个数据包
@@ -104,6 +108,7 @@ pub const RxQueue = struct {
         const entry = self.entries[self.head];
         self.head = (self.head + 1) % self.capacity;
         self.count -= 1;
+        self.total_bytes -%= entry.pkt.data_len;
         return entry;
     }
 
@@ -120,6 +125,13 @@ pub const RxQueue = struct {
         self.acquire();
         defer self.release();
         return self.count;
+    }
+
+        /// 获取当前队列中的总可读字节数
+    pub fn totalBytes(self: *const RxQueue) u32 {
+        self.acquire();
+        defer self.release();
+        return self.total_bytes;
     }
 
         /// 检查队列是否为空
@@ -145,6 +157,7 @@ pub const RxQueue = struct {
         self.head = 0;
         self.tail = 0;
         self.count = 0;
+        self.total_bytes = 0;
     }
 };
 
@@ -216,6 +229,18 @@ pub fn queueLen(queues: []ConnRxQueue, sock: types.SocketId) u16 {
 pub fn queueLenConn(queues: []ConnRxQueue, handle: types.ConnHandle) u16 {
     if (!handle.isValid()) return 0;
     return queueLen(queues, @intCast(handle.slot));
+}
+
+    /// 获取指定 Socket 接收队列的总可读字节数
+pub fn queueTotalBytes(queues: []ConnRxQueue, sock: types.SocketId) u32 {
+    if (!validSock(queues, sock)) return 0;
+    return queues[sock].totalBytes();
+}
+
+    /// 获取指定连接句柄接收队列的总可读字节数
+pub fn queueTotalBytesConn(queues: []ConnRxQueue, handle: types.ConnHandle) u32 {
+    if (!handle.isValid()) return 0;
+    return queueTotalBytes(queues, @intCast(handle.slot));
 }
 
     /// 清空指定 Socket 的接收队列

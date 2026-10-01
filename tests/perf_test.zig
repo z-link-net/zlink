@@ -576,6 +576,19 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         probe.tcp_state_path_ns / probe_packets,
         probe.ring_ops_ns / probe_packets,
     });
+
+    const stats = server.getStats();
+    std.debug.print(
+        \\[stats] rx_frames={d} last_flow_hits={d} flow_cache_hits={d} flow_cache_misses={d} deliver_ok={d} dropped={d}
+        \\
+    , .{
+        stats.rx_frames,
+        stats.tcp_last_flow_hits,
+        stats.tcp_flow_cache_hits,
+        stats.tcp_flow_cache_misses,
+        stats.stage_deliver_ok,
+        stats.dropped_frames,
+    });
 }
 
 // 性能测试：TCP RX 乱序压力（100% 交错顺序）

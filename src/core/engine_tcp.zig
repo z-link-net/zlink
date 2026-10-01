@@ -649,6 +649,10 @@ pub fn enqueueTemplatedAck(
 
     // 模板有效才走快速路径
     if (tcp_ctrl.ack_template_valid and l3_proto == .ipv4) {
+        if (self.tx.tx_ring.isFull()) {
+            self.stats.tx_dropped_queue_full += 1;
+            return;
+        }
         const pkt = self.pool.allocFast(54) catch return;
         const headroom = tcp_ctrl.ack_template_headroom;
         if (headroom >= 54) {
@@ -723,6 +727,10 @@ pub fn enqueueSackAck(
     var opt_buf: [40]u8 = undefined;
     const opt_len = tcp_mod.buildSackOptionAligned(blocks[0..num_blocks], &opt_buf);
 
+    if (self.tx.tx_ring.isFull()) {
+        self.stats.tx_dropped_queue_full += 1;
+        return;
+    }
     if (buildTcpControlPacketWithOptions(
         self.getPool(),
         self.cfg,
@@ -856,6 +864,10 @@ pub fn enqueueTcpControlPacket(
     ack_num: u32,
     flags: u8,
 ) void {
+    if (self.tx.tx_ring.isFull()) {
+        self.stats.tx_dropped_queue_full += 1;
+        return;
+    }
     if (buildTcpControlPacket(
         self.getPool(),
         self.cfg,
@@ -888,6 +900,7 @@ fn maybeBindTupleFromPacket(
     src_port: types.Port,
 ) void {
     if (family != .ipv4) return;
+    if (session.key.remote_port != 0 and session.key.remote_ip != 0) return;
     sessions.bindTcpConnTuple(session, dst_ip, src_ip, src_port);
 }
 
@@ -1262,15 +1275,15 @@ fn processMatchedSession(
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         const qrb = queueReadableBytes(self, conn);
-        // DIAG 2026-08-26: 快路径 recv_ready 产生诊断（节流）。
-        if (qrb == 0 and self.stats.payload_no_readable_log_tick % 16 == 0) {
+        // DIAG 2026-08-26: 快路径 recv_ready 产生诊断（节流，仅在 debug_mode 开启时）。
+        if (debug_mode and qrb == 0 and self.stats.payload_no_readable_log_tick % 16 == 0) {
             const ctrl = self.sessions.getTcpCtrl(session);
             std.log.warn("TCP_DIAG hotpath qrb=0 conn_slot={} state={any} seq={d} rcv_nxt={d} payload_len={d} queue_len={d}", .{
                 conn.slot,                                              session.tcp_state, tcp.seq_num, ctrl.rcv_nxt, tcp.payload_len,
                 deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
             });
         }
-        self.stats.payload_no_readable_log_tick +%= 1;
+        if (debug_mode) self.stats.payload_no_readable_log_tick +%= 1;
         if (qrb > 0) outcome.event_type = .recv_ready;
         return outcome;
     }
@@ -1599,21 +1612,19 @@ pub fn handleTcpRx(
         .ipv6 => .ipv6,
     };
 
-    // ── Slow-path trace：在 ReleaseFast 也生效 ──
-    // 记录 handleTcpRx 入口时间，在函数结束时检查是否超过阈值。
-    // 由于 handleTcpRx 有多个 return 点，用 defer 确保所有路径都检查。
-    // tcp_state 和 conn_id 在函数体中确定后才能用于日志，
-    // 所以用可变变量捕获，defer 时读取最终值。
-    const slow_t0 = perfNowNs(self.platform);
+    // ── Slow-path trace：受 debug_mode 保护，避免在极速数据面每包产生两次 clock_gettime 系统调用 ──
+    const slow_t0 = if (debug_mode) perfNowNs(self.platform) else 0;
     var slow_conn_id: u64 = 0;
     var slow_tcp_state: u8 = 0;
     var slow_packet_len: u16 = 0;
     var slow_tcp_flags: u8 = 0;
-    var slow_reason: []const u8 = "entry"; // 默认 reason——还没到达任何分支
+    var slow_reason: []const u8 = "entry";
     defer {
-        const elapsed = perfNowNs(self.platform) - slow_t0;
-        if (elapsed >= SLOW_TCP_RX_THRESHOLD_NS) {
-            slowTcpRxLog(@intCast(self.shard_idx), slow_conn_id, slow_tcp_state, slow_packet_len, slow_tcp_flags, slow_reason, elapsed);
+        if (debug_mode) {
+            const elapsed = perfNowNs(self.platform) - slow_t0;
+            if (elapsed >= SLOW_TCP_RX_THRESHOLD_NS) {
+                slowTcpRxLog(@intCast(self.shard_idx), slow_conn_id, slow_tcp_state, slow_packet_len, slow_tcp_flags, slow_reason, elapsed);
+            }
         }
     }
 

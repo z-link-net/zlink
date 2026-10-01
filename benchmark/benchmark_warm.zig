@@ -231,7 +231,9 @@ test "warm_udp_rx" {
         for (0..BATCH) |k| {
             const buf = try engine.pool.alloc(0, @intCast(frame.len));
             @memcpy(buf.buf_addr[0..frame.len], &frame);
+            buf.data_off = 0;
             buf.data_len = @intCast(frame.len);
+            buf.ol_flags = buffer_mod.OL_RX_CSUM_OK;
             batch[k] = buf;
         }
         engine.ingestBatch(&batch, 0);
@@ -246,7 +248,9 @@ test "warm_udp_rx" {
         for (0..BATCH) |k| {
             const buf = try engine.pool.alloc(0, @intCast(frame.len));
             @memcpy(buf.buf_addr[0..frame.len], &frame);
+            buf.data_off = 0;
             buf.data_len = @intCast(frame.len);
+            buf.ol_flags = buffer_mod.OL_RX_CSUM_OK;
             batch[k] = buf;
         }
         engine.ingestBatch(&batch, 0);
@@ -302,7 +306,7 @@ test "warm_udp_tx" {
     std.debug.print("UDP TX [Warm, Batch={d}]: {d:2.2} Mpps [tx_drop={d} pool_fail={d} ev_drop={d} ev_depth={d}]\n", .{ BATCH, mpps, stats.tx_dropped_queue_full, stats.pool_alloc_failures, stats.event_queue_dropped, stats.event_queue_depth });
 }
 
-fn buildTcpFrame(seq: u32, ack: u32) [64]u8 {
+fn buildTcpFrame(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, seq: u32, ack: u32) [64]u8 {
     var frame: [64]u8 = [_]u8{0} ** 64;
     // Ethernet
     frame[12] = 0x08;
@@ -311,11 +315,11 @@ fn buildTcpFrame(seq: u32, ack: u32) [64]u8 {
     frame[14] = 0x45;
     frame[23] = 6; // TCP
     std.mem.writeInt(u16, frame[16..18], 40 + 9, .big); // Total Len (Header 40 + Payload 9)
-    std.mem.writeInt(u32, frame[26..30], 0x01010101, .big); // Src IP
-    std.mem.writeInt(u32, frame[30..34], 0x7f000001, .big); // Dst IP
+    std.mem.writeInt(u32, frame[26..30], src_ip, .big); // Src IP
+    std.mem.writeInt(u32, frame[30..34], dst_ip, .big); // Dst IP
     // TCP
-    std.mem.writeInt(u16, frame[34..36], 80, .big); // Src Port
-    std.mem.writeInt(u16, frame[36..38], 12345, .big); // Dst Port
+    std.mem.writeInt(u16, frame[34..36], src_port, .big); // Src Port
+    std.mem.writeInt(u16, frame[36..38], dst_port, .big); // Dst Port
     std.mem.writeInt(u32, frame[38..42], seq, .big); // Seq
     std.mem.writeInt(u32, frame[42..46], ack, .big); // Ack
     frame[46] = 0x50; // Data Off
@@ -329,7 +333,11 @@ test "warm_tcp_rx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm TCP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
 
-    const cfg = config_mod.defaultConfig();
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0A000001;
+    cfg.iface.mac = [_]u8{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    cfg.zero_copy = true;
+    cfg.debug_mode = false;
     var engine = try engine_mod.Engine.init(allocator, cfg);
     defer engine.deinit();
 
@@ -341,6 +349,13 @@ test "warm_tcp_rx" {
     const tcp_ctrl = engine.sessions.getTcpCtrl(session);
     tcp_ctrl.rcv_nxt = 1000;
     tcp_ctrl.snd_nxt = 2000;
+    tcp_ctrl.snd_una = 2000;
+    session.fast_path_mask = 0b1111;
+    session.fast_path_expected = 1000;
+
+    const local_ip = session.key.local_ip;
+    const local_port = session.key.local_port;
+    const remote_port = session.key.remote_port;
 
     drainTx(&engine);
     drainEvents(&engine);
@@ -351,10 +366,12 @@ test "warm_tcp_rx" {
     while (wi < WARMUP_ITERS) : (wi += 1) {
         var batch: [BATCH]*buffer_mod.PacketBuf = undefined;
         for (0..BATCH) |k| {
-            const frame = buildTcpFrame(seq, tcp_ctrl.snd_nxt);
+            const frame = buildTcpFrame(remote_ip, local_ip, remote_port, local_port, seq, tcp_ctrl.snd_nxt);
             const buf = try engine.pool.alloc(0, 64);
             @memcpy(buf.buf_addr[0..64], &frame);
+            buf.data_off = 0;
             buf.data_len = 64;
+            buf.ol_flags = buffer_mod.OL_RX_CSUM_OK;
             batch[k] = buf;
             seq +%= 9;
         }
@@ -369,10 +386,12 @@ test "warm_tcp_rx" {
     for (0..batch_iters) |_| {
         var batch: [BATCH]*buffer_mod.PacketBuf = undefined;
         for (0..BATCH) |k| {
-            const frame = buildTcpFrame(seq, tcp_ctrl.snd_nxt);
+            const frame = buildTcpFrame(remote_ip, local_ip, remote_port, local_port, seq, tcp_ctrl.snd_nxt);
             const buf = try engine.pool.alloc(0, 64);
             @memcpy(buf.buf_addr[0..64], &frame);
+            buf.data_off = 0;
             buf.data_len = 64;
+            buf.ol_flags = buffer_mod.OL_RX_CSUM_OK;
             batch[k] = buf;
             seq +%= 9;
         }
@@ -383,5 +402,5 @@ test "warm_tcp_rx" {
 
     const mpps = (@as(f64, @floatFromInt(BENCH_ITERS)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / 1e6;
     const stats = engine.getStats();
-    std.debug.print("TCP RX [Warm, Batch={d}]: {d:2.2} Mpps [cache_hit={d} cache_miss={d} qdrop={d} ring_fail={d} reasm_drop={d}]\n", .{ BATCH, mpps, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped, stats.rx_ring_alloc_failures, stats.reassembly_dropped });
+    std.debug.print("TCP RX [Warm, Batch={d}]: {d:2.2} Mpps [last_flow_hit={d} cache_hit={d} cache_miss={d} qdrop={d} ring_fail={d} reasm_drop={d}]\n", .{ BATCH, mpps, stats.tcp_last_flow_hits, stats.tcp_flow_cache_hits, stats.tcp_flow_cache_misses, stats.rx_queue_dropped, stats.rx_ring_alloc_failures, stats.reassembly_dropped });
 }

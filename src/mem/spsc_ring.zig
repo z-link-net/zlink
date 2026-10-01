@@ -144,6 +144,13 @@ pub const SpscRing = struct {
         return current_head - current_tail;
     }
 
+    /// 检查队列是否已满
+    pub inline fn isFull(self: *const SpscRing) bool {
+        const current_head = @atomicLoad(u32, &self.head, .monotonic);
+        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
+        return current_head - current_tail >= self.capacity;
+    }
+
     /// 获取队列可用槽位数
     pub fn available(self: *const SpscRing) u16 {
         const d = self.depth();

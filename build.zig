@@ -163,8 +163,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("benchmark/benchmark_tcp.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
-    bench_tcp_root.addImport("zlink", zlink_mod);
+    bench_tcp_root.addImport("zlink", zlink_release_mod);
     const bench_tcp_tests = b.addTest(.{
         .root_module = bench_tcp_root,
     });
@@ -184,8 +185,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("benchmark/benchmark_tcp_probe.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
-    bench_tcp_probe_root.addImport("zlink", zlink_mod);
+    bench_tcp_probe_root.addImport("zlink", zlink_release_mod);
     const bench_tcp_probe_exe = b.addExecutable(.{
         .name = "benchmark_tcp_probe",
         .root_module = bench_tcp_probe_root,
@@ -198,8 +200,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("benchmark/benchmark_udp.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
-    bench_udp_root.addImport("zlink", zlink_mod);
+    bench_udp_root.addImport("zlink", zlink_release_mod);
     const bench_udp_tests = b.addTest(.{
         .root_module = bench_udp_root,
     });
@@ -219,8 +222,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("benchmark/benchmark_udp_probe.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
-    bench_udp_probe_root.addImport("zlink", zlink_mod);
+    bench_udp_probe_root.addImport("zlink", zlink_release_mod);
     const bench_udp_probe_exe = b.addExecutable(.{
         .name = "benchmark_udp_probe",
         .root_module = bench_udp_probe_root,
@@ -277,7 +281,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .link_libc = true,
     });
-    bench_warm_root.addImport("zlink", zlink_mod);
+    bench_warm_root.addImport("zlink", zlink_release_mod);
     const bench_warm_tests = b.addTest(.{
         .root_module = bench_warm_root,
     });

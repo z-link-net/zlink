@@ -1084,9 +1084,6 @@ pub const SessionTable = struct {
     /// 绑定 TCP 五元组到连接
     pub fn bindTcpConnTuple(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv4Addr, remote_ip: core.Ipv4Addr, remote_port: core.Port) void {
         if (session.addr_family == .ipv6) return;
-        if (session.key.local_ip == local_ip and session.key.remote_ip == remote_ip and session.key.remote_port == remote_port) {
-            return;
-        }
         self.removeIfWildcard(session);
         session.key.local_ip = local_ip;
         session.key.remote_ip = remote_ip;

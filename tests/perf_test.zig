@@ -402,6 +402,10 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         session.fast_path_expected = 1000;
         const tcp_ctrl = server.sessions.getTcpCtrl(session);
         tcp_ctrl.rcv_wnd = 65535;
+        tcp_ctrl.snd_una = 1;
+        tcp_ctrl.snd_nxt = 1;
+        server.sessions.bindTcpConnTuple(session, 0xC0A80102, 0xC0A80101, 12345);
+        zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
     }
 
     // Pre-allocate a large chunk of payload to avoid overhead
@@ -412,7 +416,6 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
 
     // To prevent pool exhaustion, we must drain the SPSC ring.
     // We can simulate an application reading from the ring continuously.
-    var out_buf: [2048]u8 = undefined;
     server.resetPerfProbe();
 
     // Pre-allocate and pre-build packets to remove build overhead from timing
@@ -462,7 +465,8 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const orig_data_len = prebuilt_pkts[0].data_len;
     var i: usize = 0;
 
-    // Start timing ONLY the protocol processing
+    // Start timing BOTH pure stack and full flow
+    var ingest_total_ns: u64 = 0;
     const start_ns = PerfTimer.nowNs();
 
     const loop_count = iterations / prebuilt_count;
@@ -475,9 +479,6 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         while (i < prebuilt_count) {
             const current_batch = @min(batch_size, prebuilt_count - i);
 
-            // 注意：ingestBatch 会在处理完后释放 PacketBuf
-            // 但在我们的测试中，由于我们是循环复用，我们需要手动增加引用计数或者重新分配
-            // 为了最纯粹的测试协议栈，我们在这里简单的重新 ref 它们并恢复原始帧头偏移
             for (prebuilt_pkts[i .. i + current_batch]) |pkt| {
                 pkt.data_off = orig_data_off;
                 pkt.data_len = orig_data_len;
@@ -485,19 +486,28 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
                 server.pool.ref(pkt);
             }
 
+            const t0 = PerfTimer.nowNs();
             server.ingestBatch(prebuilt_pkts[i .. i + current_batch], 0);
+            ingest_total_ns += PerfTimer.nowNs() - t0;
 
-            _ = server.pollEvent();
+            while (server.pollEvent()) |_| {}
 
             while (true) {
-                const n = recvInto(&server, conn, out_buf[0..]) catch |err| {
+                const pkt = server.recvPacket(conn) catch |err| {
                     if (err == error.WouldBlock) break;
                     return err;
                 };
-                _ = n;
+                server.releaseRxPacket(pkt);
             }
 
             i += current_batch;
+        }
+
+        var tx_out: [64]*zlink.buffer.PacketBuf = undefined;
+        while (true) {
+            const n = server.flushTx(&tx_out);
+            if (n == 0) break;
+            for (tx_out[0..n]) |p| server.pool.free(p);
         }
     }
 
@@ -506,6 +516,9 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const avg_ns = total_ns / iterations;
     const ops_per_sec = (iterations * std.time.ns_per_s) / total_ns;
     const mb_per_sec = (total_bytes * std.time.ns_per_s) / (total_ns * 1024 * 1024);
+
+    const ingest_avg_ns = ingest_total_ns / iterations;
+    const ingest_pps = (iterations * std.time.ns_per_s) / (if (ingest_total_ns == 0) 1 else ingest_total_ns);
 
     // 释放预构建的报文
     for (prebuilt_pkts) |pkt| {
@@ -516,7 +529,13 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const probe_packets = if (probe.packets == 0) 1 else probe.packets;
 
     std.debug.print(
-        \\[perf] Pure TCP RX Throughput (Stack Only)
+        \\[perf] Pure TCP RX Throughput (Pure Stack Ingest)
+        \\  iterations : {d}
+        \\  total_ns   : {d} ns ({d} ms)
+        \\  avg_ns     : {d} ns/pkt
+        \\  throughput : {d} pkts/s
+        \\
+        \\[perf] Full Flow TCP RX (Ingest + Poll + Recv)
         \\  iterations : {d}
         \\  total_ns   : {d} ns ({d} ms)
         \\  avg_ns     : {d} ns/pkt
@@ -533,6 +552,11 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         \\  probe_ring_ops: {d} ns/pkt
         \\
     , .{
+        iterations,
+        ingest_total_ns,
+        ingest_total_ns / std.time.ns_per_ms,
+        ingest_avg_ns,
+        ingest_pps,
         iterations,
         total_ns,
         total_ns / std.time.ns_per_ms,
@@ -569,6 +593,10 @@ test "perf: tcp rx ooo stress" {
         session.fast_path_expected = 1000;
         const tcp_ctrl = server.sessions.getTcpCtrl(session);
         tcp_ctrl.rcv_wnd = 65535;
+        tcp_ctrl.snd_una = 1;
+        tcp_ctrl.snd_nxt = 1;
+        server.sessions.bindTcpConnTuple(session, 0xC0A80102, 0xC0A80101, 12345);
+        zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
     }
 
     const iterations = 4096; // 必须小于 pool size
@@ -612,18 +640,17 @@ test "perf: tcp rx ooo stress" {
         pkt_ptr.* = pkt;
     }
 
-    var out_buf: [2048]u8 = undefined;
     const start_ns = PerfTimer.nowNs();
 
     server.ingestBatch(prebuilt_pkts, 0);
     _ = server.pollEvent();
 
     while (true) {
-        const n = recvInto(&server, conn, out_buf[0..]) catch |err| {
+        const pkt = server.recvPacket(conn) catch |err| {
             if (err == error.WouldBlock) break;
             return err;
         };
-        _ = n;
+        server.releaseRxPacket(pkt);
     }
 
     const total_ns = PerfTimer.nowNs() - start_ns;
@@ -657,12 +684,15 @@ test "perf: tcp rx multi-conn stress" {
             session.fast_path_expected = 1000;
             const tcp_ctrl = server.sessions.getTcpCtrl(session);
             tcp_ctrl.rcv_wnd = 65535;
+            tcp_ctrl.snd_una = 1;
+            tcp_ctrl.snd_nxt = 1;
             server.sessions.bindTcpConnTuple(
                 session,
                 0xC0A80102,
                 0x01020304 + @as(u32, @intCast(idx)),
                 @as(u16, @intCast(10000 + idx)),
             );
+            zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
         }
         if (idx % 1000 == 0) {
             while (server.pollEvent()) |_| {}

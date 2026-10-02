@@ -22,8 +22,10 @@ pub const BbrConstants = struct {
     pub const HIGH_GAIN: f32 = 2.885390081777927;
     /// 排空增益系数 (1 / HIGH_GAIN ≈ 0.347)
     pub const DRAIN_GAIN: f32 = 0.34657359027997264;
-    /// ProbeBW 阶段的 8 个周期的 Pacing Gain 轮换数组
+    /// ProbeBW 阶段的 8 个周期的 Pacing Gain 标准轮换数组 (RFC 标准)
     pub const PROBE_BW_PACING_GAINS: [8]f32 = .{ 1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    /// ProbeBW 阶段的 8 个周期的 Pacing Gain 平滑轮换数组 (方案 07C: 高并发小包抗抖动调优)
+    pub const PROBE_BW_SMOOTH_GAINS: [8]f32 = .{ 1.15, 0.85, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
     /// ProbeBW 阶段的 CWND 增益 (通常为 2.0，允许预留一定缓冲区)
     pub const CWND_GAIN: f32 = 2.0;
 
@@ -46,6 +48,8 @@ pub const BbrConstants = struct {
     pub const MIN_RTT_FLOOR_NS: u64 = 50 * std.time.ns_per_us;
     /// 带宽滤波器窗口轮数 (10 个 RTT 周期)
     pub const BTLBW_FILTER_LEN: usize = 10;
+    /// ProbeBW 相位最小驻留时间 (抗抖动：至少 1 毫秒)
+    pub const PROBE_BW_MIN_PHASE_DURATION_NS: u64 = 1 * std.time.ns_per_ms;
 };
 
 /// 速率与交付采样结构

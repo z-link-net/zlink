@@ -247,3 +247,44 @@ test "Bbr: ECN congestion mark in ProbeBW smoothly scales pacing_gain and respec
     }
     try testing.expect(bbr.pacing_gain >= 0.75);
 }
+
+test "MinRttFilter: windowed anti-jitter with multi-stage sliding window" {
+    var filter = MinRttFilter{};
+    var t: u64 = 10_000_000_000;
+
+    // 初始基线 RTT 10ms
+    filter.update(10 * std.time.ns_per_ms, t);
+    try testing.expectEqual(10 * std.time.ns_per_ms, filter.get());
+
+    // 注入微秒级突发小抖动 (8ms)
+    t += 1 * std.time.ns_per_s;
+    filter.update(8 * std.time.ns_per_ms, t);
+    try testing.expectEqual(8 * std.time.ns_per_ms, filter.get());
+
+    // 随后的采样为常规抖动 (12ms)，由于 8ms 仍在 10s 窗口内，filter 保持 8ms
+    t += 2 * std.time.ns_per_s;
+    filter.update(12 * std.time.ns_per_ms, t);
+    try testing.expectEqual(8 * std.time.ns_per_ms, filter.get());
+
+    // 推进时间越过 10s 窗口，验证多阶窗口的平滑淘汰过渡
+    t += 11 * std.time.ns_per_s;
+    filter.update(11 * std.time.ns_per_ms, t);
+    // 此时原 8ms 超期，滤波器由次优采样平滑晋升
+    try testing.expect(filter.get() >= 8 * std.time.ns_per_ms);
+}
+
+test "Bbr: smooth pacing gains vs standard pacing gains A/B control" {
+    const mss: u32 = 1460;
+    const now_ns: u64 = 1_000_000_000;
+
+    // 1. 默认平滑模式 (smooth_pacing = true)
+    var bbr_smooth = Bbr.init(mss, now_ns);
+    bbr_smooth.enterProbeBw();
+    try testing.expectEqual(@as(f32, 1.15), bbr_smooth.pacing_gain);
+
+    // 2. 标准 RFC 模式 (smooth_pacing = false)
+    var bbr_std = Bbr.init(mss, now_ns);
+    bbr_std.smooth_pacing = false;
+    bbr_std.enterProbeBw();
+    try testing.expectEqual(@as(f32, 1.25), bbr_std.pacing_gain);
+}

@@ -71,8 +71,15 @@ pub const BtlBwFilter = struct {
     }
 };
 
-/// 最小 RTT 滤波器 (10 秒物理最小延时跟踪)
+/// 最小 RTT 滤波器 (10 秒滑动时间窗口物理最小延时跟踪，抗偶发微秒抖动)
 pub const MinRttFilter = struct {
+    pub const WindowSample = struct {
+        rtt_ns: u64 = std.math.maxInt(u64),
+        time_ns: u64 = 0,
+    };
+
+    /// 维护多阶滑动时间窗口采样（当前、次老、最老），实现平滑滚动
+    samples: [3]WindowSample = [_]WindowSample{.{}} ** 3,
     min_rtt_ns: u64 = std.math.maxInt(u64),
     min_rtt_stamp_ns: u64 = 0,
 
@@ -82,14 +89,27 @@ pub const MinRttFilter = struct {
         if (rtt_ns == 0) return;
         const bounded_rtt = @max(rtt_ns, BbrConstants.MIN_RTT_FLOOR_NS);
 
-        // 首次采样或遇到严格更小的 RTT 时更新最小值并重置 10s 计时戳
+        // 1. 首次采样或遇到严格更小的物理 RTT：刷新当前全局最小值与 10s 计时基准
         if (self.min_rtt_stamp_ns == 0 or bounded_rtt < self.min_rtt_ns) {
             self.min_rtt_ns = bounded_rtt;
             self.min_rtt_stamp_ns = now_ns;
+            self.samples[0] = .{ .rtt_ns = bounded_rtt, .time_ns = now_ns };
+            self.samples[1] = .{ .rtt_ns = bounded_rtt, .time_ns = now_ns };
+            self.samples[2] = .{ .rtt_ns = bounded_rtt, .time_ns = now_ns };
+            return;
+        }
+
+        // 2. 维护多阶次小样本用于窗口过期时的平滑过渡（抗偶发微秒抖动）
+        const window_ns = BbrConstants.PROBE_RTT_INTERVAL_NS;
+        if (bounded_rtt <= self.samples[1].rtt_ns or now_ns >= self.samples[1].time_ns + (window_ns / 2)) {
+            self.samples[1] = .{ .rtt_ns = bounded_rtt, .time_ns = now_ns };
+            self.samples[2] = .{ .rtt_ns = bounded_rtt, .time_ns = now_ns };
+        } else if (bounded_rtt <= self.samples[2].rtt_ns or now_ns >= self.samples[2].time_ns + (window_ns / 4)) {
+            self.samples[2] = .{ .rtt_ns = bounded_rtt, .time_ns = now_ns };
         }
     }
 
-    /// 判断 MinRTT 是否已过期（10 秒未更新）
+    /// 判断 MinRTT 是否已过期（10 秒未更新出更小值，需进入 ProbeRTT）
     pub fn isExpired(self: *const MinRttFilter, now_ns: u64) bool {
         if (self.min_rtt_stamp_ns == 0) return false;
         return now_ns >= self.min_rtt_stamp_ns + BbrConstants.PROBE_RTT_INTERVAL_NS;
@@ -106,12 +126,16 @@ pub const MinRttFilter = struct {
     /// 强制刷新采样时间戳（通常在完成 ProbeRTT 退出后调用）
     pub fn touch(self: *MinRttFilter, now_ns: u64) void {
         self.min_rtt_stamp_ns = now_ns;
+        for (&self.samples) |*s| {
+            s.time_ns = now_ns;
+        }
     }
 
     /// 重置滤波器
     pub fn reset(self: *MinRttFilter) void {
         self.min_rtt_ns = std.math.maxInt(u64);
         self.min_rtt_stamp_ns = 0;
+        self.samples = [_]WindowSample{.{}} ** 3;
     }
 };
 

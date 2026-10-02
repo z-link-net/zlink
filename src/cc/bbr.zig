@@ -68,6 +68,8 @@ pub const Bbr = struct {
 
     /// 上次处理 ECN CE 拥塞信号的时间戳 (ns)
     last_ecn_stamp_ns: u64 = 0,
+    /// 是否启用平滑 Pacing Gain 轮换模式 (方案 07C: 第一相位 1.15，第二相位 0.85，抗过冲抗抖动)
+    smooth_pacing: bool = true,
 
     /// 初始化 BBR 实例
     pub fn init(mss: u32, now_ns: u64) Bbr {
@@ -83,6 +85,7 @@ pub const Bbr = struct {
             .pacer = Pacer.init(initial_rate, mss * 2, now_ns),
             .now_ns = now_ns,
             .last_ecn_stamp_ns = 0,
+            .smooth_pacing = true,
         };
         return b;
     }
@@ -242,9 +245,14 @@ pub const Bbr = struct {
             },
             .probe_bw => {
                 // ProbeBW 阶段巡航：每个 RTT 轮次轮转一个 Pacing Gain 相位
-                if (round_ended) {
-                    self.probe_bw_phase = (self.probe_bw_phase + 1) % BbrConstants.PROBE_BW_PACING_GAINS.len;
-                    self.pacing_gain = BbrConstants.PROBE_BW_PACING_GAINS[self.probe_bw_phase];
+                // 引入最小驻留窗口与抗抖动机制（min_rtt 与 PROBE_BW_MIN_PHASE_DURATION_NS 的较大值）
+                const min_rtt = self.min_rtt_filter.get();
+                const min_dwell = @max(min_rtt, BbrConstants.PROBE_BW_MIN_PHASE_DURATION_NS);
+                if (round_ended and (self.now_ns >= self.probe_bw_phase_stamp_ns + min_dwell)) {
+                    const gains = if (self.smooth_pacing) &BbrConstants.PROBE_BW_SMOOTH_GAINS else &BbrConstants.PROBE_BW_PACING_GAINS;
+                    self.probe_bw_phase = (self.probe_bw_phase + 1) % gains.len;
+                    self.probe_bw_phase_stamp_ns = self.now_ns;
+                    self.pacing_gain = gains[self.probe_bw_phase];
                     self.cwnd_gain = BbrConstants.CWND_GAIN;
                 }
             },
@@ -277,10 +285,12 @@ pub const Bbr = struct {
     }
 
     /// 进入 ProbeBW 阶段
-    fn enterProbeBw(self: *Bbr) void {
+    pub fn enterProbeBw(self: *Bbr) void {
         self.mode = .probe_bw;
         self.probe_bw_phase = 0;
-        self.pacing_gain = BbrConstants.PROBE_BW_PACING_GAINS[0];
+        self.probe_bw_phase_stamp_ns = self.now_ns;
+        const gains = if (self.smooth_pacing) &BbrConstants.PROBE_BW_SMOOTH_GAINS else &BbrConstants.PROBE_BW_PACING_GAINS;
+        self.pacing_gain = gains[0];
         self.cwnd_gain = BbrConstants.CWND_GAIN;
     }
 

@@ -102,6 +102,11 @@ pub fn ecn(hdr: *const Ipv4Hdr) u8 {
     return hdr.dscp_ecn & 0x03;
 }
 
+/// 获取标准 ECN 字段枚举 (RFC 3168 §5)
+pub fn ecnField(hdr: *const Ipv4Hdr) core.EcnField {
+    return @enumFromInt(@as(u2, @truncate(hdr.dscp_ecn & 0x03)));
+}
+
 /// 检查是否为分片
 /// Check if packet is fragmented
 /// 参数 hdr: IP头指针
@@ -309,6 +314,19 @@ pub fn buildHeader(src: core.Ipv4Addr, dst: core.Ipv4Addr, proto: u8, payload_le
         .src = src,
         .dst = dst,
     };
+}
+
+/// 构建带有指定 DSCP 与 ECN 字段的 IPv4 头
+pub fn buildHeaderWithDscpEcn(
+    src: core.Ipv4Addr,
+    dst: core.Ipv4Addr,
+    proto: u8,
+    payload_len: u16,
+    dscp_ecn: u8,
+) Ipv4Hdr {
+    var hdr = buildHeader(src, dst, proto, payload_len);
+    hdr.dscp_ecn = dscp_ecn;
+    return hdr;
 }
 
 test "ipv4 header length" {

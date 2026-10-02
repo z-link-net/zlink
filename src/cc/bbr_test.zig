@@ -204,3 +204,46 @@ test "BBR: state machine transitions and trait integration" {
         try testing.expectEqual(mss * BbrConstants.MIN_CWND_SEGMENTS, cc.cwnd(cc.ctx));
     }
 }
+
+test "Bbr: ECN congestion mark in ProbeBW smoothly scales pacing_gain and respects debounce" {
+    const mss: u32 = 1460;
+    var now_ns: u64 = 1_000_000_000;
+    var bbr = Bbr.init(mss, now_ns);
+    var cc = bbr.interface();
+
+    // 驱动状态机进入 ProbeBW 阶段
+    const rtt = 20 * std.time.ns_per_ms;
+    var round: usize = 0;
+    while (round < 15) : (round += 1) {
+        now_ns += rtt;
+        cc.on_ack(cc.ctx, rtt, mss * 10, now_ns);
+    }
+    try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
+
+    bbr.pacing_gain = 1.0;
+    const initial_gain = bbr.pacing_gain;
+    const initial_cwnd = bbr.cwnd_val;
+
+    // 1. 注入 ECN 拥塞通知 (调用 onEcn)
+    now_ns += rtt;
+    cc.onEcn(now_ns);
+
+    // 验证 pacing_gain 与 cwnd 平滑下调约 15%
+    try testing.expect(bbr.pacing_gain < initial_gain);
+    try testing.expect(bbr.pacing_gain >= 0.75); // 不得低于安全底线 0.75
+    try testing.expect(bbr.cwnd_val < initial_cwnd);
+
+    const reduced_gain = bbr.pacing_gain;
+
+    // 2. 紧接着在去抖窗口内 (1ms 之后) 再次收到 ECN 信号，应当去抖忽略
+    cc.onEcn(now_ns + 1 * std.time.ns_per_ms);
+    try testing.expectEqual(reduced_gain, bbr.pacing_gain);
+
+    // 3. 超过去抖窗口后多次注入，允许进一步平滑下调，但绝不低于 0.75
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        now_ns += 50 * std.time.ns_per_ms;
+        cc.onEcn(now_ns);
+    }
+    try testing.expect(bbr.pacing_gain >= 0.75);
+}

@@ -24,6 +24,22 @@ pub const Proto = enum(u8) {
     udp = 0x11,
 };
 
+/// ECN 显式拥塞通知字段 (RFC 3168 §5)
+pub const EcnField = enum(u2) {
+    not_ect = 0b00,
+    ect_1 = 0b01,
+    ect_0 = 0b10,
+    ce = 0b11,
+
+    pub inline fn isCongestionExperienced(self: EcnField) bool {
+        return self == .ce;
+    }
+
+    pub inline fn isEcnCapable(self: EcnField) bool {
+        return self == .ect_0 or self == .ect_1;
+    }
+};
+
 /// 错误码定义
 /// Error code definitions
 pub const Error = error{

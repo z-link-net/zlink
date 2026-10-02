@@ -466,6 +466,118 @@ test "engine ingestFrame updates ndp cache from icmpv6 router advert" {
     try testing.expectEqualSlices(u8, &src_mac, &mac);
 }
 
+test "engine ingestFrame responds to icmpv6 neighbor solicitation with neighbor advertisement" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    const my_ipv6: types.Ipv6Addr = [_]u8{ 0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x48 };
+    const my_mac = [_]u8{ 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    cfg.ipv6_addr = my_ipv6;
+    cfg.iface.mac = my_mac;
+
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    // 构造请求本机 IPv6 的 Neighbor Solicitation (Type 135)
+    // 包含 Option 1 (SLLAO, 8字节)
+    // 长度: 14 (L2) + 40 (L3) + 24 (NS) + 8 (SLLAO) = 86 字节
+    var frame: [14 + 40 + 32]u8 = [_]u8{0} ** (14 + 40 + 32);
+    const peer_mac = [_]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    const peer_ipv6: types.Ipv6Addr = [_]u8{ 0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+
+    // L2 Ethernet
+    @memcpy(frame[0..6], &my_mac);
+    @memcpy(frame[6..12], &peer_mac);
+    frame[12] = 0x86;
+    frame[13] = 0xdd;
+
+    // L3 IPv6
+    frame[14] = 0x60; // Version 6
+    frame[18] = 0x00; // Payload len MSB
+    frame[19] = 32; // Payload len LSB (24 + 8)
+    frame[20] = 58; // Next header: ICMPv6
+    frame[21] = 255; // Hop limit
+    @memcpy(frame[22..38], &peer_ipv6);
+    @memcpy(frame[38..54], &my_ipv6);
+
+    // L4 ICMPv6 NS
+    frame[54] = 135; // Type: Neighbor Solicitation
+    frame[55] = 0; // Code: 0
+    frame[56] = 0; // Checksum placeholder
+    frame[57] = 0;
+    // bytes 58..62: reserved (0)
+    // bytes 62..78: target address (my_ipv6)
+    @memcpy(frame[62..78], &my_ipv6);
+    // bytes 78..86: Option 1 Source Link-Layer Address Option
+    frame[78] = 1; // Option Type 1
+    frame[79] = 1; // Option Len 1 (8 bytes)
+    @memcpy(frame[80..86], &peer_mac);
+
+    // 计算校验和
+    var l4_buf = buffer_mod.Buffer{
+        .buf_addr = &frame,
+        .data_off = 14 + 40,
+        .data_len = 32,
+        .buf_len = frame.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    const csum = ~icmpv6_mod.checksumIpv6(peer_ipv6, my_ipv6, buffer_mod.sliceConst(&l4_buf));
+    frame[56] = @truncate(csum >> 8);
+    frame[57] = @truncate(csum);
+
+    try ingestOneForTest(&engine, frame[0..]);
+
+    // 1. 验证已从 SLLAO 学习到 peer 的 NDP 缓存条目
+    const learned_mac = engine.getNdpCache().lookup(peer_ipv6, 0);
+    try testing.expect(learned_mac != null);
+    try testing.expectEqualSlices(u8, &peer_mac, &learned_mac.?);
+
+    // 2. 验证引擎向 tx_ring 推送了对应的 Neighbor Advertisement (Type 136) 回复
+    var reply_buf: [256]u8 = undefined;
+    const reply_len = try engine.writeNextTx(reply_buf[0..]);
+    try testing.expect(reply_len >= 14 + 40 + 24 + 8);
+
+    // 验证回复帧的目标 MAC 与 源 MAC
+    try testing.expectEqualSlices(u8, &peer_mac, reply_buf[0..6]);
+    try testing.expectEqualSlices(u8, &my_mac, reply_buf[6..12]);
+    try testing.expectEqual(@as(u16, 0x86dd), std.mem.readInt(u16, reply_buf[12..14][0..2], .big));
+
+    // 验证回复帧的 IPv6 头部
+    try testing.expectEqual(@as(u8, 58), reply_buf[14 + 6]); // next header = ICMPv6
+    try testing.expectEqualSlices(u8, &my_ipv6, reply_buf[14 + 8 .. 14 + 24]);
+    try testing.expectEqualSlices(u8, &peer_ipv6, reply_buf[14 + 24 .. 14 + 40]);
+
+    // 验证回复帧为 ICMPv6 NA (Type 136) 且 Target 为 my_ipv6
+    const icmp_offset = 14 + 40;
+    try testing.expectEqual(@as(u8, 136), reply_buf[icmp_offset]); // Type 136 NA
+    try testing.expectEqual(@as(u8, 0), reply_buf[icmp_offset + 1]); // Code 0
+    try testing.expectEqualSlices(u8, &my_ipv6, reply_buf[icmp_offset + 8 .. icmp_offset + 24]);
+
+    // 验证回复帧校验和正确性
+    var na_l4_buf = buffer_mod.Buffer{
+        .buf_addr = &reply_buf,
+        .data_off = icmp_offset,
+        .data_len = @intCast(reply_len - icmp_offset),
+        .buf_len = reply_buf.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+    };
+    try testing.expectEqual(@as(u16, 0xFFFF), icmpv6_mod.checksumIpv6(my_ipv6, peer_ipv6, buffer_mod.sliceConst(&na_l4_buf)));
+}
+
 // 测试引擎在缺少 RX_CSUM_OK 标志时丢弃校验和错误的 UDP 报文
 test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {
     const testing = std.testing;
@@ -1383,7 +1495,7 @@ test "engine connect6 aligns with connect handshake semantics" {
     try testing.expectEqual(EventL3Proto.ipv6, meta.l3_proto);
     try testing.expect(meta.l4_proto != null);
     try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
-    try testing.expectEqual(tcp_mod.TCP_FLAG_SYN, meta.tcp_flags);
+    try testing.expectEqual(tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR, meta.tcp_flags);
     try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
 
     // 未建立前数据发送应阻塞
@@ -2215,4 +2327,140 @@ test "engine close drains rx ring buffers and pool usage returns" {
     drainTxForTest(&engine);
 
     try testing.expectEqual(baseline, engine.getPool().available());
+}
+
+test "engine tcp RFC 3168 ECN handshake negotiation and SYN-ACK ECE reply" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    _ = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    // 构造带有 ECN 协商标志（SYN | ECE | CWR = 0xC2）的 SYN 包
+    var syn_frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x50,
+        tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+    try ingestOneForTest(&engine, syn_frame[0..]);
+
+    // 验证服务端回应的 SYN-ACK 包含 SYN | ACK | ECE（且无 CWR）
+    const synack_buf = engine.tx.tx_ring.pop() orelse return error.TestUnexpectedResult;
+    defer engine.getPool().free(synack_buf);
+
+    const frame_data = synack_buf.buf_addr[synack_buf.data_off .. synack_buf.data_off + synack_buf.data_len];
+    const tcp_flags = frame_data[14 + 20 + 13];
+    try testing.expectEqual(tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE, tcp_flags);
+}
+
+test "engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CWR" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+
+    // 1. 三次握手完成并开启 ECN
+    const client_port: u16 = 0x2345;
+    const client_seq: u32 = 100;
+    var handshake_frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        0x1f, 0x90, @as(u8, @truncate(client_seq >> 24)), @as(u8, @truncate(client_seq >> 16)), @as(u8, @truncate(client_seq >> 8)), @as(u8, @truncate(client_seq)),
+        0x00, 0x00, 0x00, 0x00, 0x50,
+        tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    };
+    try ingestOneForTest(&engine, handshake_frame[0..]);
+    drainTxForTest(&engine);
+
+    // 握手第三步 ACK
+    const cookie = syn_cookie.SynCookie.init(engine.syn_cookie_key, engine.cfg.tcp.syn_cookie_slot_seconds, engine.cfg.tcp.syn_cookie_accepted_slots);
+    const slot = cookie.getTimestampSlot(engine.last_now_ns);
+    const isn = cookie.generate(0xC0A80101, 0xC0A80102, client_port, 8080, slot);
+    handshake_frame[47] = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE;
+    const ack_seq = client_seq +% 1;
+    handshake_frame[38] = @truncate(ack_seq >> 24);
+    handshake_frame[39] = @truncate(ack_seq >> 16);
+    handshake_frame[40] = @truncate(ack_seq >> 8);
+    handshake_frame[41] = @truncate(ack_seq);
+    const ack_num = isn +% 1;
+    handshake_frame[42] = @truncate(ack_num >> 24);
+    handshake_frame[43] = @truncate(ack_num >> 16);
+    handshake_frame[44] = @truncate(ack_num >> 8);
+    handshake_frame[45] = @truncate(ack_num);
+    try ingestOneForTest(&engine, handshake_frame[0..]);
+
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+    drainTxForTest(&engine);
+
+    const session = engine.sessions.getByConnHandle(conn).?;
+    const ctrl = engine.sessions.getTcpCtrl(session);
+    try testing.expect(ctrl.ecn_enabled);
+
+    // 2. 注入带有 CE 标记 (IPv4 TOS = 0x03) 的数据包
+    var ce_data_frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00,
+        0x45, 0x03, // TOS = 0x03 (ECN CE)
+        0x00, 0x2d,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        0x1f, 0x90, @as(u8, @truncate(ack_seq >> 24)), @as(u8, @truncate(ack_seq >> 16)), @as(u8, @truncate(ack_seq >> 8)), @as(u8, @truncate(ack_seq)),
+        @as(u8, @truncate(ack_num >> 24)), @as(u8, @truncate(ack_num >> 16)), @as(u8, @truncate(ack_num >> 8)), @as(u8, @truncate(ack_num)),
+        0x50, tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        'd', 'a', 't', 'a', '!',
+    };
+    try ingestOneForTest(&engine, ce_data_frame[0..]);
+    _ = engine.pollEvent();
+
+    // 验证服务端回显 ECE 标志为 true
+    try testing.expect(ctrl.ecn_echo);
+
+    // 验证发出的 ACK 报文携带 TCP ECE 标志位
+    const ack_buf = engine.tx.tx_ring.pop() orelse return error.TestUnexpectedResult;
+    defer engine.getPool().free(ack_buf);
+    const ack_frame_data = ack_buf.buf_addr[ack_buf.data_off .. ack_buf.data_off + ack_buf.data_len];
+    try testing.expect((ack_frame_data[14 + 20 + 13] & tcp_mod.TCP_FLAG_ECE) != 0);
+
+    // 3. 对端回复带有 CWR 标志位的数据报文，接收端应当清除 ecn_echo
+    var cwr_frame = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00,
+        0x45, 0x00, // TOS = 0x00
+        0x00, 0x2d,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x6a,
+        @as(u8, @truncate(ack_num >> 24)), @as(u8, @truncate(ack_num >> 16)), @as(u8, @truncate(ack_num >> 8)), @as(u8, @truncate(ack_num)),
+        0x50, tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_CWR,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        'c', 'w', 'r', '!', '!',
+    };
+    try ingestOneForTest(&engine, cwr_frame[0..]);
+    _ = engine.pollEvent();
+
+    // 验证 ecn_echo 已被正确清除
+    try testing.expect(!ctrl.ecn_echo);
 }

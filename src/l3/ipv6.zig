@@ -139,6 +139,21 @@ pub fn trafficClass(hdr: *const Ipv6Hdr) u8 {
     return @as(u8, @truncate((hdr.ver_tc_flow0 >> 4) & 0xFF));
 }
 
+/// 获取DSCP值 (RFC 2474: 前 6 位)
+pub fn dscp(hdr: *const Ipv6Hdr) u8 {
+    return (trafficClass(hdr) >> 2) & 0x3F;
+}
+
+/// 获取ECN值 (RFC 3168: 后 2 位)
+pub fn ecn(hdr: *const Ipv6Hdr) u8 {
+    return trafficClass(hdr) & 0x03;
+}
+
+/// 获取标准 ECN 字段枚举
+pub fn ecnField(hdr: *const Ipv6Hdr) core.EcnField {
+    return @enumFromInt(@as(u2, @truncate(trafficClass(hdr) & 0x03)));
+}
+
 /// 获取流标签
 /// Get flow label
 pub fn flowLabel(hdr: *const Ipv6Hdr) u32 {
@@ -273,6 +288,20 @@ pub fn writeRaw(out: *[IPV6_HDR_SIZE]u8, hdr: Ipv6Hdr) void {
 pub fn buildHeader(src: core.Ipv6Addr, dst: core.Ipv6Addr, next_header: u8, payload_len: u16) Ipv6Hdr {
     return Ipv6Hdr{
         .ver_tc_flow0 = 0x6000, // version=6, tc=0, flow0=0 (native)
+        .flow_label = 0,
+        .payload_len = payload_len,
+        .next_header = next_header,
+        .hop_limit = 64,
+        .src = src,
+        .dst = dst,
+    };
+}
+
+/// 构建带有指定 Traffic Class（含 DSCP 与 ECN）的 IPv6 头
+pub fn buildHeaderWithTc(src: core.Ipv6Addr, dst: core.Ipv6Addr, next_header: u8, payload_len: u16, tc: u8) Ipv6Hdr {
+    const ver_tc_flow0 = @as(u16, 0x6000) | (@as(u16, tc) << 4);
+    return Ipv6Hdr{
+        .ver_tc_flow0 = ver_tc_flow0,
         .flow_label = 0,
         .payload_len = payload_len,
         .next_header = next_header,

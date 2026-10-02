@@ -64,7 +64,8 @@ pub fn buildTcpSynMeta(
         .dst_port = dst_port,
         .dst_ip = dst_ip,
         .dst_ip6 = dst_ip6,
-        .tcp_flags = tcp_mod.TCP_FLAG_SYN,
+        // RFC 3168 §6.1.1: ECN-Setup SYN 报文置 ECE 与 CWR 标志位以协商 ECN 支持
+        .tcp_flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
     };
 }
 

@@ -207,6 +207,7 @@ pub fn generateSynAckFast(
     peer_mac: types.MacAddr,
     tcp_ack: u32,
     packet_headroom: u16,
+    ecn_requested: bool,
 ) ?*buffer_mod.PacketBuf {
     const enable_sack = ctx.cfg.tcp.enable_sack;
     const tcp_opt_len: u16 = if (enable_sack) 8 else 0;
@@ -262,7 +263,11 @@ pub fn generateSynAckFast(
     std.mem.writeInt(u32, hdr[tcp_off + 4 .. tcp_off + 8], isn, .big);
     std.mem.writeInt(u32, hdr[tcp_off + 8 .. tcp_off + 12], tcp_ack, .big);
     const offset_words: u4 = @intCast(tcp_hdr_len / 4);
-    std.mem.writeInt(u16, hdr[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(offset_words, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK), .big);
+    const syn_ack_flags: u8 = if (ecn_requested)
+        (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
+    else
+        (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK);
+    std.mem.writeInt(u16, hdr[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(offset_words, syn_ack_flags), .big);
     std.mem.writeInt(u16, hdr[tcp_off + 14 .. tcp_off + 16], ctx.cfg.tcp.default_ctrl_window, .big);
     std.mem.writeInt(u16, hdr[tcp_off + 16 .. tcp_off + 18], 0, .big);
     std.mem.writeInt(u16, hdr[tcp_off + 18 .. tcp_off + 20], 0, .big);
@@ -306,6 +311,7 @@ fn generateSynAckV6Fast(
     peer_mac: types.MacAddr,
     tcp_ack: u32,
     packet_headroom: u16,
+    ecn_requested: bool,
 ) ?*buffer_mod.PacketBuf {
     const enable_sack = ctx.cfg.tcp.enable_sack;
     const tcp_opt_len: u16 = if (enable_sack) 8 else 0;
@@ -339,7 +345,11 @@ fn generateSynAckV6Fast(
     std.mem.writeInt(u32, frame[tcp_off + 4 .. tcp_off + 8], isn, .big);
     std.mem.writeInt(u32, frame[tcp_off + 8 .. tcp_off + 12], tcp_ack, .big);
     const offset_words: u4 = @intCast(tcp_hdr_len / 4);
-    std.mem.writeInt(u16, frame[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(offset_words, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK), .big);
+    const syn_ack_flags: u8 = if (ecn_requested)
+        (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
+    else
+        (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK);
+    std.mem.writeInt(u16, frame[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(offset_words, syn_ack_flags), .big);
     std.mem.writeInt(u16, frame[tcp_off + 14 .. tcp_off + 16], ctx.cfg.tcp.default_ctrl_window, .big);
     std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], 0, .big);
     std.mem.writeInt(u16, frame[tcp_off + 18 .. tcp_off + 20], 0, .big);
@@ -434,6 +444,18 @@ pub fn processTcpAck(
     }
 
     const conn_cc = tcp_ctrl.getCc(cc);
+
+    // RFC 3168 §6.1.2: 发送端收到 ECE 标志时，调用拥塞控制下调速率并标记需要发送 CWR
+    if (tcp_ctrl.ecn_enabled) {
+        if ((tcp.flags & tcp_mod.TCP_FLAG_ECE) != 0) {
+            conn_cc.onEcn(now_ns);
+            tcp_ctrl.cwr_needed = true;
+        }
+        if ((tcp.flags & tcp_mod.TCP_FLAG_CWR) != 0) {
+            tcp_ctrl.ecn_echo = false;
+        }
+    }
+
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
         notifyLoss(conn_cc, .dup_ack);
         if (conn_cc.algo == .newreno) {
@@ -689,6 +711,11 @@ pub fn enqueueTemplatedAck(
             const tcp_off = 14 + 20;
             std.mem.writeInt(u32, frame[tcp_off + 4 ..][0..4], seq_num, .big);
             std.mem.writeInt(u32, frame[tcp_off + 8 ..][0..4], ack_num, .big);
+            const ack_flags: u8 = if (tcp_ctrl.ecn_enabled and tcp_ctrl.ecn_echo)
+                (tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
+            else
+                tcp_mod.TCP_FLAG_ACK;
+            frame[tcp_off + 13] = ack_flags;
             std.mem.writeInt(u16, frame[tcp_off + 14 ..][0..2], @intCast(@min(tcp_ctrl.rcv_wnd, 65535)), .big);
 
             if (!self.cfg.offload.tx_tcp_checksum) {
@@ -712,6 +739,10 @@ pub fn enqueueTemplatedAck(
     }
 
     // 回退到完整构建
+    const fallback_flags: u8 = if (tcp_ctrl.ecn_enabled and tcp_ctrl.ecn_echo)
+        (tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
+    else
+        tcp_mod.TCP_FLAG_ACK;
     enqueueTcpControlPacket(
         self,
         l3_proto,
@@ -722,7 +753,7 @@ pub fn enqueueTemplatedAck(
         tcp_ctrl.dst_mac,
         seq_num,
         ack_num -% 1,
-        tcp_mod.TCP_FLAG_ACK,
+        fallback_flags,
     );
 }
 
@@ -749,6 +780,10 @@ pub fn enqueueSackAck(
         self.stats.tx_dropped_queue_full += 1;
         return;
     }
+    const sack_ack_flags: u8 = if (tcp_ctrl.ecn_enabled and tcp_ctrl.ecn_echo)
+        (tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
+    else
+        tcp_mod.TCP_FLAG_ACK;
     if (buildTcpControlPacketWithOptions(
         self.getPool(),
         self.cfg,
@@ -760,7 +795,7 @@ pub fn enqueueSackAck(
         tcp_ctrl.dst_mac,
         seq_num,
         ack_num,
-        tcp_mod.TCP_FLAG_ACK,
+        sack_ack_flags,
         helpers.packetHeadroom(self.cfg),
         opt_buf[0..opt_len],
     )) |ctrl| {
@@ -922,7 +957,7 @@ fn maybeBindTupleFromPacket(
     sessions.bindTcpConnTuple(session, dst_ip, src_ip, src_port);
 }
 
-fn perfNowNs(platform: traits.Platform) u64 {
+pub fn perfNowNs(platform: traits.Platform) u64 {
     return platform.get_time_ns(platform.ctx);
 }
 
@@ -953,15 +988,15 @@ fn slowTcpRxLog(shard_idx: u16, conn_id: u64, tcp_state: u8, packet_len: u16, tc
     });
 }
 
-inline fn probeEnabled() bool {
+pub inline fn probeEnabled() bool {
     return builtin.mode == .Debug;
 }
 
-inline fn probeNow(platform: traits.Platform, debug_mode: bool) u64 {
+pub inline fn probeNow(platform: traits.Platform, debug_mode: bool) u64 {
     return if (probeEnabled() and debug_mode) perfNowNs(platform) else 0;
 }
 
-inline fn probeAdd(platform: traits.Platform, debug_mode: bool, bucket: *u64, started_ns: u64) void {
+pub inline fn probeAdd(platform: traits.Platform, debug_mode: bool, bucket: *u64, started_ns: u64) void {
     if (probeEnabled() and debug_mode) {
         bucket.* += perfNowNs(platform) - started_ns;
     }
@@ -1177,6 +1212,24 @@ fn processMatchedSession(
     session.last_rx_ns = self.last_now_ns;
     maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
+    // RFC 3168 §6.1.3: 解析 IP 层 ECN 标记并在 TCP 会话中更新 ECE/CWR 状态
+    const pkt_ecn: types.EcnField = if (family == .ipv4 and buf.data_off >= 20)
+        @enumFromInt(@as(u2, @truncate(buf.buf_addr[buf.data_off - 19] & 0x03)))
+    else if (family == .ipv6 and buf.data_off >= 40)
+        @enumFromInt(@as(u2, @truncate((std.mem.readInt(u16, buf.buf_addr[buf.data_off - 40 .. buf.data_off - 38][0..2], .big) >> 4) & 0x03)))
+    else
+        .not_ect;
+
+    const matched_ctrl = self.sessions.getTcpCtrl(session);
+    if (matched_ctrl.ecn_enabled) {
+        if (pkt_ecn == .ce) {
+            matched_ctrl.ecn_echo = true;
+        }
+        if ((tcp.flags & tcp_mod.TCP_FLAG_CWR) != 0) {
+            matched_ctrl.ecn_echo = false;
+        }
+    }
+
     // RST 处理：立即清理会话所有资源，释放重传队列和乱序队列中的缓冲区。
     // 不清理会导致 rtx_list 中的 PacketBuf 永久泄漏（slab live 计数持续增长）。
     if ((tcp.flags & tcp_mod.TCP_FLAG_RST) != 0) {
@@ -1205,7 +1258,7 @@ fn processMatchedSession(
         updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp);
         // keep-alive 下纯 ACK 通常确认上一响应：必须推进 snd_una、释放 rtx 并
         // 收缩 RTO 定时器，否则 rtx_list 永不清理、重复 ACK 慢路径计数堆积。
-        if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una) {
+        if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una or (matched_ctrl.ecn_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0)) {
             _ = processTcpAck(
                 &self.sessions,
                 session,
@@ -1414,18 +1467,23 @@ fn processMatchedSession(
     if (session.tcp_state == .syn_sent) {
         if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and has_ack) {
             const transition = handleSynSentSynAck(session, tcp);
-            self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num +% 1;
-            self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
-            self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
+            const ctrl = self.sessions.getTcpCtrl(session);
+            ctrl.rcv_nxt = tcp.seq_num +% 1;
+            ctrl.snd_una = tcp.ack_num;
+            ctrl.snd_nxt = tcp.ack_num;
+            // RFC 3168 §6.1.1: 客户端收到服务端的 SYN-ACK，若置 ECE（未置 CWR）则 ECN 协商成功
+            if ((tcp.flags & tcp_mod.TCP_FLAG_ECE) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_CWR) == 0) {
+                ctrl.ecn_enabled = true;
+            }
             if (transition.send_ack) {
-                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, self.sessions.getTcpCtrl(session).snd_nxt, tcp.seq_num +% 1, tcp_mod.TCP_FLAG_ACK);
+                enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, ctrl.snd_nxt, tcp.seq_num +% 1, tcp_mod.TCP_FLAG_ACK);
             }
             if (transition.notify_established) {
                 outcome.event_type = .connected;
-                self.sessions.getTcpCtrl(session).initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+                ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
             }
             // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
-            updateFastPathMask(session, self.sessions.getTcpCtrl(session));
+            updateFastPathMask(session, ctrl);
             buildAckTemplate(self, session, l3_proto);
         }
     } else if (session.tcp_state == .syn_received and has_ack) {
@@ -1891,10 +1949,11 @@ pub fn handleTcpRx(
             }
             const synack_build_t0 = probeNow(self.platform, debug_mode);
             std.log.debug("ZLINK SYN received: local_port={}, remote_ip=0x{x}:{}, pending_enqueued={}", .{ tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, pending_enqueued });
+            const ecn_requested = (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) == (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR);
             const syn_ack = if (family == .ipv4)
-                generateSynAckFast(tcp_ctx, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom)
+                generateSynAckFast(tcp_ctx, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested)
             else
-                generateSynAckV6Fast(tcp_ctx, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom);
+                generateSynAckV6Fast(tcp_ctx, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested);
             if (syn_ack) |syn_ack_buf| {
                 std.log.debug("ZLINK SYN-ACK generated successfully. Pushing to tx_ring...", .{});
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
@@ -2121,6 +2180,9 @@ pub fn handleTcpRx(
                         if (self.cfg.tcp.enable_sack) {
                             tcp_ctrl.sack_permitted = true;
                         }
+                        if ((tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0) {
+                            tcp_ctrl.ecn_enabled = true;
+                        }
                         tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
                         tcp_ctrl.snd_wscale = 0;
                         tcp_ctrl.rcv_wscale = 0;
@@ -2132,7 +2194,7 @@ pub fn handleTcpRx(
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
 
                         accepted_session.state = .established;
-                        accepted_session.tcp_state = .established;
+                        _ = acceptWithSynCookie(accepted_session);
                         tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
@@ -2174,6 +2236,7 @@ pub fn handleTcpRx(
                             .peer_mac = peer_mac,
                             .rx_queue_id = self.current_rx_queue_id,
                             .conn_id = conn,
+                            .ecn_enabled = tcp_ctrl.ecn_enabled,
                         }, l3_proto)) {
                             self.pool.free(buf);
                             return;
@@ -2212,6 +2275,7 @@ pub fn handleTcpRx(
                         self.pool.free(buf);
                         return;
                     };
+                    var conn_ecn = false;
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
                         const tcp_ctrl = self.sessions.getTcpCtrl(accepted_session);
                         accepted_session.last_rx_ns = self.last_now_ns;
@@ -2222,6 +2286,10 @@ pub fn handleTcpRx(
                         if (self.cfg.tcp.enable_sack) {
                             tcp_ctrl.sack_permitted = true;
                         }
+                        if ((tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0) {
+                            tcp_ctrl.ecn_enabled = true;
+                        }
+                        conn_ecn = tcp_ctrl.ecn_enabled;
                         tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
                         tcp_ctrl.snd_wscale = 0;
                         tcp_ctrl.rcv_wscale = 0;
@@ -2232,7 +2300,7 @@ pub fn handleTcpRx(
                         accepted_session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
                         accepted_session.state = .established;
-                        accepted_session.tcp_state = .established;
+                        _ = acceptWithSynCookie(accepted_session);
                         tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
@@ -2250,6 +2318,7 @@ pub fn handleTcpRx(
                         .peer_mac = peer_mac,
                         .rx_queue_id = self.current_rx_queue_id,
                         .conn_id = conn,
+                        .ecn_enabled = conn_ecn,
                     }, l3_proto)) {
                         self.pool.free(buf);
                         return;

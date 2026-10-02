@@ -78,6 +78,7 @@ pub const PendingAccept = struct {
     rx_queue_id: u16 = 0,
     /// P0-FIX 2026-08-04: 已预建 session 的 conn handle（SYN Cookie 纯 ACK 路径）。
     conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
+    ecn_enabled: bool = false,
 };
 
 /// 最大等待接受连接数 (单连接维度的backlog槽位数，解耦后支持 65536)
@@ -116,6 +117,12 @@ pub const TcpSession = struct {
     fast_retx_sent: bool = false,
     /// 是否启用 SACK
     sack_permitted: bool = false,
+    /// RFC 3168 ECN 支持协商状态（三次握手均通告 ECN）
+    ecn_enabled: bool = false,
+    /// 接收端收到 CE 标记后需要向发送方回显 ECE 标志
+    ecn_echo: bool = false,
+    /// 发送端收到 ECE 标志后已降低发送速率，需要在后续数据报文中设置 CWR 标志通知对端
+    cwr_needed: bool = false,
     /// 重传超时时间 (ns)
     rto: u64 = 0,
     /// 平滑 RTT
@@ -456,7 +463,11 @@ pub const TcpProtocolTableV6 = struct {
     /// 计算 IPv6 连接的哈希值
     pub fn hashKey(self: *const TcpProtocolTableV6, key: types.PcbKeyV6, seed: [16]u8) u32 {
         var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&key));
+        h.update(std.mem.asBytes(&key.proto));
+        h.update(&key.local_ip);
+        h.update(std.mem.asBytes(&key.local_port));
+        h.update(&key.remote_ip);
+        h.update(std.mem.asBytes(&key.remote_port));
         h.update(&seed);
         return @as(u32, @intCast(h.final() & self.mask));
     }

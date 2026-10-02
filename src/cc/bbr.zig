@@ -66,6 +66,9 @@ pub const Bbr = struct {
     /// 模拟或外部注入的当前单调时间 (ns)
     now_ns: u64 = 0,
 
+    /// 上次处理 ECN CE 拥塞信号的时间戳 (ns)
+    last_ecn_stamp_ns: u64 = 0,
+
     /// 初始化 BBR 实例
     pub fn init(mss: u32, now_ns: u64) Bbr {
         const initial_cwnd = mss * BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS;
@@ -79,6 +82,7 @@ pub const Bbr = struct {
             .pacing_rate_bps = initial_rate,
             .pacer = Pacer.init(initial_rate, mss * 2, now_ns),
             .now_ns = now_ns,
+            .last_ecn_stamp_ns = 0,
         };
         return b;
     }
@@ -95,6 +99,7 @@ pub const Bbr = struct {
             .cwnd = ccCwnd,
             .can_send = ccCanSend,
             .on_packet_sent = ccOnPacketSent,
+            .on_ecn = ccOnEcn,
         };
     }
 
@@ -110,6 +115,12 @@ pub const Bbr = struct {
         const self: *Bbr = @ptrCast(@alignCast(ctx));
         const t = if (now_ns > 0) now_ns else self.now_ns;
         self.pacer.onPacketSent(pkt_len, t);
+    }
+
+    /// 收到 ECN 显式拥塞通知信号 (ECE 标志或 IP CE 标记)
+    fn ccOnEcn(ctx: *anyopaque, now_ns: u64) void {
+        const self: *Bbr = @ptrCast(@alignCast(ctx));
+        self.onEcnCongestionMark(now_ns);
     }
 
     /// 重新初始化拥塞控制状态
@@ -335,5 +346,37 @@ pub const Bbr = struct {
         const target_pacing_rate = @as(u64, @intFromFloat(float_bw * self.pacing_gain));
         self.pacing_rate_bps = @max(target_pacing_rate, 1000); // 至少 1KB/s 保底
         self.pacer.setRate(self.pacing_rate_bps);
+    }
+
+    /// 处理 ECN 显式拥塞通知标记 (RFC 3168 / RFC draft-cardwell-iccrg-bbr-congestion-control-02)
+    pub fn onEcnCongestionMark(self: *Bbr, now_ns: u64) void {
+        const t = if (now_ns > 0) now_ns else self.now_ns;
+        // 去抖机制：在半个最小 RTT 或 10ms 窗口内仅响应一次，防止连续 ACK 带来级联过度衰减
+        const min_rtt = self.min_rtt_filter.get();
+        const debounce_ns = @max(10 * std.time.ns_per_ms, min_rtt / 2);
+        if (self.last_ecn_stamp_ns != 0 and t < self.last_ecn_stamp_ns + debounce_ns) {
+            return;
+        }
+        self.last_ecn_stamp_ns = t;
+
+        // 在 ProbeBW 状态下动态平滑下调 pacing_gain 15%（安全边界下限 0.75，禁止越界放大）
+        const cut_factor: f32 = 0.85;
+        if (self.mode == .probe_bw) {
+            self.pacing_gain = @max(0.75, self.pacing_gain * cut_factor);
+        }
+
+        // 适度下调 inflight 拥塞窗口 (15%)，保底为 2 个 MSS
+        const min_cwnd = self.mss * 2;
+        const reduced_cwnd = @as(u32, @intFromFloat(@as(f32, @floatFromInt(self.cwnd_val)) * cut_factor));
+        self.cwnd_val = @max(min_cwnd, reduced_cwnd);
+
+        // 重新同步到 Pacer
+        const btlbw = self.btlbw_filter.get();
+        if (btlbw > 0) {
+            const float_bw: f32 = @floatFromInt(btlbw);
+            const target_rate = @as(u64, @intFromFloat(float_bw * self.pacing_gain));
+            self.pacing_rate_bps = @max(target_rate, 1000);
+            self.pacer.setRate(self.pacing_rate_bps);
+        }
     }
 };

@@ -124,6 +124,58 @@ pub fn handleIcmpv6Echo(
     return reply;
 }
 
+/// 处理 ICMPv6 邻居请求 (Neighbor Solicitation, RFC 4861 §7.2.4)
+/// 当收到的 NS 目标地址为本机 IPv6 地址时，构造并返回 Neighbor Advertisement (NA)；否则返回 null
+pub fn handleIcmpv6NeighborSolicit(
+    ctx: IcmpCtx,
+    buf: *buffer_mod.PacketBuf,
+    src_ip: types.Ipv6Addr,
+    peer_mac: types.MacAddr,
+    my_ip: types.Ipv6Addr,
+) ?*buffer_mod.PacketBuf {
+    const icmp_mod = @import("../l3/icmpv6.zig");
+    const data = buffer_mod.sliceConst(buf);
+    if (data.len < 24) return null;
+
+    var target_ip: types.Ipv6Addr = undefined;
+    @memcpy(&target_ip, data[8..24]);
+
+    // 只对请求本机 IPv6 地址的 NS 做出响应
+    if (!std.mem.eql(u8, &target_ip, &my_ip)) {
+        return null;
+    }
+
+    var reply = ctx.pool.alloc(0, 0) catch return null;
+    reply.data_off = ctx.packet_headroom;
+    reply.data_len = 0;
+
+    const is_unspec = ipv6_mod.isUnspecified(src_ip);
+    // RFC 4861 §7.2.4:
+    // 如果源地址是未指定地址(::)（如 DAD 重复地址检测探测），
+    // 则 NA 必须发送到所有节点组播地址 ff02::1，且 Solicited 标志必须为 0。
+    // 否则，单播发送给源地址，Solicited 标志置 1。
+    const dst_ip = if (is_unspec) icmp_mod.ALL_NODES_MULTICAST_IP else src_ip;
+    const dst_mac = if (is_unspec) icmp_mod.ALL_NODES_MULTICAST_MAC else peer_mac;
+    const solicited = !is_unspec;
+
+    icmp_mod.buildNeighborAdvertWithIpv6(my_ip, dst_ip, my_ip, ctx.cfg.iface.mac, false, solicited, reply) catch {
+        ctx.pool.free(reply);
+        return null;
+    };
+
+    ipv6_mod.write(reply, ipv6_mod.buildHeader(my_ip, dst_ip, ipv6_mod.IPV6_NEXT_ICMPV6, @intCast(reply.data_len))) catch {
+        ctx.pool.free(reply);
+        return null;
+    };
+
+    ethernet.buildFrame(reply, dst_mac, ctx.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6) catch {
+        ctx.pool.free(reply);
+        return null;
+    };
+
+    return reply;
+}
+
 /// 检查 ICMP 速率限制
 pub fn shouldRateLimitIcmp(
     rx_frames: u64,

@@ -204,6 +204,8 @@ pub const TxFrameMeta = struct {
     tcp_flags: u8 = 0,
     tcp_seq_num: u32 = 0,
     tcp_ack_num: u32 = 0,
+    /// RFC 3168 IP 层 ECN 字段（默认 not_ect）
+    ip_ecn: core.EcnField = .not_ect,
     /// 已解析的目标 MAC：非 null 时 serializeTx 直接使用，跳过 ARP 查找
     dst_mac: ?core.MacAddr = null,
 };

@@ -444,6 +444,22 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
 
     var hdr_buf: *buffer_mod.PacketBuf = undefined;
 
+    const tcp_ctrl = if (l4_proto == .tcp) self.sessions.getTcpCtrl(session) else null;
+    var tcp_flags: u8 = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH;
+    var ip_ecn: types.EcnField = .not_ect;
+    if (tcp_ctrl) |ctrl| {
+        if (ctrl.ecn_enabled) {
+            ip_ecn = .ect_0;
+            if (ctrl.ecn_echo) {
+                tcp_flags |= tcp_mod.TCP_FLAG_ECE;
+            }
+            if (ctrl.cwr_needed) {
+                tcp_flags |= tcp_mod.TCP_FLAG_CWR;
+                ctrl.cwr_needed = false;
+            }
+        }
+    }
+
     const meta = TxFrameMeta{
         .frame_len = frame_len,
         .payload_len = payload_len,
@@ -453,14 +469,14 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         .dst_port = sessionRemotePort(session),
         .dst_ip = sessionRemoteIpv4(session),
         .dst_ip6 = sessionRemoteIpv6(self, session),
-        .tcp_flags = tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
+        .tcp_flags = tcp_flags,
         .tcp_seq_num = self.sessions.getTcpCtrl(session).snd_nxt,
         .tcp_ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
+        .ip_ecn = ip_ecn,
         .tx_ol_flags = data_buf.ol_flags,
         .dst_mac = if (l4_proto == .tcp) self.sessions.getTcpCtrl(session).dst_mac else null,
     };
 
-    const tcp_ctrl = if (l4_proto == .tcp) self.sessions.getTcpCtrl(session) else null;
     if (l4_proto == .tcp and tcp_ctrl.?.ack_template_valid and l3_proto == .ipv4) {
         // FAST PATH: 使用预构建模板
         if (data_buf.data_off >= header_len) {
@@ -481,6 +497,9 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         std.mem.writeInt(u32, frame[38..42], meta.tcp_seq_num, .big);
         std.mem.writeInt(u32, frame[42..46], meta.tcp_ack_num, .big);
         frame[47] = meta.tcp_flags;
+        if (meta.ip_ecn != .not_ect) {
+            frame[15] = (frame[15] & 0xFC) | @intFromEnum(meta.ip_ecn);
+        }
 
         if (!self.cfg.offload.tx_tcp_checksum) {
             const tcp_off = 14 + 20;

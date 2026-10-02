@@ -91,7 +91,11 @@ pub const UdpProtocolTableV6 = struct {
     /// 计算 IPv6 UDP 连接的哈希值
     pub fn hashKey(self: *const UdpProtocolTableV6, key: types.PcbKeyV6, seed: [16]u8) u32 {
         var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&key));
+        h.update(std.mem.asBytes(&key.proto));
+        h.update(&key.local_ip);
+        h.update(std.mem.asBytes(&key.local_port));
+        h.update(&key.remote_ip);
+        h.update(std.mem.asBytes(&key.remote_port));
         h.update(&seed);
         return @as(u32, @intCast(h.final() & self.mask));
     }

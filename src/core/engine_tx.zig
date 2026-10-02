@@ -97,12 +97,15 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
                 .tcp   => @intFromEnum(types.Proto.tcp),
                 .icmpv6 => return types.Error.NotSupported,
             };
-            const ip_hdr = ipv4_mod.buildHeader(
+            var ip_hdr = ipv4_mod.buildHeader(
                 cfg.iface.ip,
                 meta.dst_ip orelse 0,
                 proto,
                 l4_hdr_len + meta.payload_len,
             );
+            if (meta.ip_ecn != .not_ect) {
+                ip_hdr.dscp_ecn = (ip_hdr.dscp_ecn & 0xFC) | @intFromEnum(meta.ip_ecn);
+            }
             const use_ip_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_IP_CSUM) != 0 or
                                    cfg.offload.tx_ip_checksum;
             var ip_bytes: [ipv4_mod.IPV4_HDR_MIN_SIZE]u8 = undefined;
@@ -118,7 +121,10 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
             };
             const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
             const dst6 = meta.dst_ip6 orelse return types.Error.Invalid;
-            const ip6_hdr = ipv6_mod.buildHeader(src6, dst6, next_header, l4_hdr_len + meta.payload_len);
+            var ip6_hdr = ipv6_mod.buildHeader(src6, dst6, next_header, l4_hdr_len + meta.payload_len);
+            if (meta.ip_ecn != .not_ect) {
+                ip6_hdr.ver_tc_flow0 = (ip6_hdr.ver_tc_flow0 & ~@as(u16, 0x0030)) | (@as(u16, @intFromEnum(meta.ip_ecn)) << 4);
+            }
             var ip6_bytes: [ipv6_mod.IPV6_HDR_SIZE]u8 = undefined;
             ipv6_mod.writeRaw(&ip6_bytes, ip6_hdr);
             @memcpy(out[off .. off + ipv6_mod.IPV6_HDR_SIZE], &ip6_bytes);

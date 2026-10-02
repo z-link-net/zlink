@@ -51,6 +51,8 @@ pub const CongestionControl = struct {
     can_send: ?*const fn (ctx: *anyopaque, now_ns: u64) bool = null,
     /// 可选扩展：通知发包节奏器已发送一个报文，用于更新令牌桶
     on_packet_sent: ?*const fn (ctx: *anyopaque, pkt_len: u32, now_ns: u64) void = null,
+    /// 可选扩展：收到 ECN 显式拥塞通知 (ECE 标志或 IP CE 标记)
+    on_ecn: ?*const fn (ctx: *anyopaque, now_ns: u64) void = null,
 
     pub inline fn canSend(self: CongestionControl, now_ns: u64) bool {
         if (self.can_send) |f| return f(self.ctx, now_ns);
@@ -59,6 +61,10 @@ pub const CongestionControl = struct {
 
     pub inline fn onPacketSent(self: CongestionControl, pkt_len: u32, now_ns: u64) void {
         if (self.on_packet_sent) |f| f(self.ctx, pkt_len, now_ns);
+    }
+
+    pub inline fn onEcn(self: CongestionControl, now_ns: u64) void {
+        if (self.on_ecn) |f| f(self.ctx, now_ns);
     }
 };
 

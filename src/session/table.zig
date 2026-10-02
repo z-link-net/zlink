@@ -91,13 +91,13 @@ pub const SessionTable = struct {
     /// 查找统计开关
     lookup_stats_enabled: bool = true,
     /// 查找命中次数
-    lookup_hits: u64 = 0,
+    lookup_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 查找未命中次数
-    lookup_misses: u64 = 0,
+    lookup_misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 监听器查找命中次数
-    listener_lookup_hits: u64 = 0,
+    listener_lookup_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 监听器查找未命中次数
-    listener_lookup_misses: u64 = 0,
+    listener_lookup_misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     /// 下一个 Socket ID
     next_socket_id: u32 = 1,
@@ -142,22 +142,22 @@ pub const SessionTable = struct {
 
     inline fn recordLookupHit(self: *const SessionTable) void {
         const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) mutable.lookup_hits += 1;
+        if (mutable.lookup_stats_enabled) _ = mutable.lookup_hits.fetchAdd(1, .monotonic);
     }
 
     inline fn recordLookupMiss(self: *const SessionTable) void {
         const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) mutable.lookup_misses += 1;
+        if (mutable.lookup_stats_enabled) _ = mutable.lookup_misses.fetchAdd(1, .monotonic);
     }
 
     inline fn recordListenerLookupHit(self: *const SessionTable) void {
         const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) mutable.listener_lookup_hits += 1;
+        if (mutable.lookup_stats_enabled) _ = mutable.listener_lookup_hits.fetchAdd(1, .monotonic);
     }
 
     inline fn recordListenerLookupMiss(self: *const SessionTable) void {
         const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) mutable.listener_lookup_misses += 1;
+        if (mutable.lookup_stats_enabled) _ = mutable.listener_lookup_misses.fetchAdd(1, .monotonic);
     }
 
     /// 向 IPv4 通配符槽位列表添加一个 hot 槽位（O(1) 更新）。
@@ -915,6 +915,7 @@ pub const SessionTable = struct {
             tcp_ctrl.snd_una = pending.snd_nxt;
         }
         tcp_ctrl.dst_mac = pending.peer_mac;
+        tcp_ctrl.ecn_enabled = tcp_ctrl.ecn_enabled or pending.ecn_enabled;
         if (session.addr_family == .ipv4) {
             session.key.remote_ip = pending.remote_ip;
             self.bindPendingTcpConnTuple(session, pending.local_ip, pending.remote_ip, pending.remote_port);
@@ -983,22 +984,22 @@ pub const SessionTable = struct {
 
     /// 获取精确查找哈希命中次数
     pub fn getLookupHits(self: *const SessionTable) u64 {
-        return self.lookup_hits;
+        return self.lookup_hits.load(.monotonic);
     }
 
     /// 获取精确查找哈希未命中次数
     pub fn getLookupMisses(self: *const SessionTable) u64 {
-        return self.lookup_misses;
+        return self.lookup_misses.load(.monotonic);
     }
 
     /// 获取监听器查找哈希命中次数
     pub fn getListenerLookupHits(self: *const SessionTable) u64 {
-        return self.listener_lookup_hits;
+        return self.listener_lookup_hits.load(.monotonic);
     }
 
     /// 获取监听器查找哈希未命中次数
     pub fn getListenerLookupMisses(self: *const SessionTable) u64 {
-        return self.listener_lookup_misses;
+        return self.listener_lookup_misses.load(.monotonic);
     }
 
     /// 获取最大冲突链长度
@@ -1224,7 +1225,6 @@ test "session table unified IPv6 exact tuple lookup" {
     const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     const conn = try table.connectTcpHandleV6(remote_ip6, 443);
     const session = table.getByConnHandle(conn).?;
-
     try testing.expectEqual(session, table.findTcpConnByTupleUnified(session.key.local_port, 443, .ipv6, 0, remote_ip6).?);
     try testing.expectEqual(@as(u64, 1), table.getLookupHits());
     try testing.expectEqual(@as(u64, 0), table.getLookupMisses());
@@ -1296,4 +1296,75 @@ test "session table v6 local udp wildcard bind and lookup" {
     const session = table.getByUdpConnHandle(conn).?;
     try testing.expectEqual(session, table.findUdpByLocalPort6(5353).?);
     try testing.expectEqual(@as(u64, 1), table.getListenerLookupHits());
+}
+
+test "session table lookup stats reconciliation: hits + misses == total lookups" {
+    const testing = std.testing;
+
+    const cfg = config_mod.defaultConfig();
+    var table = try SessionTable.init(testing.allocator, cfg);
+    defer table.deinit();
+
+    // 1. Establish 3 known sessions and 2 listeners
+    const conn1 = try table.connectTcpHandle(0x0a000001, 80);
+    const conn2 = try table.connectTcpHandle(0x0a000002, 443);
+    const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const conn3 = try table.connectTcpHandleV6(remote_ip6, 8443);
+
+    const s1 = table.getByConnHandle(conn1).?;
+    const s2 = table.getByConnHandle(conn2).?;
+    const s3 = table.getByConnHandle(conn3).?;
+
+    _ = try table.createTcpListenerHandle(8080);
+    _ = try table.createTcpListenerHandleV6(9090);
+
+    // Initial counter assertions
+    var expected_lookup_hits: u64 = 0;
+    var expected_lookup_misses: u64 = 0;
+    var expected_listener_hits: u64 = 0;
+    var expected_listener_misses: u64 = 0;
+
+    // 2. Perform 5 exact lookups (3 hits, 2 misses)
+    _ = table.findTcpConnByTupleUnified(s1.key.local_port, 80, .ipv4, 0x0a000001, null);
+    expected_lookup_hits += 1;
+
+    _ = table.findTcpConnByTupleUnified(s2.key.local_port, 443, .ipv4, 0x0a000002, null);
+    expected_lookup_hits += 1;
+
+    _ = table.findTcpConnByTupleUnified(s3.key.local_port, 8443, .ipv6, 0, remote_ip6);
+    expected_lookup_hits += 1;
+
+    _ = table.findTcpConnByTupleUnified(12345, 9999, .ipv4, 0x0a000003, null); // miss
+    expected_lookup_misses += 1;
+
+    const dummy_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+    _ = table.findTcpConnByTupleUnified(54321, 9999, .ipv6, 0, dummy_ip6); // miss
+    expected_lookup_misses += 1;
+
+    // 3. Perform 4 listener lookups (2 hits, 2 misses)
+    _ = table.findTcpListenerUnified(8080, .ipv4); // hit
+    expected_listener_hits += 1;
+
+    _ = table.findTcpListenerUnified(9090, .ipv6); // hit
+    expected_listener_hits += 1;
+
+    _ = table.findTcpListenerUnified(7070, .ipv4); // miss
+    expected_listener_misses += 1;
+
+    _ = table.findTcpListenerUnified(7070, .ipv6); // miss
+    expected_listener_misses += 1;
+
+    // Exact reconciliation verification
+    const actual_hits = table.getLookupHits();
+    const actual_misses = table.getLookupMisses();
+    const actual_l_hits = table.getListenerLookupHits();
+    const actual_l_misses = table.getListenerLookupMisses();
+
+    try testing.expectEqual(expected_lookup_hits, actual_hits);
+    try testing.expectEqual(expected_lookup_misses, actual_misses);
+    try testing.expectEqual(expected_lookup_hits + expected_lookup_misses, actual_hits + actual_misses);
+
+    try testing.expectEqual(expected_listener_hits, actual_l_hits);
+    try testing.expectEqual(expected_listener_misses, actual_l_misses);
+    try testing.expectEqual(expected_listener_hits + expected_listener_misses, actual_l_hits + actual_l_misses);
 }

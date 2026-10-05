@@ -110,7 +110,13 @@ pub fn deinitEngine(self: anytype) void {
     for (self.rx.partial_rx, 0..) |_, slot| {
         clearPartialRxSlot(self, slot);
     }
-    for (self.sessions.tcp.hot) |*session| {
+    // P0-TASK10 懒初始化语义：hot[] 分配后为 undefined，仅高水位 next_free
+    // 以下的槽被 initHotOnAlloc 触碰过。裸遍历全数组会在 allocator 复用脏内存
+    // 时读到残留/垃圾 in_use，继而以垃圾 slot_index 访问 cold[]（chaos kill
+    // 场景实测 panic: index 2863311529 (0xAAAAAAE9) vs len 16384）。
+    // 2026-10-04 Task 12.5 chaos 验收发现。
+    const tcp_high_water = self.sessions.tcp.next_free;
+    for (self.sessions.tcp.hot[0..tcp_high_water]) |*session| {
         if (session.in_use) releaseSessionTcpBuffers(self, session);
     }
     drainRing(self, &self.tx.tx_ring);

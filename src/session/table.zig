@@ -98,6 +98,10 @@ pub const SessionTable = struct {
     listener_lookup_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 监听器查找未命中次数
     listener_lookup_misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Session 插入次数（Phase 2 / Task 2.3）
+    inserts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Session 驱逐次数（Phase 2 / Task 2.3）
+    evictions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     /// 下一个 Socket ID
     next_socket_id: u32 = 1,
@@ -797,6 +801,7 @@ pub const SessionTable = struct {
     /// 创建 UDP 连接句柄（IPv4）
     pub fn createUdpHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ConnHandle {
         const idx = try self.udp.alloc();
+        _ = self.inserts.fetchAdd(1, .monotonic);
         const s = &self.udp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1 + self.udpSlotBase()));
         s.key = .{ .proto = .udp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
@@ -829,6 +834,7 @@ pub const SessionTable = struct {
     /// 创建 TCP 监听器句柄（IPv4）
     pub fn createTcpListenerHandle(self: *SessionTable, local_port: core.Port) core.Error!types.ListenerHandle {
         const idx = try self.tcp.alloc();
+        _ = self.inserts.fetchAdd(1, .monotonic);
         const s = &self.tcp.hot[idx];
         s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.state = .listening;
@@ -861,6 +867,7 @@ pub const SessionTable = struct {
     /// 创建预接受 TCP 连接句柄（IPv4）
     pub fn createAcceptedTcpHandle(self: *SessionTable, local_port: core.Port, rx_queue_id: u16) core.Error!types.ConnHandle {
         const idx = try self.tcp.alloc();
+        _ = self.inserts.fetchAdd(1, .monotonic);
         const s = &self.tcp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1));
         s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
@@ -938,6 +945,7 @@ pub const SessionTable = struct {
         if (self.next_ephemeral_port == 0) self.next_ephemeral_port = 49152;
 
         const idx = try self.tcp.alloc();
+        _ = self.inserts.fetchAdd(1, .monotonic);
         const s = &self.tcp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1));
         s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
@@ -999,8 +1007,18 @@ pub const SessionTable = struct {
 
     /// 获取监听器查找哈希未命中次数
     pub fn getListenerLookupMisses(self: *const SessionTable) u64 {
-        return self.listener_lookup_misses.load(.monotonic);
-    }
+    return self.listener_lookup_misses.load(.monotonic);
+}
+
+/// 获取 Session 插入次数（Phase 2 / Task 2.3）
+pub fn getInserts(self: *const SessionTable) u64 {
+    return self.inserts.load(.monotonic);
+}
+
+/// 获取 Session 驱逐次数（Phase 2 / Task 2.3）
+pub fn getEvictions(self: *const SessionTable) u64 {
+    return self.evictions.load(.monotonic);
+}
 
     /// 获取最大冲突链长度
     pub fn getMaxCollisionChainLength(self: *const SessionTable, listener: bool) u32 {
@@ -1064,6 +1082,7 @@ pub const SessionTable = struct {
                 tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
                 self.unindexSocketId(socket_id);
                 self.tcp.free(slot);
+                _ = self.evictions.fetchAdd(1, .monotonic);
                 return;
             }
         }
@@ -1079,6 +1098,7 @@ pub const SessionTable = struct {
                 }
                 self.unindexSocketId(socket_id);
                 self.udp.free(slot);
+                _ = self.evictions.fetchAdd(1, .monotonic);
                 return;
             }
         }
@@ -1119,6 +1139,7 @@ pub const SessionTable = struct {
             }
         }
         self.tcp.free(slot_idx);
+        _ = self.evictions.fetchAdd(1, .monotonic);
     }
 
     /// 关闭 UDP 会话
@@ -1136,6 +1157,7 @@ pub const SessionTable = struct {
             }
         }
         self.udp.free(slot_idx);
+        _ = self.evictions.fetchAdd(1, .monotonic);
     }
 
     /// 获取 TCP Socket 选项（const 版本）

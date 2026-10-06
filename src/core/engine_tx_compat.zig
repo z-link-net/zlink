@@ -102,6 +102,8 @@ fn getStatsImpl(engine: anytype, comptime include_bucket_stats: bool) @TypeOf(en
     stats.session_lookup_misses = engine.sessions.getLookupMisses();
     stats.listener_lookup_hits = engine.sessions.getListenerLookupHits();
     stats.listener_lookup_misses = engine.sessions.getListenerLookupMisses();
+    stats.session_inserts = engine.sessions.getInserts();
+    stats.session_evictions = engine.sessions.getEvictions();
     if (include_bucket_stats) {
         stats.max_exact_collision_chain = engine.sessions.getMaxCollisionChainLength(false);
         stats.max_listener_collision_chain = engine.sessions.getMaxCollisionChainLength(true);

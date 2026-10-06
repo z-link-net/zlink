@@ -2193,8 +2193,12 @@ pub fn handleTcpRx(
                         accepted_session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
 
-                        accepted_session.state = .established;
-                        _ = acceptWithSynCookie(accepted_session);
+                        // 统一通过 TCP 状态机 transition() 推进状态，不直接赋值
+                        const accept_tr = acceptWithSynCookie(accepted_session);
+                        if (accept_tr.new_state != .established) {
+                            std.log.warn("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
+                        }
+                        accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
                         tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
@@ -2299,8 +2303,12 @@ pub fn handleTcpRx(
                         accepted_session.key.remote_ip = src_ip;
                         accepted_session.key.remote_port = tcp.hdr.src_port;
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
-                        accepted_session.state = .established;
-                        _ = acceptWithSynCookie(accepted_session);
+                        // 统一通过 TCP 状态机 transition() 推进状态，不直接赋值
+                        const accept_tr = acceptWithSynCookie(accepted_session);
+                        if (accept_tr.new_state != .established) {
+                            std.log.warn("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
+                        }
+                        accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
                         tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);

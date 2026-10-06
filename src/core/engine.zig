@@ -441,6 +441,8 @@ pub const Engine = struct {
     pub fn getArpCache(self: *Engine) *arp_mod.ArpCache { return &self.arp_cache; }
     pub fn getNdpCache(self: *Engine) *icmpv6_mod.NeighborCache { return &self.ndp_cache; }
     pub fn getDefaultRouter(self: *const Engine) ?icmpv6_mod.DefaultRouter { return self.ndp_cache.getDefaultRouter(self.last_now_ns); }
+    /// Returns true if the engine was configured with a local IPv6 address.
+    pub fn hasIpv6(self: *const Engine) bool { return self.cfg.ipv6_addr != null; }
 
     // MARK: - TX 诊断与兼容接口
     pub fn peekTx(self: *const Engine) ?TxFrameMeta { return tx_compat.peekTx(self); }

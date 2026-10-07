@@ -116,6 +116,8 @@ pub const tcp_table = @import("session/tcp_table.zig");
 pub const udp_table = @import("session/udp_table.zig");
 /// @internal
 pub const engine_tcp = @import("core/engine_tcp.zig");
+/// @internal
+pub const engine_session_api = @import("core/engine_session_api.zig");
 
 // ─── 共享引擎类型 (Phase 2+) — 由 zlstack 共享引擎使用 ─────────────────
 /// 共享流缓存查找结果，包含连接句柄及其所属 shard

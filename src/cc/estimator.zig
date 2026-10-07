@@ -116,11 +116,53 @@ pub const MinRttFilter = struct {
     }
 
     /// 获取当前物理链路最小延时，保底 MIN_RTT_FLOOR_NS
+    /// 注意：此方法返回窗口内严格最小值，不做过期老化处理。
+    /// 如需过期后的渐进老化值（用于 Pacing Rate 计算），请使用 getAged()
     pub fn get(self: *const MinRttFilter) u64 {
         if (self.min_rtt_ns == std.math.maxInt(u64)) {
             return BbrConstants.MIN_RTT_FLOOR_NS;
         }
         return self.min_rtt_ns;
+    }
+
+    /// 获取过期感知的 MinRTT（广域网调优：过期后渐进老化抗抖动）
+    ///
+    /// 当 MinRTT 在 10s 窗口内时，返回严格最小值（同 get()）。
+    /// 当 MinRTT 过期后（超过 10s 未刷新更小值），不立即跳变到次小样本，
+    /// 而是按每秒 5% 的速率从最小值向次小样本线性过渡，
+    /// 避免 Pacing Rate 在 ProbeRTT 边界发生突跳。
+    pub fn getAged(self: *const MinRttFilter, now_ns: u64) u64 {
+        if (self.min_rtt_ns == std.math.maxInt(u64)) {
+            return BbrConstants.MIN_RTT_FLOOR_NS;
+        }
+
+        const base_rtt = self.min_rtt_ns;
+
+        // 未过期：返回严格最小值
+        if (!self.isExpired(now_ns)) {
+            return base_rtt;
+        }
+
+        // 过期后渐进老化：从 min_rtt 向次小样本平滑过渡
+        const next_rtt = self.samples[1].rtt_ns;
+        if (next_rtt == std.math.maxInt(u64) or next_rtt <= base_rtt) {
+            return base_rtt;
+        }
+
+        // 计算过期时长（秒）
+        const expired_ns = now_ns -| (self.min_rtt_stamp_ns + BbrConstants.PROBE_RTT_INTERVAL_NS);
+        const expired_s: f64 = @as(f64, @floatFromInt(expired_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
+
+        // 线性插值： factor 从 0 线性增长到 1
+        // factor = min(1.0, expired_s * MIN_RTT_AGING_RATE_PER_S)
+        const factor = @min(1.0, expired_s * BbrConstants.MIN_RTT_AGING_RATE_PER_S);
+
+        const base_f: f64 = @floatFromInt(base_rtt);
+        const next_f: f64 = @floatFromInt(next_rtt);
+        const aged_f = base_f + (next_f - base_f) * factor;
+
+        const aged: u64 = @intFromFloat(@max(aged_f, @as(f64, @floatFromInt(BbrConstants.MIN_RTT_FLOOR_NS))));
+        return aged;
     }
 
     /// 强制刷新采样时间戳（通常在完成 ProbeRTT 退出后调用）

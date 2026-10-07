@@ -331,7 +331,8 @@ pub const Bbr = struct {
     /// 重新计算 Target CWND 与 Pacing Rate
     pub fn updateTargetRates(self: *Bbr) void {
         const btlbw = self.btlbw_filter.get();
-        const min_rtt = self.min_rtt_filter.get();
+        // 广域网调优：使用 getAged 获取过期感知的 MinRTT，避免 ProbeRTT 边界突跳
+        const min_rtt = self.min_rtt_filter.getAged(self.now_ns);
 
         if (btlbw == 0 or min_rtt == 0) {
             // 初始阶段无样本时保持保底设置
@@ -352,8 +353,14 @@ pub const Bbr = struct {
         }
 
         // Target Pacing Rate = BtlBw * pacing_gain
+        // 广域网调优：高 BDP 场景 (RTT > 100ms) 引入 0.9 抗过冲系数
+        // 避免跨机房链路中 BtlBw 估计偏高导致的排队堆积
         const float_bw: f32 = @floatFromInt(btlbw);
-        const target_pacing_rate = @as(u64, @intFromFloat(float_bw * self.pacing_gain));
+        var effective_gain = self.pacing_gain;
+        if (min_rtt >= BbrConstants.HIGH_BDP_RTT_THRESHOLD_NS) {
+            effective_gain *= BbrConstants.HIGH_BDP_PACING_DERATE;
+        }
+        const target_pacing_rate = @as(u64, @intFromFloat(float_bw * effective_gain));
         self.pacing_rate_bps = @max(target_pacing_rate, 1000); // 至少 1KB/s 保底
         self.pacer.setRate(self.pacing_rate_bps);
     }

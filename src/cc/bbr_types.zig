@@ -50,6 +50,14 @@ pub const BbrConstants = struct {
     pub const BTLBW_FILTER_LEN: usize = 10;
     /// ProbeBW 相位最小驻留时间 (抗抖动：至少 1 毫秒)
     pub const PROBE_BW_MIN_PHASE_DURATION_NS: u64 = 1 * std.time.ns_per_ms;
+
+    /// 高 BDP 场景 RTT 阈值：超过此值时 Pacing Rate 引入 0.9 抗过冲系数
+    /// 100ms 适用于跨机房广域网场景 (RTT > 100ms 典型为跨地域链路)
+    pub const HIGH_BDP_RTT_THRESHOLD_NS: u64 = 100 * std.time.ns_per_ms;
+    /// 高 BDP 场景 Pacing Rate 抗过冲系数 (BtlBw * gain * 0.9)
+    pub const HIGH_BDP_PACING_DERATE: f32 = 0.9;
+    /// MinRTT 过期后的渐进老化因子：每秒衰减 5%（10s 窗口内线性过渡到次小样本）
+    pub const MIN_RTT_AGING_RATE_PER_S: f64 = 0.05;
 };
 
 /// 速率与交付采样结构

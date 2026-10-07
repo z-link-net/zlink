@@ -288,3 +288,117 @@ test "Bbr: smooth pacing gains vs standard pacing gains A/B control" {
     bbr_std.enterProbeBw();
     try testing.expectEqual(@as(f32, 1.25), bbr_std.pacing_gain);
 }
+
+test "MinRttFilter: getAged gradual aging after window expiry (广域网抗抖动)" {
+    var filter = MinRttFilter{};
+    var t: u64 = 10_000_000_000;
+
+    // 基线 RTT = 5ms (最小值，所有 samples 初始化为 5ms)
+    filter.update(5 * std.time.ns_per_ms, t);
+    try testing.expectEqual(5 * std.time.ns_per_ms, filter.get());
+    try testing.expectEqual(5 * std.time.ns_per_ms, filter.getAged(t));
+
+    // 推进 6s（超过 window/2=5s），注入 15ms → 更新 samples[1] 和 samples[2] 为 15ms
+    t += 6 * std.time.ns_per_s;
+    filter.update(15 * std.time.ns_per_ms, t);
+
+    // 窗口内：get() 和 getAged() 都返回 5ms (min_rtt 仍为 5ms)
+    try testing.expectEqual(5 * std.time.ns_per_ms, filter.get());
+    try testing.expectEqual(5 * std.time.ns_per_ms, filter.getAged(t));
+
+    // min_rtt_stamp_ns = t0 (10s)，窗口过期时间 = t0 + 10s = 20_000_000_000
+    // 当前 t = t0 + 6s = 16_000_000_000，还未过期
+    try testing.expect(!filter.isExpired(t));
+
+    // 推进到过期边界：t = t0 + 10s + 1 = 20_000_000_001
+    const t_expiry = 10_000_000_000 + BbrConstants.PROBE_RTT_INTERVAL_NS + 1;
+    try testing.expect(filter.isExpired(t_expiry));
+
+    // 刚过期：getAged 返回 5ms (factor≈0)
+    const aged_0 = filter.getAged(t_expiry);
+    try testing.expectEqual(5 * std.time.ns_per_ms, aged_0);
+
+    // 过期 1s 后：factor = 0.05，aged 应在 5ms 和 15ms 之间
+    const t_1s = t_expiry + 1 * std.time.ns_per_s;
+    const aged_1s = filter.getAged(t_1s);
+    try testing.expect(aged_1s > 5 * std.time.ns_per_ms);
+    try testing.expect(aged_1s < 15 * std.time.ns_per_ms);
+
+    // 过期 10s 后：factor = 0.5，逐步接近次小
+    const t_10s = t_expiry + 10 * std.time.ns_per_s;
+    const aged_10s = filter.getAged(t_10s);
+    try testing.expect(aged_10s > aged_1s); // 单调增长
+    try testing.expect(aged_10s < 15 * std.time.ns_per_ms); // 不超过次小
+
+    // 过期 20s 后：factor = 1.0（capped），aged 等于次小样本
+    const t_20s = t_expiry + 20 * std.time.ns_per_s;
+    const aged_20s = filter.getAged(t_20s);
+    try testing.expectEqual(15 * std.time.ns_per_ms, aged_20s);
+}
+
+test "Bbr: high BDP pacing derate for RTT > 100ms (广域网抗过冲)" {
+    const mss: u32 = 1460;
+    var now_ns: u64 = 1_000_000_000;
+    var bbr = Bbr.init(mss, now_ns);
+    var cc = bbr.interface();
+
+    // 使用 150ms RTT 模拟跨机房广域网链路
+    const rtt_wan = 150 * std.time.ns_per_ms;
+    const batch_size: u32 = mss * 10;
+
+    // 驱动状态机进入 ProbeBW
+    var round: usize = 0;
+    while (round < 20) : (round += 1) {
+        now_ns += rtt_wan;
+        cc.on_ack(cc.ctx, rtt_wan, batch_size, now_ns);
+    }
+    try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
+
+    // 记录 BtlBw 和 pacing_rate
+    const btlbw = bbr.btlbw_filter.get();
+    try testing.expect(btlbw > 0);
+
+    // 验证 pacing_rate 被施加了 0.9 derate
+    // expected_rate = btlbw * pacing_gain * 0.9
+    const min_rtt = bbr.min_rtt_filter.getAged(now_ns);
+    try testing.expect(min_rtt >= BbrConstants.HIGH_BDP_RTT_THRESHOLD_NS);
+
+    const expected_gain = bbr.pacing_gain * BbrConstants.HIGH_BDP_PACING_DERATE;
+    const expected_rate = @as(u64, @intFromFloat(@as(f32, @floatFromInt(btlbw)) * expected_gain));
+    const tolerance = @max(expected_rate / 100, 1); // 1% 容差
+
+    try testing.expect(bbr.pacing_rate_bps >= expected_rate -| tolerance);
+    try testing.expect(bbr.pacing_rate_bps <= expected_rate +| tolerance);
+}
+
+test "Bbr: low BDP no derate for RTT < 100ms (局域网无降级)" {
+    const mss: u32 = 1460;
+    var now_ns: u64 = 1_000_000_000;
+    var bbr = Bbr.init(mss, now_ns);
+    var cc = bbr.interface();
+
+    // 使用 10ms RTT 模拟局域网链路
+    const rtt_lan = 10 * std.time.ns_per_ms;
+    const batch_size: u32 = mss * 10;
+
+    // 驱动状态机进入 ProbeBW
+    var round: usize = 0;
+    while (round < 20) : (round += 1) {
+        now_ns += rtt_lan;
+        cc.on_ack(cc.ctx, rtt_lan, batch_size, now_ns);
+    }
+    try testing.expectEqual(BbrMode.probe_bw, bbr.mode);
+
+    const btlbw = bbr.btlbw_filter.get();
+    try testing.expect(btlbw > 0);
+
+    const min_rtt = bbr.min_rtt_filter.getAged(now_ns);
+    try testing.expect(min_rtt < BbrConstants.HIGH_BDP_RTT_THRESHOLD_NS);
+
+    // 低 BDP：pacing_rate = btlbw * pacing_gain (无 derate)
+    const expected_rate = @as(u64, @intFromFloat(@as(f32, @floatFromInt(btlbw)) * bbr.pacing_gain));
+    const tolerance = @max(expected_rate / 100, 1);
+
+    try testing.expect(bbr.pacing_rate_bps >= expected_rate -| tolerance);
+    try testing.expect(bbr.pacing_rate_bps <= expected_rate +| tolerance);
+}

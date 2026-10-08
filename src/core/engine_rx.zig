@@ -186,9 +186,6 @@ pub fn handleTcpParsed(
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
         const listener_lookup_t0 = if (probe_enabled) monotonicNowNs() else 0;
         const listener_session = ctx.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
-        std.log.debug("DIAG handleTcpParsed: SYN listener lookup for port {} returned listener_session={}, family={any}", .{
-            tcp.hdr.dst_port, listener_session != null, family
-        });
         if (probe_enabled) {
             syn_rx_listener_lookup_ns = monotonicNowNs() - listener_lookup_t0;
         }
@@ -245,10 +242,7 @@ pub fn handleTcpParsed(
         };
     }
 
-    const event_type: EventType = if (tcp.payload_len > 0)
-        .recv_ready
-    else
-        .recv_ready;
+    const event_type: EventType = .recv_ready;
 
     return TcpMatchResult{
         .event_type = event_type,
@@ -284,7 +278,7 @@ pub fn cleanupUnprocessedBatch(self: anytype, frames: []const *buffer_mod.Packet
     var i = start;
     while (i < frames.len) : (i += 1) {
         var first_occurrence = true;
-        var previous: usize = 0;
+        var previous: usize = start;
         while (previous < i) : (previous += 1) {
             if (frames[previous] == frames[i]) {
                 first_occurrence = false;

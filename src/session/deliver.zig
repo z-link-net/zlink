@@ -59,8 +59,17 @@ pub const RxQueue = struct {
     }
 
     fn acquire(self: *const RxQueue) void {
+        var spins: usize = 0;
         while (@constCast(&self.lock).cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+            } else if (spins < 512) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+                spins = 0;
+            }
         }
     }
 
@@ -80,8 +89,8 @@ pub const RxQueue = struct {
         self.capacity = 0;
         self.head = 0;
         self.tail = 0;
-        self.count = 0;
-        self.total_bytes = 0;
+        @atomicStore(u16, &self.count, 0, .release);
+        @atomicStore(u32, &self.total_bytes, 0, .release);
         self.dropped_no_mem = 0;
         self.cleared_packets = 0;
     }
@@ -96,8 +105,8 @@ pub const RxQueue = struct {
         }
         self.entries[self.tail] = entry;
         self.tail = (self.tail + 1) % self.capacity;
-        self.count += 1;
-        self.total_bytes +%= entry.pkt.data_len;
+        @atomicStore(u32, &self.total_bytes, self.total_bytes +% entry.pkt.data_len, .release);
+        @atomicStore(u16, &self.count, self.count + 1, .release);
     }
 
         /// 从队列头部弹出一个数据包
@@ -107,8 +116,8 @@ pub const RxQueue = struct {
         if (self.count == 0) return null;
         const entry = self.entries[self.head];
         self.head = (self.head + 1) % self.capacity;
-        self.count -= 1;
-        self.total_bytes -%= entry.pkt.data_len;
+        @atomicStore(u32, &self.total_bytes, self.total_bytes -% entry.pkt.data_len, .release);
+        @atomicStore(u16, &self.count, self.count - 1, .release);
         return entry;
     }
 
@@ -120,25 +129,19 @@ pub const RxQueue = struct {
         return &self.entries[self.head];
     }
 
-        /// 获取当前队列中的元素数量
+        /// 获取当前队列中的元素数量（无锁原子读，避免打断生产/消费）
     pub fn len(self: *const RxQueue) u16 {
-        self.acquire();
-        defer self.release();
-        return self.count;
+        return @atomicLoad(u16, &self.count, .acquire);
     }
 
-        /// 获取当前队列中的总可读字节数
+        /// 获取当前队列中的总可读字节数（无锁原子读）
     pub fn totalBytes(self: *const RxQueue) u32 {
-        self.acquire();
-        defer self.release();
-        return self.total_bytes;
+        return @atomicLoad(u32, &self.total_bytes, .acquire);
     }
 
-        /// 检查队列是否为空
+        /// 检查队列是否为空（无锁原子读）
     pub fn isEmpty(self: *const RxQueue) bool {
-        self.acquire();
-        defer self.release();
-        return self.count == 0;
+        return self.len() == 0;
     }
 
         /// 清空队列并释放所有数据包到内存池

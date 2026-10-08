@@ -465,13 +465,6 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         std.log.warn("processFrameBatch: pushEvent recv_ready failed, err={s}", .{@errorName(err)});
                     };
                 } else {
-                    if (self.cfg.offload.rx_checksum or true) {
-                        const pkt_data = pkt.buf_addr + pkt.data_off;
-                        const src_ip = std.mem.readInt(u32, pkt_data[l3_offs[j] + 12 .. l3_offs[j] + 16][0..4], .big);
-                        const dst_ip = std.mem.readInt(u32, pkt_data[l3_offs[j] + 16 .. l3_offs[j] + 20][0..4], .big);
-                        const src_mac = @as(*const [6]u8, @ptrCast(pkt_data + 6)).*;
-                        self.sendIcmpUnreachable(src_ip, dst_ip, src_mac, pkt);
-                    }
                     self.pool.free(pkt);
                 }
             } else {

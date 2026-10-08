@@ -125,6 +125,24 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         // 诊断计数器：累积 alloc/free 总数，用于区分统计 bug 和真实 double-free
         total_allocs: u64 = 0,
         total_frees: u64 = 0,
+        lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn acquireLock(self: *Self) void {
+            var spins: usize = 0;
+            while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                spins += 1;
+                if (spins < 64) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch {};
+                    spins = 0;
+                }
+            }
+        }
+
+        fn releaseLock(self: *Self) void {
+            self.lock.store(false, .release);
+        }
 
         const BufferSlot = struct {
             meta: buffer.Buffer,
@@ -156,6 +174,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 .owner_core = owner,
                 .initialized = false,
                 .mmap_size = 0,
+                .lock = std.atomic.Value(bool).init(false),
             };
         }
 
@@ -204,6 +223,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
 
         /// 从内存池分配一个缓冲区（自动选择合适大小的 slab）
         pub fn alloc(self: *Self, owner: core.CoreId) core.Error!*buffer.Buffer {
+            self.acquireLock();
+            defer self.releaseLock();
             try self.ensureInit();
             const idx = self.free_head orelse return core.Error.NoMem;
 
@@ -233,6 +254,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
 
         /// 从内存池快速分配缓冲区（无错误处理的内联版本）
         pub fn allocFast(self: *Self) core.Error!*buffer.Buffer {
+            self.acquireLock();
+            defer self.releaseLock();
             try self.ensureInit();
             const idx = self.free_head orelse return core.Error.NoMem;
 
@@ -262,6 +285,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
 
         /// 批量分配缓冲区（预分配 count 个缓冲区到目标数组）
         pub fn allocBatch(self: *Self, out: []*buffer.Buffer) usize {
+            self.acquireLock();
+            defer self.releaseLock();
             self.ensureInit() catch return 0;
             var i: usize = 0;
             while (i < out.len) : (i += 1) {
@@ -294,6 +319,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         /// 批量释放缓冲区（将 count 个缓冲区归还到池中）
         pub fn freeBatch(self: *Self, bufs: []const *buffer.Buffer) void {
             if (!self.initialized) return;
+            self.acquireLock();
+            defer self.releaseLock();
             for (bufs) |buf| {
                 buf.refcnt = 0;
                 const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
@@ -320,6 +347,8 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         /// 释放单个缓冲区，归还到所属 slab
         pub fn free(self: *Self, buf: *buffer.Buffer) void {
             if (!self.initialized) return;
+            self.acquireLock();
+            defer self.releaseLock();
             const slot_ptr: *BufferSlot = @alignCast(@fieldParentPtr("meta", buf));
             const slot_addr = @intFromPtr(slot_ptr);
             const base_addr = @intFromPtr(self.buffers.ptr);

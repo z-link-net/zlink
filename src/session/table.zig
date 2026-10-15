@@ -433,6 +433,9 @@ pub const SessionTable = struct {
 
     /// 释放会话表所有资源
     pub fn deinit(self: *SessionTable) void {
+        for (self.tcp.cold[0..self.tcp.next_free]) |*c| {
+            c.deinit();
+        }
         self.tcp.deinit();
         self.udp.deinit();
         self.tcp_v6_exact.deinit();

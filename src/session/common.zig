@@ -325,16 +325,9 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         /// 清零（或调用 reset()）冷数据槽位。
         fn initColdOnAlloc(self: *Self, idx: u32) void {
+            @memset(std.mem.asBytes(&self.cold[idx]), 0);
             if (@hasDecl(TCold, "reset")) {
                 self.cold[idx].reset();
-            } else if (@hasField(TCold, "pending_accepts")) {
-                const cold_bytes = std.mem.asBytes(&self.cold[idx]);
-                const pa_offset = @offsetOf(TCold, "pending_accepts");
-                const pa_end = pa_offset + @sizeOf(@FieldType(TCold, "pending_accepts"));
-                @memset(cold_bytes[0..pa_offset], 0);
-                @memset(cold_bytes[pa_end..], 0);
-            } else {
-                @memset(std.mem.asBytes(&self.cold[idx]), 0);
             }
         }
 

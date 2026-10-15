@@ -349,6 +349,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                         self.pool.free(l2_buf);
                         return err;
                     };
+                    self.arp_cache.insert(ip4.hdr.src, eth_view.hdr.src, self.last_now_ns);
                     return self.handleUdpRx(.ipv4, l2_buf);
                 },
                 1 => {

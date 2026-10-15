@@ -246,6 +246,7 @@ pub const Engine = struct {
         errdefer if (free_buf) self.pool.free(buf);
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
         const result = try rx_impl.handleUdp(rx_ctx, l3_proto, buf);
+        std.log.debug("[ENGINE_HANDLE_UDP] shard={} matched={any} len={}", .{ self.shard_idx, result.matched_conn, result.payload_len });
         if (result.matched_conn) |conn| {
             buf.data_off += udp_mod.UDP_HDR_SIZE;
             buf.data_len = result.payload_len;
@@ -355,6 +356,7 @@ pub const Engine = struct {
     pub fn sendTo(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize { return session_api.sendTo(self, conn, dst_ip, dst_port, data); }
     pub fn sendTo6(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port: types.Port, data: []const u8) types.Error!usize { return session_api.sendTo6(self, conn, dst_ip, dst_port, data); }
     pub fn recvPacket(self: *Engine, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf { return session_api.recvPacket(self, conn); }
+    pub fn hasReadablePackets(self: *Engine, conn: ConnHandle) bool { return deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn) > 0; }
     pub fn recvBatch(self: *Engine, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize { return session_api.recvBatch(self, conn, out); }
     pub fn releaseRxPacket(self: *Engine, pkt: *buffer_mod.PacketBuf) void { session_api.releaseRxPacket(self, pkt); }
     pub fn close(self: *Engine, conn: ConnHandle) types.Error!void { return session_api.close(self, conn); }

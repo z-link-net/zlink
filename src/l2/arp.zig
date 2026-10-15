@@ -388,6 +388,33 @@ pub const ArpCache = struct {
         self.count += 1;
     }
 
+    /// 插入永久 ARP 条目（例如从内核 preloaded 的局域网网关/邻居）
+    pub fn insertPermanent(self: *ArpCache, ip: core.Ipv4Addr, mac: core.MacAddr) void {
+        if (self.findSlot(ip)) |res| {
+            const entry = &self.entries[res.idx];
+            entry.mac = mac;
+            entry.expires_at_ns = std.math.maxInt(u64) / 2;
+            entry.state = .reachable;
+            entry.updated_at = 0;
+            self.updateLru(res.idx);
+            return;
+        }
+
+        const idx = self.allocSlot();
+        const entry = &self.entries[idx];
+        entry.ip = ip;
+        entry.mac = mac;
+        entry.expires_at_ns = std.math.maxInt(u64) / 2;
+        entry.valid = true;
+        entry.state = .reachable;
+        entry.updated_at = 0;
+        entry.pending_queue = null;
+        entry.retries = 0;
+
+        self.insertNode(idx, self.hash(ip));
+        self.count += 1;
+    }
+
     /// 删除ARP条目
     /// 参数 ip: 要删除的 IP 地址
     pub fn remove(self: *ArpCache, ip: core.Ipv4Addr) void {

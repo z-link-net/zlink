@@ -162,7 +162,7 @@ pub fn handleTcpParsed(
         };
     }
 
-    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0) {
+    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and tcp.payload_len == 0) {
         ctx.tx_meta.* = .{
             .frame_len = ethernet.ETH_HDR_SIZE + ipv4_mod.IPV4_HDR_MIN_SIZE + tcp_mod.TCP_HDR_MIN_SIZE,
             .payload_len = 0,

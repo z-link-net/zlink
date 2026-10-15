@@ -83,19 +83,12 @@ pub const PendingAccept = struct {
 
 /// 最大等待接受连接数 (单连接维度的backlog槽位数，解耦后支持 65536)
 pub const GLOBAL_MAX_PENDING_ACCEPTS: u32 = 65536;
-pub const MAX_BACKLOG_POOLS_COUNT: usize = 16;
-
-/// 监听器独立 Backlog 大容量缓冲池 (按需动态分配，避免 comptime 膨胀)
-var listener_backlogs: [MAX_BACKLOG_POOLS_COUNT]?[]PendingAccept = [_]?[]PendingAccept{null} ** MAX_BACKLOG_POOLS_COUNT;
-var listener_backlog_in_use: [MAX_BACKLOG_POOLS_COUNT]bool = [_]bool{false} ** MAX_BACKLOG_POOLS_COUNT;
-
 pub const TablePendingAccept = PendingAccept;
 
 /// TCP 会话冷数据（仅在连接建立/关闭时访问，或低频访问的字段）
 pub const TcpSession = struct {
     pub const PendingAccept = TablePendingAccept;
     pub const MAX_PENDING_ACCEPTS = GLOBAL_MAX_PENDING_ACCEPTS;
-    pub const MAX_BACKLOG_POOLS = MAX_BACKLOG_POOLS_COUNT;
 
     /// 未确认的最小序列号（最老的未确认字节）
     snd_una: u32 = 0,
@@ -180,8 +173,8 @@ pub const TcpSession = struct {
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     /// 对端 IPv6 地址
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
-    /// 监听器 Backlog 池索引 (0xFF 表示未分配)
-    backlog_pool_idx: u8 = 0xFF,
+    /// 监听器专属 Backlog 缓冲切片 (仅作为监听器且有入向连接时按需惰性分配)
+    backlog: ?[]TablePendingAccept = null,
     /// 等待接受连接环头指针
     pending_accept_head: u32 = 0,
     /// 等待接受连接环长度
@@ -214,31 +207,23 @@ pub const TcpSession = struct {
     /// 位于 SessionTable.ipv4_wildcard_slots 中的位置下标（common.INVALID_IDX 表示未入通配表，用于 O(1) 清收）
     wildcard_slot_pos: u32 = common.INVALID_IDX,
 
-    fn getBacklogSlice(self: *const TcpSession) ?[]TablePendingAccept {
-        if (self.backlog_pool_idx >= MAX_BACKLOG_POOLS_COUNT) return null;
-        if (listener_backlogs[self.backlog_pool_idx] == null) {
-            listener_backlogs[self.backlog_pool_idx] = std.heap.page_allocator.alloc(TablePendingAccept, GLOBAL_MAX_PENDING_ACCEPTS) catch return null;
-            @memset(listener_backlogs[self.backlog_pool_idx].?, TablePendingAccept{});
+    pub fn deinit(self: *TcpSession) void {
+        if (self.backlog) |slice| {
+            std.heap.page_allocator.free(slice);
+            self.backlog = null;
         }
-        return listener_backlogs[self.backlog_pool_idx];
+    }
+
+    fn getBacklogSlice(self: *const TcpSession) ?[]TablePendingAccept {
+        return self.backlog;
     }
 
     fn ensureBacklogSlice(self: *TcpSession) ?[]TablePendingAccept {
-        if (self.backlog_pool_idx == 0xFF) {
-            for (&listener_backlog_in_use, 0..) |*in_use, i| {
-                if (!in_use.*) {
-                    in_use.* = true;
-                    self.backlog_pool_idx = @intCast(i);
-                    break;
-                }
-            }
+        if (self.backlog == null) {
+            self.backlog = std.heap.page_allocator.alloc(TablePendingAccept, GLOBAL_MAX_PENDING_ACCEPTS) catch return null;
+            @memset(self.backlog.?, TablePendingAccept{});
         }
-        if (self.backlog_pool_idx >= MAX_BACKLOG_POOLS_COUNT) return null;
-        if (listener_backlogs[self.backlog_pool_idx] == null) {
-            listener_backlogs[self.backlog_pool_idx] = std.heap.page_allocator.alloc(TablePendingAccept, GLOBAL_MAX_PENDING_ACCEPTS) catch return null;
-            @memset(listener_backlogs[self.backlog_pool_idx].?, TablePendingAccept{});
-        }
-        return listener_backlogs[self.backlog_pool_idx];
+        return self.backlog;
     }
 
     /// 初始化连接级专属拥塞控制算法实例
@@ -292,13 +277,7 @@ pub const TcpSession = struct {
         self.rcv_nxt = 0;
         self.snd_nxt = 0;
         self.snd_una = 0;
-        // P0-TASK10-FIX 2026-09-09: 恢复原 @memset(cold,0) 的 backlog_pool_idx=0
-        // 语义。结构体默认值是 0xFF（表示"未分配、需从池中取新"），但原 init
-        // 全量清零使其恒为 0 → 所有监听器共享 backlog 池 0，永不触发
-        // listener_backlog_in_use 分配且永不释放；若保留 0xFF，每个监听器
-        // 都会尝试占用一个独立池，16 池上限在长时间运行的 test 进程中耗尽
-        // （enqueuePendingAccept 返回 false → accept() WouldBlock）。
-        self.backlog_pool_idx = 0;
+
         self.pending_valid = false;
         self.ack_template_valid = false;
         self.fast_retx_sent = false;

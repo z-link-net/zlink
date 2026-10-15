@@ -1276,21 +1276,6 @@ fn processMatchedSession(
         }
     }
 
-    const fin_transition = advanceTcpStateOnFin(session, tcp);
-
-    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (fin_transition.send_ack or session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
-        // FIN consumes one sequence number; advance rcv_nxt before sending the ACK
-        // so that ack_num == peer_seq + 1 (the next expected byte).
-        self.sessions.getTcpCtrl(session).rcv_nxt +%= 1;
-        enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
-        // 对端发送 FIN 进入 close_wait 状态：启动 close_timeout 定时器（2MSL），
-        // 防止应用层由于未 accept 或异常未调用 close 导致连接和 PacketBuf 在 CLOSE_WAIT 永久泄漏。
-        if (session.tcp_state == .close_wait) {
-            const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
-            _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
-        }
-    }
-
     if (has_ack) {
         _ = processTcpAck(
             &self.sessions,
@@ -1328,7 +1313,9 @@ fn processMatchedSession(
         outcome.free_buf = !self.cfg.zero_copy;
         self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
         session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
-        noteDeliveredDataAck(self, session, l3_proto, true);
+        if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
+            noteDeliveredDataAck(self, session, l3_proto, true);
+        }
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         const readable = queueReadableBytes(self, conn);
         // DIAG 2026-08-26: 慢路径 payload 交付诊断（仅 debug_mode 时启用，避免污染热路径性能）
@@ -1361,6 +1348,21 @@ fn processMatchedSession(
         if (readable > 0) {
             outcome.event_type = .recv_ready;
             outcome.delivered = readable;
+        }
+    }
+
+    const fin_transition = advanceTcpStateOnFin(session, tcp);
+
+    if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (fin_transition.send_ack or session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
+        // FIN consumes one sequence number; advance rcv_nxt before sending the ACK
+        // so that ack_num == peer_seq + payload_len + 1.
+        self.sessions.getTcpCtrl(session).rcv_nxt +%= 1;
+        enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
+        // 对端发送 FIN 进入 close_wait 状态：启动 close_timeout 定时器（2MSL），
+        // 防止应用层由于未 accept 或异常未调用 close 导致连接和 PacketBuf 在 CLOSE_WAIT 永久泄漏。
+        if (session.tcp_state == .close_wait) {
+            const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
+            _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
         }
     }
 
@@ -1978,8 +1980,19 @@ pub fn handleTcpRx(
                             .conn_id = conn,
                             .ecn_enabled = tcp_ctrl.ecn_enabled,
                         }, l3_proto)) {
-                            self.pool.free(buf);
+                            if (!outcome.free_buf) self.pool.free(buf);
                             return;
+                        }
+
+                        if (outcome.event_type) |ev_typ| {
+                            pushEventBestEffort(self, .{
+                                .typ = ev_typ,
+                                .conn = conn,
+                                .listener = listener_session_found.listenerHandle(),
+                                .l3_proto = l3_proto,
+                                .l4_proto = .tcp,
+                                .readable_bytes = if (outcome.delivered > 0) outcome.delivered else tcp.payload_len,
+                            });
                         }
                     } else {
                         self.pool.free(buf);

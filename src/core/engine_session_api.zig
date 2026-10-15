@@ -346,13 +346,15 @@ pub fn hasPendingAccept(self: anytype, listener: ListenerHandle) bool {
 /// 遇到已被对端关闭/超时的失效连接时跳过并继续弹出下一个，避免单条陈旧连接阻塞全队。
 /// 如果监听器没有有效 pending 连接或 TCP 连接已达上限，返回错误。
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
-    const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
+    const session = self.sessions.getByListenerHandle(listener) orelse {
+        std.log.warn("[ZLINK_ACCEPT_FAIL] listener not found handle={any}", .{listener});
+        return types.Error.NotFound;
+    };
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const listener_ctrl = self.sessions.getTcpCtrl(session);
+    var pop_count: usize = 0;
     while (listener_ctrl.popPendingAccept()) |pending| {
-        // P0-FIX 2026-08-04: 复用预建 session（SYN Cookie 纯 ACK 路径已在 ACK 时
-        // createAcceptedTcpHandle）。若 accept 时新建 conn，预建 session 的 conn_id
-        // 与 app 映射的 conn_id 分裂，数据交付 no_app、请求丢失。
+        pop_count += 1;
         const conn = if (pending.conn_id.slot != 0)
             pending.conn_id
         else switch (session.addr_family) {
@@ -360,14 +362,15 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
             .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
         };
 
-        // P0-FIX 2026-09-06: 队列中连接可能已被对端 RST/FIN 关闭或超时回收，
-        // getByConnHandle 返回 null 时必须 continue 跳过陈旧条目，而不是直接 NotFound 截断队列。
-        const accepted = self.sessions.getByConnHandle(conn) orelse continue;
+        const accepted = self.sessions.getByConnHandle(conn) orelse {
+            std.log.warn("[ZLINK_ACCEPT_STALE] popped conn={any} but getByConnHandle returned null", .{conn});
+            continue;
+        };
         finalizeAcceptedConn(self, accepted, pending, session.addr_family);
-
+        std.log.warn("[ZLINK_ACCEPT_OK] returning conn={any}", .{conn});
         return conn;
     }
-
+    std.log.warn("[ZLINK_ACCEPT_EMPTY] popped {} items, returned NotFound", .{pop_count});
     return types.Error.NotFound;
 }
 
@@ -897,6 +900,7 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
     if (udp_ctrl.remote_ip == dst_ip and udp_ctrl.remote_port == dst_port and udp_ctrl.tx_template_valid) {
         dst_mac = udp_ctrl.dst_mac;
     } else {
+        udp_ctrl.tx_template_valid = false;
         if (self.arp_cache.getNoLru(dst_ip)) |entry| {
             if (entry.state == .reachable) {
                 dst_mac = entry.mac;
@@ -909,6 +913,13 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
                 }
             }
         }
+    }
+    if (dst_mac == null and !std.mem.eql(u8, &udp_ctrl.dst_mac, &[_]u8{0} ** 6)) {
+        dst_mac = udp_ctrl.dst_mac;
+    }
+    if (dst_mac == null) {
+        const arp_e = self.arp_cache.getNoLru(dst_ip);
+        std.log.debug("[UDP_TX_ARP] engine shard={} dst_ip={x} dst_port={} arp_state={?s} arp_mac={any}", .{ self.shard_idx, dst_ip, dst_port, if (arp_e) |e| @as(?[]const u8, if (e.state == .reachable) "reachable" else "incomplete") else null, if (arp_e) |e| e.mac else null });
     }
 
     try queueTxFrame(self, .{
@@ -1502,6 +1513,7 @@ fn tryBuildTemplatedTcpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
 fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta, payload: []const u8, buf: *buffer_mod.PacketBuf) bool {
     const udp_ctrl = self.sessions.getUdpCtrl(session);
     if (!udp_ctrl.tx_template_valid or meta.l3_proto != .ipv4) return false;
+    if (udp_ctrl.remote_ip != meta.dst_ip or udp_ctrl.remote_port != meta.dst_port) return false;
 
     const frame = buf.buf_addr[0..meta.frame_len];
     @memcpy(frame[0..42], &udp_ctrl.tx_template);
@@ -1514,7 +1526,8 @@ fn tryBuildTemplatedUdpFrame(self: anytype, session: anytype, meta: TxFrameMeta,
     if (!self.cfg.offload.tx_udp_checksum) {
         const src_ip = std.mem.readInt(u32, frame[26..30], .big);
         const dst_ip_raw = std.mem.readInt(u32, frame[30..34], .big);
-        const udp_checksum = udp_mod.checksumIpv4(src_ip, dst_ip_raw, udp_len, frame[34..meta.frame_len]);
+        const raw_csum: u16 = ~udp_mod.checksumIpv4(src_ip, dst_ip_raw, udp_len, frame[34..meta.frame_len]);
+        const udp_checksum: u16 = if (raw_csum == 0) 0xFFFF else raw_csum;
         std.mem.writeInt(u16, frame[40..42], udp_checksum, .big);
     } else {
         std.mem.writeInt(u16, frame[40..42], 0, .big);

@@ -5,6 +5,7 @@ const types = @import("types.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const pool_mod = @import("../mem/pool.zig");
 const session_table_mod = @import("../session/table.zig");
+const engine_stats = @import("engine_stats.zig");
 const ipv4_mod = @import("../l3/ipv4.zig");
 const tcp_mod = @import("../l4/tcp/tcp.zig");
 const udp_mod = @import("../l4/udp/udp.zig");
@@ -146,6 +147,8 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                     valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                     is_udp[i] = true;
                     l3_offs[i] = @intCast(l3_off);
+                    var peer_mac: [6]u8 = undefined;
+                    @memcpy(&peer_mac, data[6..12]);
                     metas[i] = .{
                         .src_ip = src_ip,
                         .dst_ip = dst_ip,
@@ -160,7 +163,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                             .payload_len = 0,
                             .flow_hash = 0,
                         },
-                        .peer_mac = [_]u8{0} ** 6,
+                        .peer_mac = peer_mac,
                     };
                 }
             }
@@ -413,7 +416,11 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                 const udp_payload_len = if (ip_total_len >= 28) ip_total_len - 28 else 0;
 
                 if (udp_ptrs[j]) |s| {
+                    std.log.debug("[RX_BATCH_UDP] shard={} HIT dst_port={} payload_len={}", .{ self.shard_idx, metas[j].meta.dst_port, udp_payload_len });
                     s.last_rx_ns = self.last_now_ns;
+                    self.arp_cache.insert(metas[j].src_ip, metas[j].peer_mac, self.last_now_ns);
+                    const udp_ctrl = self.sessions.getUdpCtrl(s);
+                    udp_ctrl.dst_mac = metas[j].peer_mac;
                     if (self.rx.udp_rx_flow_cache.lookup(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port) == null) {
                         self.rx.udp_rx_flow_cache.insert(metas[j].dst_ip, metas[j].meta.dst_port, metas[j].src_ip, metas[j].meta.src_port, s.connHandle());
                     }
@@ -465,6 +472,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         std.log.warn("processFrameBatch: pushEvent recv_ready failed, err={s}", .{@errorName(err)});
                     };
                 } else {
+                    std.log.debug("[RX_BATCH_UDP] engine=0x{x} shard={} MISS dst_port={} ip_len={} udp_sessions={d} listeners={d}", .{ @intFromPtr(self), self.shard_idx, metas[j].meta.dst_port, ip_total_len, engine_stats.countActiveUdpSessions(&self.sessions), engine_stats.countActiveListeners(&self.sessions) });
                     self.pool.free(pkt);
                 }
             } else {

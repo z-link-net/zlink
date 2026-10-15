@@ -76,7 +76,9 @@ pub fn advanceWithTimeBudget(engine: anytype, now_ns: u64, timer_budget: usize, 
 
             const session = &engine.sessions.udp.hot[idx];
             if (session.in_use) {
-                if (now_ns > session.last_rx_ns + udp_idle_timeout) {
+                // Wildcard/listening UDP sockets (remote_port == 0) must never be GC'd on idle.
+                // Only connected/ephemeral UDP sessions (remote_port != 0) are subject to idle timeout.
+                if (session.key.remote_port != 0 and now_ns > session.last_rx_ns + udp_idle_timeout) {
                     const conn = ConnHandle{ .slot = @intCast(idx + engine.sessions.udpSlotBase() + 1), .generation = session.conn_generation };
                     engine.rx.udp_rx_flow_cache.invalidate(conn);
                     engine.sessions.closeUdp(idx);

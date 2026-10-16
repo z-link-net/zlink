@@ -346,15 +346,10 @@ pub fn hasPendingAccept(self: anytype, listener: ListenerHandle) bool {
 /// 遇到已被对端关闭/超时的失效连接时跳过并继续弹出下一个，避免单条陈旧连接阻塞全队。
 /// 如果监听器没有有效 pending 连接或 TCP 连接已达上限，返回错误。
 pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
-    const session = self.sessions.getByListenerHandle(listener) orelse {
-        std.log.warn("[ZLINK_ACCEPT_FAIL] listener not found handle={any}", .{listener});
-        return types.Error.NotFound;
-    };
+    const session = self.sessions.getByListenerHandle(listener) orelse return types.Error.NotFound;
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     const listener_ctrl = self.sessions.getTcpCtrl(session);
-    var pop_count: usize = 0;
     while (listener_ctrl.popPendingAccept()) |pending| {
-        pop_count += 1;
         const conn = if (pending.conn_id.slot != 0)
             pending.conn_id
         else switch (session.addr_family) {
@@ -362,15 +357,10 @@ pub fn accept(self: anytype, listener: ListenerHandle) types.Error!ConnHandle {
             .ipv6 => try self.sessions.createAcceptedTcpHandleV6(session.key.local_port, pending.rx_queue_id),
         };
 
-        const accepted = self.sessions.getByConnHandle(conn) orelse {
-            std.log.warn("[ZLINK_ACCEPT_STALE] popped conn={any} but getByConnHandle returned null", .{conn});
-            continue;
-        };
+        const accepted = self.sessions.getByConnHandle(conn) orelse continue;
         finalizeAcceptedConn(self, accepted, pending, session.addr_family);
-        std.log.warn("[ZLINK_ACCEPT_OK] returning conn={any}", .{conn});
         return conn;
     }
-    std.log.warn("[ZLINK_ACCEPT_EMPTY] popped {} items, returned NotFound", .{pop_count});
     return types.Error.NotFound;
 }
 

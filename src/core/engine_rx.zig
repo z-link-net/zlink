@@ -278,7 +278,9 @@ pub fn cleanupUnprocessedBatch(self: anytype, frames: []const *buffer_mod.Packet
     var i = start;
     while (i < frames.len) : (i += 1) {
         var first_occurrence = true;
-        var previous: usize = start;
+        // Processed-prefix entries remain owned by the successful prefix.
+        // Scan from zero so an aliased pointer is never freed as suffix data.
+        var previous: usize = 0;
         while (previous < i) : (previous += 1) {
             if (frames[previous] == frames[i]) {
                 first_occurrence = false;
@@ -388,4 +390,35 @@ test "batch suffix cleanup releases only unprocessed unique packets" {
     engine.pool.free(first);
     engine.pool.free(second);
     try testing.expectEqual(before - 3, engine.pool.slabDiag256().live);
+}
+
+test "batch suffix cleanup clamps processed count and conserves every unique packet" {
+    const Engine = @import("engine.zig").Engine;
+    const config_mod = @import("config.zig");
+    var engine = try Engine.init(std.testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+    const cases = [_]struct { processed: usize, released: usize }{
+        .{ .processed = 0, .released = 3 },
+        .{ .processed = 1, .released = 2 },
+        .{ .processed = 2, .released = 1 },
+        .{ .processed = 5, .released = 0 },
+        .{ .processed = 100, .released = 0 },
+    };
+    for (cases) |case| {
+        const first = try engine.pool.alloc(engine.pool.owner_core, 0);
+        const second = try engine.pool.alloc(engine.pool.owner_core, 0);
+        const third = try engine.pool.alloc(engine.pool.owner_core, 0);
+        const before = engine.pool.slabDiag256().live;
+        const frames = [_]*buffer_mod.PacketBuf{ first, second, first, third, third };
+        cleanupUnprocessedBatch(&engine, &frames, case.processed);
+        try std.testing.expectEqual(before - case.released, engine.pool.slabDiag256().live);
+        if (case.processed >= 1) engine.pool.free(first);
+        if (case.processed >= 2) engine.pool.free(second);
+        if (case.processed >= 4) engine.pool.free(third);
+        try std.testing.expectEqual(before - 3, engine.pool.slabDiag256().live);
+    }
+    const before_empty = engine.pool.slabDiag256().live;
+    cleanupUnprocessedBatch(&engine, &.{}, 0);
+    cleanupUnprocessedBatch(&engine, &.{}, 100);
+    try std.testing.expectEqual(before_empty, engine.pool.slabDiag256().live);
 }

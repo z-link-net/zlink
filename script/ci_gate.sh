@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# ZLink 本地 CI 门禁脚本 (Fail-Closed)
+# 适用：本地快速验证、改动提交前阻断、全链路回归
+
+set -Eeuo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; YELLOW='\033[1;33m'; NC='\033[0m'
+pass() { echo -e "${GREEN}[✓]${NC} $*"; }
+fail() { echo -e "${RED}[✗]${NC} $*" >&2; }
+step() { echo -e "\n${CYAN}=== $* ===${NC}"; }
+
+DO_PERF_RELEASE=false
+DO_PERF=true
+for arg in "$@"; do
+    case "$arg" in
+        --perf-release) DO_PERF_RELEASE=true ;;
+        --skip-perf) DO_PERF=false ;;
+        --all) DO_PERF_RELEASE=true ;;
+        --help|-h)
+            echo "Usage: $0 [--perf-release] [--skip-perf] [--all]"
+            exit 0
+            ;;
+        *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    esac
+done
+
+LOG_ROOT="${CI_GATE_LOG_ROOT:-/tmp/zlink_ci_gate_runs}"
+mkdir -p "$LOG_ROOT"
+RUN_DIR="$(mktemp -d "$LOG_ROOT/run-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+FINISHED=false
+
+finish() {
+    local rc=$?
+    local status=FAIL
+    [[ "$FINISHED" == true && "$rc" -eq 0 ]] && status=PASS
+    {
+        printf 'TEST_GATE_RESULT=%s\n' "$status"
+        printf 'status=%s\n' "$status"
+        printf 'process_exit_code=%s\n' "$rc"
+        printf 'started_at=%s\n' "$STARTED_AT"
+        printf 'finished_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$RUN_DIR/ci_gate_metadata.txt"
+
+    echo ""
+    if [[ "$status" == "PASS" ]]; then
+        echo -e "${GREEN}======================================================${NC}"
+        echo -e "${GREEN}  ZLink CI Gate PASSED (All Verification Passed)     ${NC}"
+        echo -e "${GREEN}======================================================${NC}"
+    else
+        echo -e "${RED}======================================================${NC}"
+        echo -e "${RED}  ZLink CI Gate FAILED (Exit Code: $rc)             ${NC}"
+        echo -e "${RED}  Logs available at: $RUN_DIR                       ${NC}"
+        echo -e "${RED}======================================================${NC}"
+    fi
+    printf 'TEST_GATE_RESULT=%s process_exit_code=%s run_dir=%s\n' "$status" "$rc" "$RUN_DIR"
+    exit "$rc"
+}
+trap finish EXIT
+printf '%s\n' "$RUN_DIR" > "$LOG_ROOT/latest-run-path"
+
+run_stage() {
+    local name="$1"; shift
+    local rc
+    set +e
+    "$@" > "$RUN_DIR/$name.log" 2>&1
+    rc=$?
+    set -e
+    printf '%s\n' "$rc" > "$RUN_DIR/$name.exit"
+    if [[ $rc -ne 0 ]]; then
+        fail "$name failed (code $rc). Last 30 lines of log:"
+        tail -n 30 "$RUN_DIR/$name.log" >&2
+        return "$rc"
+    fi
+    pass "$name"
+    return 0
+}
+
+# 1. 静态差异与空白检查
+step "1. 静态差异检查 (git diff --check)"
+run_stage "diff_check" git diff --check HEAD
+
+# 2. 核心模块单元测试
+step "2. 全量单元测试 (231 tests)"
+run_stage "unit_tests" zig build test --summary all
+
+# 3. 协议端到端集成测试
+step "3. 协议集成测试 (23 integration tests)"
+run_stage "integration_tests" zig build test-integration --summary all
+
+# 4. Fuzz 模糊测试冒烟
+step "4. 模糊测试冒烟 (Fuzz Smoke)"
+run_stage "fuzz_smoke" zig build test-fuzz-smoke --summary all
+
+# 5. 性能基准与高负载压力测试 (Debug 模式无越界与无 Panic 校验)
+if [[ "$DO_PERF" == true ]]; then
+    step "5. 性能与高并发压力回归 (14 perf benchmarks)"
+    run_stage "perf_benchmarks" zig build test-perf
+fi
+
+# 6. Release 模式性能基准 (可选)
+if [[ "$DO_PERF_RELEASE" == true ]]; then
+    step "6. ReleaseFast 性能基准"
+    run_stage "perf_release" zig build test-perf-release
+fi
+
+FINISHED=true

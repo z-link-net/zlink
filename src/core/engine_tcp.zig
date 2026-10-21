@@ -1601,6 +1601,7 @@ pub fn handleTcpRx(
             if (outcome.free_buf) self.pool.free(buf);
             if (outcome.event_type) |event_type| {
                 if (event_type == .recv_ready and outcome.delivered == 0) return;
+                if (event_type == .recv_ready and !self.sessions.getTcpCtrl(session).is_accepted) return;
                 pushEventBestEffort(self, .{
                     .typ = event_type,
                     .conn = conn,
@@ -1744,6 +1745,7 @@ pub fn handleTcpRx(
                 if (outcome.free_buf) self.pool.free(buf);
                 if (outcome.event_type) |event_type| {
                     if (event_type == .recv_ready and outcome.delivered == 0) return;
+                    if (event_type == .recv_ready and !self.sessions.getTcpCtrl(session).is_accepted) return;
                     pushEventBestEffort(self, .{
                         .typ = event_type,
                         .conn = conn,
@@ -1985,14 +1987,18 @@ pub fn handleTcpRx(
                         }
 
                         if (outcome.event_type) |ev_typ| {
-                            pushEventBestEffort(self, .{
-                                .typ = ev_typ,
-                                .conn = conn,
-                                .listener = listener_session_found.listenerHandle(),
-                                .l3_proto = l3_proto,
-                                .l4_proto = .tcp,
-                                .readable_bytes = if (outcome.delivered > 0) outcome.delivered else tcp.payload_len,
-                            });
+                            if (ev_typ == .recv_ready and !tcp_ctrl.is_accepted) {
+                                // Connection has not been accepted yet; payload is buffered in queue
+                            } else {
+                                pushEventBestEffort(self, .{
+                                    .typ = ev_typ,
+                                    .conn = conn,
+                                    .listener = listener_session_found.listenerHandle(),
+                                    .l3_proto = l3_proto,
+                                    .l4_proto = .tcp,
+                                    .readable_bytes = if (outcome.delivered > 0) outcome.delivered else tcp.payload_len,
+                                });
+                            }
                         }
                     } else {
                         self.pool.free(buf);
@@ -2134,6 +2140,7 @@ pub fn handleTcpRx(
                 if (event_type == .closed or event_type == .reset) {
                     if (debug_mode) std.log.info("[TCP_CLOSE] path=matched_session conn_slot={} event={any} state={any} flags=0x{x} payload_len={} delivered={}", .{ conn.slot, event_type, session.tcp_state, tcp.flags, tcp.payload_len, outcome.delivered });
                 }
+                if (event_type == .recv_ready and !self.sessions.getTcpCtrl(session).is_accepted) return;
                 pushEventBestEffort(self, .{
                     .typ = event_type,
                     .conn = conn,

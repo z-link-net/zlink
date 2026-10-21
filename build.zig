@@ -8,11 +8,19 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(u32, "batch_size", batch_size);
 
+    const test_filter = b.option([]const u8, "test-filter", "Skip tests that do not match filter");
+    var filters_buf: [1][]const u8 = undefined;
+    const filters: []const []const u8 = if (test_filter) |f| blk: {
+        filters_buf[0] = f;
+        break :blk filters_buf[0..1];
+    } else &.{};
+
     const zlink_mod = b.addModule("zlink", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
         .omit_frame_pointer = false,
+        .link_libc = true,
     });
     zlink_mod.addOptions("build_options", options);
 
@@ -50,6 +58,7 @@ pub fn build(b: *std.Build) void {
 
     const lib_tests = b.addTest(.{
         .root_module = lib_root,
+        .filters = filters,
     });
 
     const run_lib_tests = b.addRunArtifact(lib_tests);
@@ -67,6 +76,7 @@ pub fn build(b: *std.Build) void {
 
     const integration_tests = b.addTest(.{
         .root_module = integration_test_root,
+        .filters = filters,
     });
 
     const run_integration_tests = b.addRunArtifact(integration_tests);
@@ -84,6 +94,7 @@ pub fn build(b: *std.Build) void {
 
     const perf_tests = b.addTest(.{
         .root_module = perf_test_root,
+        .filters = filters,
     });
 
     const run_perf_tests = b.addRunArtifact(perf_tests);
@@ -123,12 +134,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     perf_release_root.addImport("zlink", zlink_release_mod);
-    const perf_test_filter = b.option([]const u8, "test-filter", "Skip tests that do not match filter");
-    var filters_buf: [1][]const u8 = undefined;
-    const filters: []const []const u8 = if (perf_test_filter) |f| blk: {
-        filters_buf[0] = f;
-        break :blk filters_buf[0..1];
-    } else &.{};
 
     const perf_release_tests = b.addTest(.{
         .root_module = perf_release_root,
@@ -142,11 +147,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/fuzz.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     fuzz_smoke_root.addImport("zlink", zlink_mod);
 
     const fuzz_smoke_tests = b.addTest(.{
         .root_module = fuzz_smoke_root,
+        .filters = filters,
     });
 
     const run_fuzz_smoke_tests = b.addRunArtifact(fuzz_smoke_tests);

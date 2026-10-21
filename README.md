@@ -28,17 +28,21 @@
 | L3 | IPv4, IPv6, ICMPv4, ICMPv6（部分支持） |
 | L4 | TCP, UDP |
 
-## 快速开始
+## 快速开始与验证
 
 ```bash
-# 构建
-zig build
+# 本地 fail-closed 门禁（单元/集成/Fuzz/性能全链路）
+./scripts/ci_gate.sh
 
-# 测试
-zig build test-all
+# 自动化测试
+zig build test               # 单元测试 (231 项用例)
+zig build test-integration   # 协议端到端集成测试 (23 项用例)
+zig build test-fuzz-smoke    # Fuzz 模糊测试冒烟
+zig build test-perf          # 14 项性能与压力测试
+zig build test-all           # 组合全量测试套件
 
-# 运行示例
-zig build run
+# 测试过滤（支持通配或前缀）
+zig build test -Dtest-filter="tcp"
 ```
 
 ## 使用示例

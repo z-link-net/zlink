@@ -85,7 +85,11 @@ pub fn createAcceptedTcp(self: anytype, local_port: types.Port) types.Error!Conn
     if (countActiveTcpConnections(self) >= self.cfg.tables.max_tcp_conn) return types.Error.NoMem;
     // 外部显式预创建 accepted conn 时无 queue 上下文，使用 0 作为默认值；
     // 实际 RX 路径的 queue id 在 accept() 从 PendingAccept 取出后写入。
-    return self.sessions.createAcceptedTcpHandle(local_port, 0);
+    const conn = try self.sessions.createAcceptedTcpHandle(local_port, 0);
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        self.sessions.getTcpCtrl(session).is_accepted = true;
+    }
+    return conn;
 }
 
 /// 设置 TCP 接收序列号（rcv_nxt）
@@ -332,6 +336,23 @@ fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.Tcp
     if (family == .ipv4) {
         tcp_impl.updateFastPathMask(accepted, tcp_ctrl);
         tcp_impl.buildAckTemplate(self, accepted, .ipv4);
+    }
+    const conn = accepted.connHandle();
+    if (conn.slot < self.rx.conn_rx_queues.len) {
+        const queue_bytes = self.rx.conn_rx_queues[conn.slot].total_bytes;
+        if (queue_bytes > 0) {
+            pushEvent(self, .{
+                .typ = .recv_ready,
+                .conn = conn,
+                .listener = null,
+                .l3_proto = switch (family) {
+                    .ipv4 => .ipv4,
+                    .ipv6 => .ipv6,
+                },
+                .l4_proto = .tcp,
+                .readable_bytes = queue_bytes,
+            }) catch {};
+        }
     }
 }
 
@@ -1314,7 +1335,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
                         self.events.recv_ready_event_idx[conn.slot] = invalid_idx;
                     }
                 }
-            } else if (ev.typ == .send_ready) {
+            } else if (ev.typ == .send_ready and ev.l4_proto == .tcp) {
                 const cached_idx = self.events.send_ready_event_idx[conn.slot];
                 if (cached_idx != invalid_idx) {
                     if (cached_idx >= pending_len) {
@@ -1378,7 +1399,7 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
         if (conn.slot < self.events.recv_ready_event_idx.len) {
             if (ev.typ == .recv_ready) {
                 self.events.recv_ready_event_idx[conn.slot] = @intCast(tail);
-            } else if (ev.typ == .send_ready) {
+            } else if (ev.typ == .send_ready and ev.l4_proto == .tcp) {
                 self.events.send_ready_event_idx[conn.slot] = @intCast(tail);
             }
         }

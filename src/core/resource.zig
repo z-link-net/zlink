@@ -264,7 +264,7 @@ test "resource: tcp connection limit" {
 
     const result2 = rm.canCreateTcpConnection();
     try testing.expectEqual(false, result2.allowed);
-    try testing.expectEqual(types.Error.NoMem, result2.err);
+    try testing.expectEqual(types.Error.NoMem, result2.err.?);
 }
 
 test "resource: usage percent" {

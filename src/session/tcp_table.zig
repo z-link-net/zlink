@@ -108,6 +108,8 @@ pub const TcpSession = struct {
     retrans_count: u8 = 0,
     /// 是否已发送快速重传
     fast_retx_sent: bool = false,
+    /// 连接是否已被应用层 accept 获取（主动打开或 accept 后置为 true）
+    is_accepted: bool = false,
     /// 是否启用 SACK
     sack_permitted: bool = false,
     /// RFC 3168 ECN 支持协商状态（三次握手均通告 ECN）

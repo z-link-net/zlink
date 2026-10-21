@@ -917,6 +917,7 @@ pub const SessionTable = struct {
         self.removeIfWildcard(session);
         session.key.remote_port = pending.remote_port;
         const tcp_ctrl = self.getTcpCtrl(session);
+        tcp_ctrl.is_accepted = true;
         if (pending.conn_id.slot == 0 or tcp_ctrl.rcv_nxt == 0) {
             tcp_ctrl.rcv_nxt = pending.rcv_nxt;
         }
@@ -970,6 +971,7 @@ pub const SessionTable = struct {
         const tcp_ctrl = &self.tcp.cold[idx];
         tcp_ctrl.snd_wnd = 65535;
         tcp_ctrl.rcv_wnd = 65535;
+        tcp_ctrl.is_accepted = true;
 
         return s.connHandle();
     }
@@ -1010,18 +1012,18 @@ pub const SessionTable = struct {
 
     /// 获取监听器查找哈希未命中次数
     pub fn getListenerLookupMisses(self: *const SessionTable) u64 {
-    return self.listener_lookup_misses.load(.monotonic);
-}
+        return self.listener_lookup_misses.load(.monotonic);
+    }
 
-/// 获取 Session 插入次数（Phase 2 / Task 2.3）
-pub fn getInserts(self: *const SessionTable) u64 {
-    return self.inserts.load(.monotonic);
-}
+    /// 获取 Session 插入次数（Phase 2 / Task 2.3）
+    pub fn getInserts(self: *const SessionTable) u64 {
+        return self.inserts.load(.monotonic);
+    }
 
-/// 获取 Session 驱逐次数（Phase 2 / Task 2.3）
-pub fn getEvictions(self: *const SessionTable) u64 {
-    return self.evictions.load(.monotonic);
-}
+    /// 获取 Session 驱逐次数（Phase 2 / Task 2.3）
+    pub fn getEvictions(self: *const SessionTable) u64 {
+        return self.evictions.load(.monotonic);
+    }
 
     /// 获取最大冲突链长度
     pub fn getMaxCollisionChainLength(self: *const SessionTable, listener: bool) u32 {

@@ -50,11 +50,13 @@ pub const RouteTable = struct {
         const rt = try allocator.create(RouteTable);
         errdefer allocator.destroy(rt);
 
-        rt.allocator = allocator;
-        rt.dir24 = null;
-
-        rt.dir8 = try std.ArrayList(u32).initCapacity(allocator, 0);
-        rt.entries = try std.ArrayList(RouteEntry).initCapacity(allocator, 0);
+        rt.* = .{
+            .allocator = allocator,
+            .dir24 = null,
+            .dir8 = try std.ArrayList(u32).initCapacity(allocator, 0),
+            .default_route_idx = 0,
+            .entries = try std.ArrayList(RouteEntry).initCapacity(allocator, 0),
+        };
 
         // 索引 0 保留为空路由
         try rt.entries.append(allocator, RouteEntry{
@@ -194,12 +196,14 @@ pub const RouteTable = struct {
                 if ((val & 0x8000_0000) != 0) {
                     // 已经被细化到 dir8，遍历 dir8 块进行增量覆盖
                     const dir8_base = val & 0x7FFF_FFFF;
-                    var j: u32 = 0;
-                    while (j < 256) : (j += 1) {
-                        const old_idx = @atomicLoad(u32, &self.dir8.items[dir8_base + j], .acquire);
-                        const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
-                        if (entry.mask_len >= old_mask_len) {
-                            @atomicStore(u32, &self.dir8.items[dir8_base + j], entry_idx, .release);
+                    if (dir8_base + 256 <= self.dir8.items.len) {
+                        var j: u32 = 0;
+                        while (j < 256) : (j += 1) {
+                            const old_idx = @atomicLoad(u32, &self.dir8.items[dir8_base + j], .acquire);
+                            const old_mask_len = if (old_idx == 0) 0 else self.entries.items[old_idx].mask_len;
+                            if (entry.mask_len >= old_mask_len) {
+                                @atomicStore(u32, &self.dir8.items[dir8_base + j], entry_idx, .release);
+                            }
                         }
                     }
                 } else {
@@ -263,7 +267,7 @@ pub const RouteTable = struct {
 
         const SortContext = struct {
             entries: []const RouteEntry,
-        /// 路由条目比较函数（用于排序，先按前缀长度降序，再按 metric）
+            /// 路由条目比较函数（用于排序，先按前缀长度降序，再按 metric）
             pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
                 return ctx.entries[a].mask_len < ctx.entries[b].mask_len;
             }

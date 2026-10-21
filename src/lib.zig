@@ -39,6 +39,8 @@ pub const CongestionControl = traits.CongestionControl;
 
 pub const flow_ctrl = @import("core/flow_ctrl.zig");
 pub const FlowCtrlState = flow_ctrl.FlowCtrlState;
+pub const dos_protection = @import("core/dos_protection.zig");
+pub const resource = @import("core/resource.zig");
 
 /// ═══════════════════════════════════════════════════════════
 /// 配置边界 (STABLE)
@@ -70,6 +72,8 @@ pub const icmpv6 = @import("l3/icmpv6.zig");
 pub const ndp = @import("l3/ndp.zig");
 pub const iface = @import("l3/iface.zig");
 pub const route = @import("l3/route.zig");
+pub const ipv4_reassembly = @import("l3/ipv4_reassembly.zig");
+pub const ipv6_reassembly = @import("l3/ipv6_reassembly.zig");
 
 pub const udp = @import("l4/udp/udp.zig");
 pub const tcp = @import("l4/tcp/tcp.zig");

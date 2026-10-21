@@ -730,10 +730,11 @@ test "perf: tcp rx multi-conn stress" {
     defer std.heap.page_allocator.free(templates);
 
     for (templates, 0..) |*storage, conn_idx| {
-        var buf = zlink.buffer.Buffer.init(storage[0..].ptr);
-        buf.data_off = @intCast(storage.len);
+        var tmp: [160]u8 = undefined;
+        var buf = zlink.buffer.Buffer.init(tmp[0..].ptr);
+        buf.data_off = @intCast(tmp.len);
         buf.data_len = 0;
-        buf.buf_len = @intCast(storage.len);
+        buf.buf_len = @intCast(tmp.len);
         buf.refcnt = 1;
 
         try zlink.buffer.copyFrom(&buf, &payload);
@@ -859,7 +860,7 @@ test "perf: udp rx throughput" {
 
     const iterations = 100000;
     var pkts: [64]*zlink.buffer.PacketBuf = undefined;
-    
+
     // 构造一个 UDP 包
     var raw: [128]u8 = [_]u8{0} ** 128;
     var buf = zlink.buffer.Buffer.init(&raw);
@@ -967,4 +968,3 @@ test "perf: udp rx multi-conn stress" {
     std.debug.print("  avg_ns     : {d} ns/pkt\n", .{total_ns / total_iterations});
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
 }
-

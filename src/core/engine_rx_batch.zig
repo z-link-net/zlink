@@ -21,10 +21,13 @@ pub var mutated_rx_fallback_diag = std.atomic.Value(u32).init(0);
 pub var ingest_tcp_diag = std.atomic.Value(u32).init(0);
 
 pub fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
-    const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
-    const stable = try pool.alloc(pool.owner_core, pkt.data_len);
+    const header_copy: u16 = if (pkt.data_off >= 28) 28 else 0;
+    const stable = try pool.alloc(pool.owner_core, pkt.data_len + header_copy);
     errdefer pool.free(stable);
-    try buffer_mod.copyFrom(stable, payload);
+    const src_slice = pkt.buf_addr[pkt.data_off - header_copy .. pkt.data_off + pkt.data_len];
+    try buffer_mod.copyFrom(stable, src_slice);
+    stable.data_off += header_copy;
+    stable.data_len = pkt.data_len;
     stable.l2_len = pkt.l2_len;
     stable.l3_len = pkt.l3_len;
     stable.l4_len = pkt.l4_len;

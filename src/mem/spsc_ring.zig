@@ -80,10 +80,10 @@ pub const SpscRing = struct {
         const current_head = @atomicLoad(u32, &self.head, .monotonic);
         const current_tail = @atomicLoad(u32, &self.tail, .acquire);
 
-        if (current_head - current_tail >= self.capacity) return false;
+        if (current_head -% current_tail >= self.capacity) return false;
 
         self.buffer[current_head & self.mask] = pkt;
-        @atomicStore(u32, &self.head, current_head + 1, .release);
+        @atomicStore(u32, &self.head, current_head +% 1, .release);
         return true;
     }
 
@@ -92,7 +92,7 @@ pub const SpscRing = struct {
         if (pkts.len == 0) return 0;
         const current_head = @atomicLoad(u32, &self.head, .monotonic);
         const current_tail = @atomicLoad(u32, &self.tail, .acquire);
-        const used = current_head - current_tail;
+        const used = current_head -% current_tail;
         if (used >= self.capacity) return 0;
 
         const avail_space = self.capacity - used;
@@ -100,9 +100,9 @@ pub const SpscRing = struct {
 
         var i: u32 = 0;
         while (i < to_push) : (i += 1) {
-            self.buffer[(current_head + i) & self.mask] = pkts[i];
+            self.buffer[(current_head +% i) & self.mask] = pkts[i];
         }
-        @atomicStore(u32, &self.head, current_head + to_push, .release);
+        @atomicStore(u32, &self.head, current_head +% to_push, .release);
         return to_push;
     }
 
@@ -115,7 +115,7 @@ pub const SpscRing = struct {
         if (current_tail == current_head) return null;
 
         const pkt = self.buffer[current_tail & self.mask];
-        @atomicStore(u32, &self.tail, current_tail + 1, .release);
+        @atomicStore(u32, &self.tail, current_tail +% 1, .release);
         return pkt;
     }
 
@@ -125,36 +125,39 @@ pub const SpscRing = struct {
         const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
         const current_head = @atomicLoad(u32, &self.head, .acquire);
 
-        const avail_cnt = current_head - current_tail;
-        if (avail_cnt == 0) return 0;
+        const avail_cnt = current_head -% current_tail;
+        if (avail_cnt == 0 or avail_cnt > self.capacity) return 0;
 
         const to_pop: u32 = @intCast(@min(out.len, avail_cnt));
         var i: u32 = 0;
         while (i < to_pop) : (i += 1) {
-            out[i] = self.buffer[(current_tail + i) & self.mask];
+            out[i] = self.buffer[(current_tail +% i) & self.mask];
         }
-        @atomicStore(u32, &self.tail, current_tail + to_pop, .release);
+        @atomicStore(u32, &self.tail, current_tail +% to_pop, .release);
         return to_pop;
     }
 
     /// 获取当前队列深度（元素数量）
     pub fn depth(self: *const SpscRing) u32 {
-        const current_head = @atomicLoad(u32, &self.head, .monotonic);
-        const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
-        return current_head - current_tail;
+        const current_head = @atomicLoad(u32, &self.head, .acquire);
+        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
+        const diff = current_head -% current_tail;
+        if (diff > self.capacity) return 0;
+        return diff;
     }
 
     /// 检查队列是否已满
     pub inline fn isFull(self: *const SpscRing) bool {
-        const current_head = @atomicLoad(u32, &self.head, .monotonic);
+        const current_head = @atomicLoad(u32, &self.head, .acquire);
         const current_tail = @atomicLoad(u32, &self.tail, .acquire);
-        return current_head - current_tail >= self.capacity;
+        const diff = current_head -% current_tail;
+        return diff >= self.capacity and diff <= (std.math.maxInt(u32) / 2);
     }
 
     /// 获取队列可用槽位数
     pub fn available(self: *const SpscRing) u16 {
         const d = self.depth();
-        const avail = self.capacity - d;
+        const avail = if (d >= self.capacity) 0 else self.capacity - d;
         return @intCast(@min(avail, std.math.maxInt(u16)));
     }
 };

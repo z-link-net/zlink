@@ -93,6 +93,30 @@ pub fn validateIcmpv6Checksum(self: anytype, l4_buf: *buffer_mod.PacketBuf, src_
     return types.Error.Invalid;
 }
 
+/// RX error logging is attacker-reachable: a flood of malformed frames or bad
+/// checksums must not turn into a log flood. Budget is per IO thread and per
+/// one-second window; the counters live in thread-local storage so the hot path
+/// never touches a shared cache line.
+threadlocal var rx_warn_window_ns: u64 = 0;
+threadlocal var rx_warn_window_lines: u32 = 0;
+
+const rx_warn_lines_per_second: u32 = 32;
+
+inline fn rxWarnAllowed(now_ns: u64) bool {
+    if (now_ns -% rx_warn_window_ns >= std.time.ns_per_s) {
+        rx_warn_window_ns = now_ns;
+        rx_warn_window_lines = 0;
+    }
+    if (rx_warn_window_lines >= rx_warn_lines_per_second) return false;
+    rx_warn_window_lines += 1;
+    return true;
+}
+
+fn rxWarn(self: anytype, comptime fmt: []const u8, args: anytype) void {
+    if (!rxWarnAllowed(self.last_now_ns)) return;
+    std.log.warn(fmt, args);
+}
+
 /// 处理单帧（内部）
 pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
     const debug_mode = self.cfg.debug_mode;
@@ -108,7 +132,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
         if (FastParser.parseTcpIpv4AVX512(data_ptr, self.sessions.hash_seed)) |res| {
             const l3_t0 = self.probeNow(debug_mode);
             tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null, null, null) catch |err| {
-                std.log.warn("processFrame: handleTcpRx (avx512 fast) failed, err={s}", .{@errorName(err)});
+                rxWarn(self, "processFrame: handleTcpRx (avx512 fast) failed, err={s}", .{@errorName(err)});
                 self.pool.free(l2_buf);
                 return err;
             };
@@ -262,7 +286,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                         };
 
                         tcp_impl.handleTcpRx(self, .ipv4, src_ip, dst_ip, peer_mac, l2_buf, meta, fast_session, null, null) catch |err| {
-                            std.log.warn("processFrame: handleTcpRx (generic fast) failed, err={s}, src_port={d} dst_port={d}", .{ @errorName(err), meta.src_port, meta.dst_port });
+                            rxWarn(self, "processFrame: handleTcpRx (generic fast) failed, err={s}, src_port={d} dst_port={d}", .{ @errorName(err), meta.src_port, meta.dst_port });
                             self.pool.free(l2_buf);
                             return err;
                         };
@@ -282,7 +306,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                     l2_buf.data_len = ip_total_len - 20;
 
                     self.handleUdpRx(.ipv4, l2_buf) catch |err| {
-                        std.log.warn("processFrame: handleUdpRx (ipv4 fast) failed, err={s}", .{@errorName(err)});
+                        rxWarn(self, "processFrame: handleUdpRx (ipv4 fast) failed, err={s}", .{@errorName(err)});
                         return err;
                     };
                     self.probeAdd(debug_mode, &self.perf_probe.l3_parse_ns, l3_t0);
@@ -294,7 +318,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
 
     const l2_t0 = self.probeNow(debug_mode);
     const eth_view = ethernet.parse(l2_buf) catch |err| {
-        std.log.warn("processFrame: ethernet.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
+        rxWarn(self, "processFrame: ethernet.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
         self.pool.free(l2_buf);
         return err;
     };
@@ -306,7 +330,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
         ethernet.ETHER_TYPE_IPV4 => {
             const l3_t0 = self.probeNow(debug_mode);
             const ip4 = ipv4_mod.parse(l2_buf) catch |err| {
-                std.log.warn("processFrame: ipv4_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
+                rxWarn(self, "processFrame: ipv4_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
                 self.pool.free(l2_buf);
                 return err;
             };
@@ -320,7 +344,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                         return;
                     }
                 } else |err| {
-                    std.log.warn("processFrame: reassembly.addFragment failed, err={s}", .{@errorName(err)});
+                    rxWarn(self, "processFrame: reassembly.addFragment failed, err={s}", .{@errorName(err)});
                     self.pool.free(l2_buf);
                     self.stats.rx_dropped_invalid_frame += 1;
                     return err;
@@ -337,7 +361,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                     defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ctrl_path_ns, tcp_dispatch_t0);
                     if (tcp_impl.probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
                     tcp_impl.handleTcpRx(self, .ipv4, ip4.hdr.src, ip4.hdr.dst, eth_view.hdr.src, l2_buf, null, null, null, null) catch |err| {
-                        std.log.warn("processFrame: handleTcpRx (ipv4 generic) failed, err={s}", .{@errorName(err)});
+                        rxWarn(self, "processFrame: handleTcpRx (ipv4 generic) failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };
@@ -345,7 +369,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 },
                 @intFromEnum(types.Proto.udp) => {
                     validateUdpChecksumIpv4(self, l2_buf, ip4.hdr.src, ip4.hdr.dst) catch |err| {
-                        std.log.warn("processFrame: validateUdpChecksumIpv4 failed, err={s}", .{@errorName(err)});
+                        rxWarn(self, "processFrame: validateUdpChecksumIpv4 failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };
@@ -372,7 +396,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
         ethernet.ETHER_TYPE_IPV6 => {
             const t_start = self.probeNow(self.cfg.debug_mode);
             const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
-                std.log.warn("processFrame: ipv6_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
+                rxWarn(self, "processFrame: ipv6_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
                 self.pool.free(l2_buf);
                 return err;
             };
@@ -387,7 +411,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                     defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ctrl_path_ns, tcp_dispatch_t0);
                     if (tcp_impl.probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
                     tcp_impl.handleTcpRx(self, .ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null, ip6.hdr.src, ip6.hdr.dst) catch |err| {
-                        std.log.warn("processFrame: handleTcpRx (ipv6) failed, err={s}", .{@errorName(err)});
+                        rxWarn(self, "processFrame: handleTcpRx (ipv6) failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };
@@ -396,7 +420,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 ipv6_mod.IPV6_NEXT_UDP => {
                     @branchHint(.likely);
                     validateUdpChecksumIpv6(self, l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
-                        std.log.warn("processFrame: validateUdpChecksumIpv6 failed, err={s}", .{@errorName(err)});
+                        rxWarn(self, "processFrame: validateUdpChecksumIpv6 failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };
@@ -405,7 +429,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 ipv6_mod.IPV6_NEXT_ICMPV6 => {
                     @branchHint(.unlikely);
                     validateIcmpv6Checksum(self, l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
-                        std.log.warn("processFrame: validateIcmpv6Checksum failed, err={s}", .{@errorName(err)});
+                        rxWarn(self, "processFrame: validateIcmpv6Checksum failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };

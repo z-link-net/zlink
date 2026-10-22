@@ -1850,7 +1850,13 @@ pub fn handleTcpRx(
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
-            const cookie_diag = syn_cookie_diag_count.fetchAdd(1, .monotonic);
+            // The diagnostic counter is only consumed by Debug builds. Keeping
+            // the atomic out of Release avoids a shared cache line on every
+            // cookie ACK.
+            const cookie_diag: u32 = if (builtin.mode == .Debug)
+                syn_cookie_diag_count.fetchAdd(1, .monotonic)
+            else
+                0;
             if (builtin.mode == .Debug and cookie_diag < 16) {
                 const cookie = @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(
                     self.syn_cookie_key,

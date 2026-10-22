@@ -359,7 +359,14 @@ pub const SessionTable = struct {
         var self = SessionTable{
             .allocator = allocator,
             .platform = platform,
-            .hash_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x09, 0x87, 0x65, 0x43, 0x21 },
+            // A fixed seed lets an attacker precompute collisions against the
+            // session tables. Honour the configured seed, otherwise draw one
+            // from the platform RNG (getrandom by default).
+            .hash_seed = cfg.hash_seed orelse blk: {
+                var seed = [_]u8{0} ** 16;
+                platform.random(platform.ctx, &seed);
+                break :blk seed;
+            },
             .tcp_slot_count = undefined,
             .udp_slot_count = undefined,
             .tcp = undefined,

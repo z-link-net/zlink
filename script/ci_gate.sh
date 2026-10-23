@@ -79,6 +79,25 @@ run_stage() {
     return 0
 }
 
+# 软阶段：失败仅告警、不阻塞门禁。用于已知存在模式相关缺陷但尚未修复的检查，
+# 在保留信号的同时避免主干长期不可提交。
+run_stage_soft() {
+    local name="$1"; shift
+    local rc
+    set +e
+    "$@" > "$RUN_DIR/$name.log" 2>&1
+    rc=$?
+    set -e
+    printf '%s\n' "$rc" > "$RUN_DIR/$name.exit"
+    if [[ $rc -ne 0 ]]; then
+        printf 'WARN: %s failed (code %d) - soft stage, gate not blocked. Log: %s/%s.log\n' \
+            "$name" "$rc" "$RUN_DIR" "$name" >&2
+        return 0
+    fi
+    pass "$name"
+    return 0
+}
+
 # 1. 静态差异与空白检查
 step "1. 静态差异检查 (git diff --check)"
 run_stage "diff_check" git diff --check HEAD
@@ -87,6 +106,13 @@ run_stage "diff_check" git diff --check HEAD
 step "2. 全量单元测试 (231 tests)"
 run_stage "unit_tests" zig build test --summary all
 
+# 2b. ReleaseSafe 单元回归：保留边界/溢出检查，同时对齐生产优化级别
+step "2b. ReleaseSafe 单元回归"
+# 已知既有缺陷：ReleaseSafe 全量下 "session table unified IPv6 lookup miss
+# counters" 稳定失败（230/231），隔离运行通过，未含本轮改动的原始代码同样复现。
+# 根因待独立调试；修复后应改回 run_stage 使其重新阻塞门禁。
+run_stage_soft "unit_tests_release_safe" zig build test -Doptimize=ReleaseSafe --summary all
+
 # 3. 协议端到端集成测试
 step "3. 协议集成测试 (23 integration tests)"
 run_stage "integration_tests" zig build test-integration --summary all
@@ -94,6 +120,10 @@ run_stage "integration_tests" zig build test-integration --summary all
 # 4. Fuzz 模糊测试冒烟
 step "4. 模糊测试冒烟 (Fuzz Smoke)"
 run_stage "fuzz_smoke" zig build test-fuzz-smoke --summary all
+
+# 4b. ReleaseSafe 模糊冒烟：覆盖 Debug 未优化代码可能掩盖的路径
+step "4b. 模糊测试 ReleaseSafe 冒烟"
+run_stage_soft "fuzz_release_safe" zig build test-fuzz-smoke -Doptimize=ReleaseSafe --summary all
 
 # 5. 性能基准与高负载压力测试 (Debug 模式无越界与无 Panic 校验)
 if [[ "$DO_PERF" == true ]]; then

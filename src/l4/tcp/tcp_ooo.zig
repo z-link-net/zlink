@@ -32,31 +32,30 @@ pub fn insertOoo(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
         return;
     }
 
-    // 仅在接收窗口为正时执行窗口外丢弃。
-    // 当前引擎会在部分路径把 rcv_wnd 复用为队列占用状态，0 不能解释为"无可接收窗口"。
+    // 窗口边界校验必须无条件执行。rcv_wnd 由 flow_ctrl 根据该连接接收队列占用
+    // 缩放得出，队满时显式置 0，其语义就是本端已无接收空间；此时任何携带数据
+    // 的段都不应进入乱序队列，否则会在已经积压的队列上继续加深占用。
     const wnd = session.rcv_wnd;
-    if (wnd != 0) {
-        // 检查包起始是否在窗口外（seq - rcv_nxt >= wnd，使用 wrapping 减法）
-        const start_offset = seq -% session.rcv_nxt;
-        if (start_offset >= wnd) {
+    // 检查包起始是否在窗口外（seq - rcv_nxt >= wnd，使用 wrapping 减法）。
+    // wnd == 0 时该条件对任意 seq 恒成立，因此自然丢弃全部新数据段。
+    const start_offset = seq -% session.rcv_nxt;
+    if (start_offset >= wnd) {
+        pool.free(pkt);
+        return;
+    }
+
+    // 检查包结束是否超出窗口上界（seq + data_len > rcv_nxt + wnd），
+    // 使用 wrapping 加法处理序列号回绕。
+    const wnd_end = session.rcv_nxt +% wnd;
+    const pkt_end = seq +% @as(u32, pkt.data_len);
+    if (pkt_end -% session.rcv_nxt > wnd) {
+        const excess = pkt_end -% wnd_end;
+        if (excess >= pkt.data_len) {
+            // 整个包都在窗口外
             pool.free(pkt);
             return;
         }
-
-        // 检查包结束是否超出窗口上界（seq + data_len > rcv_nxt + wnd）
-        // 使用 wrapping 加法处理序列号回绕
-        const wnd_end = session.rcv_nxt +% wnd;
-        const pkt_end = seq +% @as(u32, pkt.data_len);
-        // 如果 pkt_end 超出 wnd_end，截断包的 data_len
-        if (pkt_end -% session.rcv_nxt > wnd) {
-            const excess = pkt_end -% wnd_end;
-            if (excess >= pkt.data_len) {
-                // 整个包都在窗口外
-                pool.free(pkt);
-                return;
-            }
-            pkt.data_len -= @as(u16, @intCast(excess));
-        }
+        pkt.data_len -= @as(u16, @intCast(excess));
     }
 
     pkt.seq = seq;

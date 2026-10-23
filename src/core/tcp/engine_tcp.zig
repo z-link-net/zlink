@@ -16,25 +16,25 @@
 /// - TCP 控制包构造
 const std = @import("std");
 const builtin = @import("builtin");
-const types = @import("types.zig");
-const buffer_mod = @import("../mem/buffer.zig");
-const pool_mod = @import("../mem/pool.zig");
-const session_table_mod = @import("../session/table.zig");
-const session_types = @import("../session/types.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const tcp_state_mod = @import("../l4/tcp/tcp_state.zig");
-const ipv4_mod = @import("../l3/ipv4.zig");
-const ipv6_mod = @import("../l3/ipv6.zig");
-const ethernet = @import("../l2/ethernet.zig");
-const event_mod = @import("event.zig");
-const rx_impl = @import("engine_rx.zig");
-const helpers = @import("engine_helpers.zig");
-const session_api = @import("engine_session_api.zig");
-const spsc_ring_mod = @import("../mem/spsc_ring.zig");
-const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
-const tcp_ooo = @import("../l4/tcp/tcp_ooo.zig");
-const deliver_mod = @import("../session/deliver.zig");
-const traits = @import("traits.zig");
+const types = @import("../types.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const pool_mod = @import("../../mem/pool.zig");
+const session_table_mod = @import("../../session/table.zig");
+const session_types = @import("../../session/types.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const tcp_state_mod = @import("../../l4/tcp/tcp_state.zig");
+const ipv4_mod = @import("../../l3/ipv4.zig");
+const ipv6_mod = @import("../../l3/ipv6.zig");
+const ethernet = @import("../../l2/ethernet.zig");
+const event_mod = @import("../event.zig");
+const rx_impl = @import("../rx/engine_rx.zig");
+const helpers = @import("../engine_helpers.zig");
+const session_api = @import("../engine_session_api.zig");
+const spsc_ring_mod = @import("../../mem/spsc_ring.zig");
+const tcp_rtx = @import("../../l4/tcp/tcp_rtx.zig");
+const tcp_ooo = @import("../../l4/tcp/tcp_ooo.zig");
+const deliver_mod = @import("../../session/deliver.zig");
+const traits = @import("../traits.zig");
 const tcp_types_mod = @import("tcp_types.zig");
 const syn_cookie_handler = @import("tcp_syn_cookie_handler.zig");
 
@@ -131,9 +131,9 @@ pub fn processTcpAck(
     session: *session_table_mod.Session,
     tcp: tcp_mod.TcpView,
     pool: *pool_mod.Pool,
-    timer: *@import("../timer/timer.zig").Timer,
-    cc: @import("traits.zig").CongestionControl,
-    tx_ring: *@import("../mem/spsc_ring.zig").SpscRing,
+    timer: *@import("../../timer/timer.zig").Timer,
+    cc: @import("../traits.zig").CongestionControl,
+    tx_ring: *@import("../../mem/spsc_ring.zig").SpscRing,
     stats: *event_mod.Stats,
     now_ns: u64,
     persist_interval_ns: u64,
@@ -195,7 +195,7 @@ pub fn processTcpAck(
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
         notifyLoss(conn_cc, .dup_ack);
         if (conn_cc.algo == .newreno) {
-            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
+            const newreno = @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
             newreno.recover_seq = tcp_ctrl.snd_nxt;
         }
 
@@ -213,7 +213,7 @@ pub fn processTcpAck(
     }
     if (tcp.ack_num > prev_snd_una) {
         if (conn_cc.algo == .newreno) {
-            const newreno = @as(*@import("../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
+            const newreno = @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
             if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
                 newreno.in_recovery = false;
                 newreno.recover_seq = 0;
@@ -247,7 +247,7 @@ pub fn insertAndDeliverOoo(
     queue: *deliver_mod.RxQueue,
     pool: *pool_mod.Pool,
     max_ooo_bytes: u32,
-    mode: @import("config.zig").OooMode,
+    mode: @import("../config.zig").OooMode,
 ) u32 {
     return tcp_ooo.processRxData(session_table.getTcpCtrl(session), buf, tcp.seq_num, queue, pool, max_ooo_bytes, mode);
 }
@@ -255,7 +255,7 @@ pub fn insertAndDeliverOoo(
 /// 构造 TCP 控制包
 pub fn buildTcpControlPacket(
     pool: *pool_mod.Pool,
-    cfg: @import("config.zig").Config,
+    cfg: @import("../config.zig").Config,
     l3_proto: EventL3Proto,
     src_port: types.Port,
     dst_port: types.Port,
@@ -309,7 +309,7 @@ pub fn buildTcpControlPacket(
 /// 构造带 TCP 选项的控制包
 pub fn buildTcpControlPacketWithOptions(
     pool: *pool_mod.Pool,
-    cfg: @import("config.zig").Config,
+    cfg: @import("../config.zig").Config,
     l3_proto: EventL3Proto,
     src_port: types.Port,
     dst_port: types.Port,
@@ -1846,7 +1846,7 @@ pub fn handleTcpRx(
                 syn_cookie_ok = if (family == .ipv4)
                     verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns)
                 else
-                    @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
+                    @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
@@ -1858,7 +1858,7 @@ pub fn handleTcpRx(
             else
                 0;
             if (builtin.mode == .Debug and cookie_diag < 16) {
-                const cookie = @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(
+                const cookie = @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(
                     self.syn_cookie_key,
                     self.cfg.tcp.syn_cookie_slot_seconds,
                     self.cfg.tcp.syn_cookie_accepted_slots,

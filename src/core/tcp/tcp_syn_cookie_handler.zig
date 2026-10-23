@@ -2,13 +2,13 @@
 //! 包含 SYN-ACK 生成（IPv4/IPv6）、SYN Cookie 验证、Payload 克隆。
 //! 这些函数在 TCP 连接建立阶段使用，与数据传输路径分离。
 const std = @import("std");
-const types = @import("types.zig");
-const buffer_mod = @import("../mem/buffer.zig");
-const pool_mod = @import("../mem/pool.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const ipv4_mod = @import("../l3/ipv4.zig");
-const ipv6_mod = @import("../l3/ipv6.zig");
-const ethernet = @import("../l2/ethernet.zig");
+const types = @import("../types.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const pool_mod = @import("../../mem/pool.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const ipv4_mod = @import("../../l3/ipv4.zig");
+const ipv6_mod = @import("../../l3/ipv6.zig");
+const ethernet = @import("../../l2/ethernet.zig");
 const tcp_types = @import("tcp_types.zig");
 
 pub const TcpCtx = tcp_types.TcpCtx;
@@ -39,7 +39,7 @@ pub fn generateSynAck(
     tcp_ack: u32,
     packet_headroom: u16,
 ) ?*buffer_mod.PacketBuf {
-    const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
+    const tcp_syn_cookie = @import("../../l4/tcp/tcp_syn_cookie.zig");
     const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
     const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
@@ -96,7 +96,7 @@ pub fn generateSynAckFast(
 
     if (packet_headroom < alloc_len) return null;
 
-    const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
+    const tcp_syn_cookie = @import("../../l4/tcp/tcp_syn_cookie.zig");
     const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
     const slot = cookie.getTimestampSlot(ctx.last_now_ns);
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
@@ -197,7 +197,7 @@ pub fn generateSynAckV6Fast(
     const frame_len = ethernet.ETH_HDR_SIZE + ipv6_mod.IPV6_HDR_SIZE + tcp_hdr_len;
     if (packet_headroom < frame_len) return null;
 
-    const cookie = @import("../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
+    const cookie = @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);
     const isn = cookie.generateV6(src_ip, dst_ip, src_port, dst_port, cookie.getTimestampSlot(ctx.last_now_ns));
     const syn_ack = ctx.pool.allocFast(frame_len) catch return null;
     syn_ack.data_off = packet_headroom - frame_len;
@@ -262,7 +262,7 @@ pub fn verifySynCookieAck(
     accepted_slots: u32,
     now_ns: u64,
 ) bool {
-    const tcp_syn_cookie = @import("../l4/tcp/tcp_syn_cookie.zig");
+    const tcp_syn_cookie = @import("../../l4/tcp/tcp_syn_cookie.zig");
     const cookie = tcp_syn_cookie.SynCookie.init(syn_cookie_key, slot_seconds, accepted_slots);
     return cookie.verify(tcp.ack_num, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, now_ns);
 }

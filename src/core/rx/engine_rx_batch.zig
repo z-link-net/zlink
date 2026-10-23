@@ -1,21 +1,21 @@
 /// Engine 批量帧处理流水线（64 报文批处理向量化路径）
 /// Engine batched frame processing pipeline (64-packet vectorized path)
 const std = @import("std");
-const types = @import("types.zig");
-const buffer_mod = @import("../mem/buffer.zig");
-const pool_mod = @import("../mem/pool.zig");
-const session_table_mod = @import("../session/table.zig");
-const engine_stats = @import("engine_stats.zig");
-const ipv4_mod = @import("../l3/ipv4.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const udp_mod = @import("../l4/udp/udp.zig");
-const tcp_impl = @import("engine_tcp.zig");
-const deliver_mod = @import("../session/deliver.zig");
-const session_api = @import("engine_session_api.zig");
+const types = @import("../types.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const pool_mod = @import("../../mem/pool.zig");
+const session_table_mod = @import("../../session/table.zig");
+const engine_stats = @import("../engine_stats.zig");
+const ipv4_mod = @import("../../l3/ipv4.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const udp_mod = @import("../../l4/udp/udp.zig");
+const tcp_impl = @import("../tcp/engine_tcp.zig");
+const deliver_mod = @import("../../session/deliver.zig");
+const session_api = @import("../engine_session_api.zig");
 const FastParser = @import("engine_rx_parser.zig").FastParser;
 const engine_rx_frame = @import("engine_rx_frame.zig");
 const filterActiveTcpSession = engine_rx_frame.filterActiveTcpSession;
-const TcpRxFlowCache = @import("engine_flow_cache.zig").TcpRxFlowCache;
+const TcpRxFlowCache = @import("../engine_flow_cache.zig").TcpRxFlowCache;
 
 pub var mutated_rx_fallback_diag = std.atomic.Value(u32).init(0);
 pub var ingest_tcp_diag = std.atomic.Value(u32).init(0);

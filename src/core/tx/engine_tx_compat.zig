@@ -13,8 +13,8 @@
 /// - 从 TX Ring 读取下一帧数据到外部缓冲区（writeNextTx）
 /// - 汇总 Engine 统计信息（getStats）
 const std = @import("std");
-const types = @import("types.zig");
-const buffer_mod = @import("../mem/buffer.zig");
+const types = @import("../types.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
 
 /// 读取 Engine 待发送帧元数据的引用（pending_tx）
 /// 返回当前等待发送的 TxFrameMeta（或 null），用于上层应用构建发送缓冲区。

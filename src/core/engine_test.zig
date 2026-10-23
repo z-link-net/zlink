@@ -1910,15 +1910,25 @@ test "engine core boundary has no platform-specific type leakage" {
         @embedFile("config.zig"),
         @embedFile("deadline.zig"),
         @embedFile("engine.zig"),
-        @embedFile("engine_rx.zig"),
         @embedFile("engine_time.zig"),
-        @embedFile("engine_tx.zig"),
         @embedFile("event.zig"),
         @embedFile("handles.zig"),
         @embedFile("resource.zig"),
         @embedFile("traits.zig"),
         @embedFile("types.zig"),
         @embedFile("validation.zig"),
+        // 以下为实现簇：本次拆分移入子目录。原先契约只看 core 根目录的
+        // 纯基础/编排模块，engine_tcp（2197 行）这类最大文件反而是盲区。
+        @embedFile("rx/engine_rx.zig"),
+        @embedFile("rx/engine_rx_batch.zig"),
+        @embedFile("rx/engine_rx_frame.zig"),
+        @embedFile("rx/engine_rx_parser.zig"),
+        @embedFile("tx/engine_tx.zig"),
+        @embedFile("tx/engine_tx_compat.zig"),
+        @embedFile("tcp/engine_tcp.zig"),
+        @embedFile("tcp/engine_send.zig"),
+        @embedFile("tcp/tcp_types.zig"),
+        @embedFile("tcp/tcp_syn_cookie_handler.zig"),
     };
     for (core_files) |content| {
         for (forbidden) |needle| {

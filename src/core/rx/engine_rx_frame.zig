@@ -1,18 +1,18 @@
 /// Engine 单帧接收处理与协议分发（回退与通用路径）
 /// Engine per-frame RX processing and protocol dispatch (fallback & generic path)
 const std = @import("std");
-const types = @import("types.zig");
-const buffer_mod = @import("../mem/buffer.zig");
-const ethernet = @import("../l2/ethernet.zig");
-const ipv4_mod = @import("../l3/ipv4.zig");
-const ipv6_mod = @import("../l3/ipv6.zig");
-const arp_mod = @import("../l2/arp.zig");
-const udp_mod = @import("../l4/udp/udp.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const icmpv6_mod = @import("../l3/icmpv6.zig");
-const event_mod = @import("event.zig");
-const session_table_mod = @import("../session/table.zig");
-const tcp_impl = @import("engine_tcp.zig");
+const types = @import("../types.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const ethernet = @import("../../l2/ethernet.zig");
+const ipv4_mod = @import("../../l3/ipv4.zig");
+const ipv6_mod = @import("../../l3/ipv6.zig");
+const arp_mod = @import("../../l2/arp.zig");
+const udp_mod = @import("../../l4/udp/udp.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const icmpv6_mod = @import("../../l3/icmpv6.zig");
+const event_mod = @import("../event.zig");
+const session_table_mod = @import("../../session/table.zig");
+const tcp_impl = @import("../tcp/engine_tcp.zig");
 const FastParser = @import("engine_rx_parser.zig").FastParser;
 
 pub const EventL3Proto = event_mod.EventL3Proto;
@@ -167,7 +167,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                         var peer_mac: types.MacAddr = undefined;
                         @memcpy(&peer_mac, data_ptr[6..12]);
 
-                        const flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
+                        const flow_hash = @import("../../session/types.zig").hashKeyWithSeed(.{
                             .proto = .tcp,
                             .local_ip = dst_ip,
                             .local_port = dst_port,

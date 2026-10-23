@@ -29,11 +29,11 @@ const helpers = @import("engine_helpers.zig");
 const engine_stats = @import("engine_stats.zig");
 const session_api = @import("engine_session_api.zig");
 const event_api = @import("engine_event.zig");
-const tx_compat = @import("engine_tx_compat.zig");
+const tx_compat = @import("tx/engine_tx_compat.zig");
 const icmp_impl = @import("engine_icmp.zig");
-const tcp_impl = @import("engine_tcp.zig");
+const tcp_impl = @import("tcp/engine_tcp.zig");
 const time_impl = @import("engine_time.zig");
-const rx_impl = @import("engine_rx.zig");
+const rx_impl = @import("rx/engine_rx.zig");
 const timer_impl = @import("engine_timer.zig");
 const flow_cache = @import("engine_flow_cache.zig");
 const engine_init = @import("engine_init.zig");
@@ -484,5 +484,5 @@ pub const Engine = struct {
 
 test {
     _ = @import("engine_test.zig");
-    _ = @import("engine_rx.zig");
+    _ = @import("rx/engine_rx.zig");
 }

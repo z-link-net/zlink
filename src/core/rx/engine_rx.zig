@@ -8,20 +8,20 @@
 /// - 不直接引用 Engine 类型
 const std = @import("std");
 const builtin = @import("builtin");
-const core = @import("types.zig");
-const types = @import("types.zig");
-const buffer_mod = @import("../mem/buffer.zig");
-const session_table_mod = @import("../session/table.zig");
-const ethernet = @import("../l2/ethernet.zig");
-const ipv4_mod = @import("../l3/ipv4.zig");
-const ipv6_mod = @import("../l3/ipv6.zig");
-const udp_mod = @import("../l4/udp/udp.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const icmpv6_mod = @import("../l3/icmpv6.zig");
-const event_mod = @import("event.zig");
-const session_types = @import("../session/types.zig");
-const tcp_impl = @import("engine_tcp.zig");
-const batch_mod = @import("batch.zig");
+const core = @import("../types.zig");
+const types = @import("../types.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const session_table_mod = @import("../../session/table.zig");
+const ethernet = @import("../../l2/ethernet.zig");
+const ipv4_mod = @import("../../l3/ipv4.zig");
+const ipv6_mod = @import("../../l3/ipv6.zig");
+const udp_mod = @import("../../l4/udp/udp.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const icmpv6_mod = @import("../../l3/icmpv6.zig");
+const event_mod = @import("../event.zig");
+const session_types = @import("../../session/types.zig");
+const tcp_impl = @import("../tcp/engine_tcp.zig");
+const batch_mod = @import("../batch.zig");
 pub const engine_rx_batch = @import("engine_rx_batch.zig");
 pub const engine_rx_frame = @import("engine_rx_frame.zig");
 pub const engine_rx_parser = @import("engine_rx_parser.zig");
@@ -44,7 +44,7 @@ inline fn monotonicNowNs() u64 {
 /// 接收处理上下文
 pub const RxCtx = struct {
     sessions: *session_table_mod.SessionTable,
-    tx_meta: *?@import("event.zig").TxFrameMeta,
+    tx_meta: *?@import("../event.zig").TxFrameMeta,
 };
 
 /// 从外部数据切片构造一个借用的 Buffer（不分配内存）
@@ -84,14 +84,14 @@ pub fn subBuffer(buf: *const buffer_mod.Buffer, offset: u16, len: u16) buffer_mo
 }
 
 pub const UdpMatchResult = struct {
-    matched_conn: ?@import("../session/types.zig").ConnHandle,
+    matched_conn: ?@import("../../session/types.zig").ConnHandle,
     payload_len: u16,
 };
 
 pub const TcpMatchResult = struct {
     event_type: EventType,
-    matched_conn: ?@import("../session/types.zig").ConnHandle,
-    matched_listener: ?@import("../session/types.zig").ListenerHandle,
+    matched_conn: ?@import("../../session/types.zig").ConnHandle,
+    matched_listener: ?@import("../../session/types.zig").ListenerHandle,
     payload_len: u16,
     syn_rx_exact_match_ns: u64 = 0,
     syn_rx_listener_lookup_ns: u64 = 0,
@@ -373,8 +373,8 @@ pub fn ingestBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, now_ns:
 
 test "batch suffix cleanup releases only unprocessed unique packets" {
     const testing = std.testing;
-    const Engine = @import("engine.zig").Engine;
-    const config_mod = @import("config.zig");
+    const Engine = @import("../engine.zig").Engine;
+    const config_mod = @import("../config.zig");
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
@@ -393,8 +393,8 @@ test "batch suffix cleanup releases only unprocessed unique packets" {
 }
 
 test "batch suffix cleanup clamps processed count and conserves every unique packet" {
-    const Engine = @import("engine.zig").Engine;
-    const config_mod = @import("config.zig");
+    const Engine = @import("../engine.zig").Engine;
+    const config_mod = @import("../config.zig");
     var engine = try Engine.init(std.testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
     const cases = [_]struct { processed: usize, released: usize }{

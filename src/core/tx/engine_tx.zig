@@ -12,17 +12,17 @@
 /// - 将帧拷贝到调用方提供的缓冲区前部
 ///
 const std = @import("std");
-const types = @import("types.zig");
+const types = @import("../types.zig");
 const core = types;
-const buffer_mod = @import("../mem/buffer.zig");
-const event_mod = @import("event.zig");
-const ethernet = @import("../l2/ethernet.zig");
-const ipv4_mod = @import("../l3/ipv4.zig");
-const ipv6_mod = @import("../l3/ipv6.zig");
-const udp_mod = @import("../l4/udp/udp.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const config_mod = @import("config.zig");
-const arp_mod = @import("../l2/arp.zig");
+const buffer_mod = @import("../../mem/buffer.zig");
+const event_mod = @import("../event.zig");
+const ethernet = @import("../../l2/ethernet.zig");
+const ipv4_mod = @import("../../l3/ipv4.zig");
+const ipv6_mod = @import("../../l3/ipv6.zig");
+const udp_mod = @import("../../l4/udp/udp.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const config_mod = @import("../config.zig");
+const arp_mod = @import("../../l2/arp.zig");
 
 pub const TxFrameMeta = event_mod.TxFrameMeta;
 pub const EventL3Proto = event_mod.EventL3Proto;

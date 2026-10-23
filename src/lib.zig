@@ -119,9 +119,13 @@ pub const tcp_table = @import("session/tcp_table.zig");
 /// @internal
 pub const udp_table = @import("session/udp_table.zig");
 /// @internal
-pub const engine_tcp = @import("core/engine_tcp.zig");
+pub const engine_tcp = @import("core/tcp/engine_tcp.zig");
 /// @internal
 pub const engine_session_api = @import("core/engine_session_api.zig");
+
+/// 顶层收口入口：下游（zlstack 等）需要排队待发 TX 帧时使用本符号。
+/// 不要按 core 模块名 engine_session_api 引用，否则内部文件重命名会破坏跨仓契约。
+pub const setPendingTx = engine_session_api.setPendingTx;
 
 // ─── 共享引擎类型 (Phase 2+) — 由 zlstack 共享引擎使用 ─────────────────
 /// 共享流缓存查找结果，包含连接句柄及其所属 shard

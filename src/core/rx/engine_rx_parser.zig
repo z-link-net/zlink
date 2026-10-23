@@ -2,9 +2,9 @@
 /// Engine hardware-accelerated and generic TCP parser
 const std = @import("std");
 const builtin = @import("builtin");
-const types = @import("types.zig");
-const tcp_mod = @import("../l4/tcp/tcp.zig");
-const tcp_impl = @import("engine_tcp.zig");
+const types = @import("../types.zig");
+const tcp_mod = @import("../../l4/tcp/tcp.zig");
+const tcp_impl = @import("../tcp/engine_tcp.zig");
 
 pub const FastParser = struct {
     pub const TcpParseResult = struct {
@@ -169,7 +169,7 @@ pub const FastParser = struct {
                 .flags = tcp_flags,
                 .hlen = tcp_hlen,
                 .payload_len = if (ip_total_len > 40 + tcp_hlen) ip_total_len - @as(u16, 40 + tcp_hlen) else 0,
-                .flow_hash = @import("../session/types.zig").hashKeyWithSeed(.{
+                .flow_hash = @import("../../session/types.zig").hashKeyWithSeed(.{
                     .proto = .tcp,
                     .local_ip = dst_ip,
                     .local_port = dst_port,

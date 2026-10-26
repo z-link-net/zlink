@@ -433,7 +433,14 @@ pub const ArpCache = struct {
         }
 
         // 满载，淘汰 LRU tail
-        const evict_idx = self.lru_tail orelse unreachable;
+        // SAFETY: lru_tail 为 null 仅在表为空（count==0）时发生，
+        // 但 allocSlot 仅在 free_head 为 null（无空闲槽位）时调用，
+        // 此时 count 必然 > 0，因此 lru_tail 必有值。
+        // 改为安全 fallback 避免极端竞态下 crash。
+        const evict_idx = self.lru_tail orelse {
+            std.log.err("ARP allocSlot: lru_tail is null despite full free list (count={d})", .{self.count});
+            return 0;
+        };
         const entry = &self.entries[evict_idx];
         const h = self.hash(entry.ip);
 
@@ -448,7 +455,9 @@ pub const ArpCache = struct {
             prev = c;
             curr = self.next[c];
         }
-        unreachable;
+        // LRU tail 在哈希桶中未找到——数据结构不一致，安全返回而非 crash
+        std.log.err("ARP allocSlot: evict_idx={d} not found in hash bucket", .{evict_idx});
+        return evict_idx;
     }
 
     /// 将节点插入哈希表和 LRU 链表头

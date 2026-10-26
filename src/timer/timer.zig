@@ -104,7 +104,7 @@ pub const Timer = struct {
     deadline_heap: std.ArrayListUnmanaged(DeadlineHeapItem),
     wheel_next_deadline: ?u64,
     wheel_next_deadline_dirty: bool,
-    /// P0-PERF-INST 2026-08-01: 定时器诊断计数器（临时，定位后移除）。
+    /// 定时器调度计数器（用于 observability.zig 可观测性导出）。
     diag_sched_total: u64 = 0,
     diag_sched_retransmit: u64 = 0,
     diag_sched_close_timeout: u64 = 0,
@@ -115,8 +115,8 @@ pub const Timer = struct {
     diag_fired_dropped: u64 = 0,
     diag_fast_forward: u64 = 0,
     diag_early_requeue: u64 = 0,
-    /// P0-STAT 2026-08-02: 校准统计——确认 RTO timer 是否"创建-取消"成对，
-    /// 还是"创建后从不取消直到自然到期"。若 cancel==0 说明 timer 无法复用。
+    /// 校准统计——确认 RTO timer 是否"创建-取消"成对，
+    /// 被 observability.zig 消费导出。
     diag_cancel_total: u64 = 0,
     /// Number of cancels that found an active entry after the active counter
     /// had already reached zero. This is a safety-net signal for a lifecycle
@@ -431,7 +431,7 @@ pub const Timer = struct {
         };
     }
 
-    /// P0-STAT 2026-08-02: RTO timer 校准统计。
+    /// RTO timer 校准统计（被 observability.zig 消费）。
     /// sched_rtx：次数创建的 tcp_retransmit timer。
     /// cancel_total：cancel() 调用次数（数据路径应为 0，若为 0 证明 timer 从不复用）。
     /// early_requeue：wheel 提前触发后重入队次数（>sched 数量级说明 advance 在抖动）。
@@ -442,7 +442,7 @@ pub const Timer = struct {
         };
     }
 
-    /// P0-DIAG 2026-08-02: 直接数组状态（count/capacity）。
+    /// Diagnostic:: 直接数组状态（count/capacity）。
     pub fn diagMapState(self: *const Timer) [4]u64 {
         return .{
             self.active_count,     self.capacity,
@@ -479,7 +479,7 @@ pub const Timer = struct {
         };
     }
 
-    /// P0-PERF-INST: 定位 stuck timer 的 wheel node 位置。
+    /// Diagnostic: 定位 stuck timer 的 wheel node 位置。
     pub fn diagStuckNode(self: *const Timer) [5]u64 {
         var res = [_]u64{ 0, 0, 0, 0, 0 };
         if (self.deadline_heap.items.len == 0) return res;
@@ -496,7 +496,7 @@ pub const Timer = struct {
         return res;
     }
 
-    /// P0-DIAG 2026-08-02: 定位 stuck node 所在的 wheel level（0-3）。
+    /// Diagnostic:: 定位 stuck node 所在的 wheel level（0-3）。
     /// 遍历 4 层查找 prev 非空（已在 wheel 中）且 id 匹配的 node。
     pub fn diagStuckLevel(self: *const Timer) u8 {
         if (self.deadline_heap.items.len == 0) return 0xFF;
@@ -665,7 +665,7 @@ pub const Timer = struct {
     fn findFreeEntry(self: *Timer) ?u32 {
         if (self.free_head) |head| {
             if (head >= self.capacity) {
-                // P0-DIAG 2026-08-02: free list 被破坏，dump 现场
+                // Diagnostic:: free list 被破坏，dump 现场
                 std.log.err("FREE_LIST_CORRUPT: head={d} capacity={d} active={d} sched={d} fired_head={d} fired_count={d}", .{
                     head, self.capacity, self.active_count, self.diag_sched_total, self.wheel_fired_head, self.wheel_fired_count,
                 });

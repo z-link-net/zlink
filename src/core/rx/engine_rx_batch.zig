@@ -74,7 +74,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
 
                 const tcp_diag_sample = if (debug_mode and proto == 6) ingest_tcp_diag.fetchAdd(1, .monotonic) else 16;
                 if (debug_mode and proto == 6 and tcp_diag_sample < 16) {
-                    std.log.warn("INGEST_TCP_DIAG preparse self=0x{x} idx={} off={} len={} eth=0x{x} ip=0x{x} proto={} bytes={x}", .{
+                    std.log.debug("INGEST_TCP_DIAG preparse self=0x{x} idx={} off={} len={} eth=0x{x} ip=0x{x} proto={} bytes={x}", .{
                         @intFromPtr(self), i, pkt.data_off, pkt.data_len, eth_type, ip_data[0], proto,
                         data[0..@min(@as(usize, pkt.data_len), @as(usize, 64))],
                     });
@@ -94,7 +94,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                     pkt.data_off = saved_off;
                     pkt.data_len = saved_len;
                     if (!cs_ok) {
-                        if (tcp_diag_sample < 16) std.log.warn("INGEST_TCP_DIAG ip_checksum_fail self=0x{x} idx={} len={}", .{ @intFromPtr(self), i, pkt.data_len });
+                        if (tcp_diag_sample < 16) std.log.debug("INGEST_TCP_DIAG ip_checksum_fail self=0x{x} idx={} len={}", .{ @intFromPtr(self), i, pkt.data_len });
                         self.stats.rx_dropped_invalid_frame += 1;
                         continue;
                     }
@@ -117,7 +117,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         pkt.data_off = saved_off2;
                         pkt.data_len = saved_len2;
                         if (!l4_cs_ok) {
-                            if (tcp_diag_sample < 16) std.log.warn("INGEST_TCP_DIAG tcp_checksum_fail self=0x{x} idx={} len={}", .{ @intFromPtr(self), i, pkt.data_len });
+                            if (tcp_diag_sample < 16) std.log.debug("INGEST_TCP_DIAG tcp_checksum_fail self=0x{x} idx={} len={}", .{ @intFromPtr(self), i, pkt.data_len });
                             self.stats.rx_dropped_checksum_fail += 1;
                             continue;
                         }
@@ -140,7 +140,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         l3_offs[i] = @intCast(l3_off);
                     } else if (tcp_diag_sample < 16) {
                         const tcp_raw = if (pkt.data_len >= 48) std.mem.readInt(u16, data[46..48], .big) else 0;
-                        std.log.warn("INGEST_TCP_DIAG parser_miss self=0x{x} idx={} len={} tcp_raw=0x{x}", .{ @intFromPtr(self), i, pkt.data_len, tcp_raw });
+                        std.log.debug("INGEST_TCP_DIAG parser_miss self=0x{x} idx={} len={} tcp_raw=0x{x}", .{ @intFromPtr(self), i, pkt.data_len, tcp_raw });
                     }
                 } else if (proto == 17) {
                     const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);
@@ -489,7 +489,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
             if (pkt.data_off > pkt.buf_len or pkt.data_len > pkt.buf_len - pkt.data_off or pkt.data_len < 34) {
                 const sample = mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
                 if (sample < 8) {
-                    std.log.warn("DIAG processFrameBatch: reject non-L2 fallback item j={} data_len={} data_off={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} valid_mask=0x{x} bytes={x}", .{
+                    std.log.debug("DIAG processFrameBatch: reject non-L2 fallback item j={} data_len={} data_off={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} valid_mask=0x{x} bytes={x}", .{
                         j,
                         pkt.data_len,
                         pkt.data_off,
@@ -534,7 +534,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                             @as(u8, @intCast(std.mem.readInt(u16, fallback_header[46..48], .big) & 0xFF))
                         else
                             0;
-                        std.log.warn("DIAG processFrameBatch: fallback failed err={s} data_off={} data_len={} buf_len={} eth_type=0x{x} ip_proto={} ip_total_len={} tcp_hlen={} tcp_flags=0x{x} ol_flags=0x{x} bytes={x}", .{
+                        std.log.debug("DIAG processFrameBatch: fallback failed err={s} data_off={} data_len={} buf_len={} eth_type=0x{x} ip_proto={} ip_total_len={} tcp_hlen={} tcp_flags=0x{x} ol_flags=0x{x} bytes={x}", .{
                             @errorName(err),
                             fallback_data_off,
                             fallback_data_len,

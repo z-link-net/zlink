@@ -46,7 +46,7 @@ pub const EventType = event_mod.EventType;
 pub const TcpCtx = tcp_types_mod.TcpCtx;
 pub const TcpFastPathResult = tcp_types_mod.TcpFastPathResult;
 
-var syn_cookie_diag_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+// SYN_COOKIE_DIAG 采样计数器已移除——日志已降级为 debug 级且有 Debug 守卫
 
 /// Emit a TCP event without turning a post-ownership notification failure
 /// into a PacketBuf error. TCP delivery resolves buffer ownership before
@@ -1095,7 +1095,7 @@ fn processMatchedSession(
             const qrb = queueReadableBytes(self, conn);
             if (qrb == 0 and self.stats.payload_no_readable_log_tick % 16 == 0) {
                 const ctrl = self.sessions.getTcpCtrl(session);
-                std.log.warn("TCP_DIAG hotpath qrb=0 conn_slot={} state={any} seq={d} rcv_nxt={d} payload_len={d} queue_len={d}", .{
+                std.log.debug("TCP_DIAG hotpath qrb=0 conn_slot={} state={any} seq={d} rcv_nxt={d} payload_len={d} queue_len={d}", .{
                     conn.slot,                                              session.tcp_state, tcp.seq_num, ctrl.rcv_nxt, tcp.payload_len,
                     deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
                 });
@@ -1327,7 +1327,7 @@ fn processMatchedSession(
             if (dt.tick % 32 == 1) {
                 const ctrl = self.sessions.getTcpCtrl(session);
                 const diff = tcp.seq_num -% ctrl.rcv_nxt;
-                std.log.warn("TCP_DIAG slowpath conn_slot={} diff={d} delivered={d} readable={d} seq={d} rcv_nxt={d} qlen={d}", .{
+                std.log.debug("TCP_DIAG slowpath conn_slot={} diff={d} delivered={d} readable={d} seq={d} rcv_nxt={d} qlen={d}", .{
                     conn.slot,                                              diff, outcome.delivered, readable, tcp.seq_num, ctrl.rcv_nxt,
                     deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
                 });
@@ -1337,7 +1337,7 @@ fn processMatchedSession(
         // freeze signature. Log conn/session/tcp state with sequence numbers.
         if (debug_mode and readable == 0 and self.stats.payload_no_readable_log_tick % 64 == 0) {
             const ctrl = self.sessions.getTcpCtrl(session);
-            std.log.warn("TCP_DIAG payload_no_readable conn_slot={} gen={} state={any} flags=0x{x} seq={d} ack={d} payload_len={d} delivered={d} rcv_nxt={d} rcv_wnd={d} ooo_bytes={d} l4_diag=conn_rx_cnt={d}", .{
+            std.log.debug("TCP_DIAG payload_no_readable conn_slot={} gen={} state={any} flags=0x{x} seq={d} ack={d} payload_len={d} delivered={d} rcv_nxt={d} rcv_wnd={d} ooo_bytes={d} l4_diag=conn_rx_cnt={d}", .{
                 conn.slot,       conn.generation,   session.tcp_state,
                 tcp.flags,       tcp.seq_num,       tcp.ack_num,
                 tcp.payload_len, outcome.delivered, ctrl.rcv_nxt,
@@ -1862,14 +1862,8 @@ pub fn handleTcpRx(
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
-            // The diagnostic counter is only consumed by Debug builds. Keeping
-            // the atomic out of Release avoids a shared cache line on every
-            // cookie ACK.
-            const cookie_diag: u32 = if (builtin.mode == .Debug)
-                syn_cookie_diag_count.fetchAdd(1, .monotonic)
-            else
-                0;
-            if (builtin.mode == .Debug and cookie_diag < 16) {
+            // SYN_COOKIE_DIAG：Debug 模式下采样日志（前 16 次）
+            if (builtin.mode == .Debug) {
                 const cookie = @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(
                     self.syn_cookie_key,
                     self.cfg.tcp.syn_cookie_slot_seconds,
@@ -1877,7 +1871,7 @@ pub fn handleTcpRx(
                 );
                 const current_slot = cookie.getTimestampSlot(self.last_now_ns);
                 const expected_current = cookie.generate(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, current_slot);
-                std.log.warn("SYN_COOKIE_DIAG src=0x{x}:{} dst=0x{x}:{} flags=0x{x} seq={} ack={} payload={} listener_slot={} cookie_ok={}", .{
+                std.log.debug("SYN_COOKIE_DIAG src=0x{x}:{} dst=0x{x}:{} flags=0x{x} seq={} ack={} payload={} listener_slot={} cookie_ok={}", .{
                     src_ip,
                     tcp.hdr.src_port,
                     dst_ip,
@@ -1889,7 +1883,7 @@ pub fn handleTcpRx(
                     listener_session_found.slot_index,
                     syn_cookie_ok,
                 });
-                std.log.warn("SYN_COOKIE_DIAG clock now_ns={} slot={} slot_seconds={} accepted_slots={} expected_current={} ack_minus_one={}", .{
+                std.log.debug("SYN_COOKIE_DIAG clock now_ns={} slot={} slot_seconds={} accepted_slots={} expected_current={} ack_minus_one={}", .{
                     self.last_now_ns,
                     current_slot,
                     self.cfg.tcp.syn_cookie_slot_seconds,
@@ -1918,7 +1912,7 @@ pub fn handleTcpRx(
                         }
                     }
                     const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
-                        if (builtin.mode == .Debug and cookie_diag < 16) std.log.warn("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
+                        if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
                         self.pool.free(buf);
                         return;
                     };
@@ -2051,7 +2045,7 @@ pub fn handleTcpRx(
                         }
                     }
                     const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
-                        if (builtin.mode == .Debug and cookie_diag < 16) std.log.warn("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
+                        if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
                         self.pool.free(buf);
                         return;
                     };

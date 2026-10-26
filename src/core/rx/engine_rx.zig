@@ -305,7 +305,7 @@ pub fn ingestBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, now_ns:
             self.stats.rx_dropped_invalid_frame += 1;
             const sample = engine_rx_batch.mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
             if (pkt.data_len != 0 and sample < 8) {
-                std.log.warn("DIAG ingestBatch: invalid PacketBuf bounds data_off={} data_len={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} bytes={x}", .{
+                std.log.debug("DIAG ingestBatch: invalid PacketBuf bounds data_off={} data_len={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} bytes={x}", .{
                     pkt.data_off,
                     pkt.data_len,
                     pkt.buf_len,
@@ -327,7 +327,7 @@ pub fn ingestBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, now_ns:
             self.stats.rx_dropped_invalid_frame += 1;
             const sample = engine_rx_batch.mutated_rx_fallback_diag.fetchAdd(1, .monotonic);
             if (pkt.data_len != 0 and sample < 8) {
-                std.log.warn("DIAG ingestBatch: short PacketBuf before L2 fallback data_off={} data_len={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} bytes={x}", .{
+                std.log.debug("DIAG ingestBatch: short PacketBuf before L2 fallback data_off={} data_len={} buf_len={} refcnt={} owner_core={} lease_queue={} lease_generation={} lease_id={} free_cb={} free_ctx=0x{x} bytes={x}", .{
                     pkt.data_off,
                     pkt.data_len,
                     pkt.buf_len,

@@ -254,6 +254,7 @@ pub const Stats = struct {
     stage_rx_tcp_input: u64 = 0,        // TCP 段进入处理 (有 payload 的 TCP 包)
     stage_rx_tcp_payload: u64 = 0,      // TCP 有效载荷包
     stage_rx_tcp_syn: u64 = 0,          // TCP SYN 段到达
+    tcp_dropped_dos_syn_rate_limit: u64 = 0, // DoS 防护：SYN 速率限制丢弃
     stage_deliver_ok: u64 = 0,          // 成功 deliver 到 conn_rx_queue
     stage_deliver_drop_clone: u64 = 0,  // clonePayloadToStableBuffer 失败
     stage_deliver_drop_queue: u64 = 0,  // enqueuePacketToConn 失败 (队列满)

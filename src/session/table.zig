@@ -937,13 +937,21 @@ pub const SessionTable = struct {
         if (session.addr_family == .ipv4) {
             session.key.remote_ip = pending.remote_ip;
             self.bindPendingTcpConnTuple(session, pending.local_ip, pending.remote_ip, pending.remote_port);
+            // finalizeAcceptedTcpConn: SYN Cookie 验证通过后的内部提升，直接设置为 established
+            // （此路径不是网络包处理，是内部生命周期管理，直接赋值是正确的）
             session.state = .established;
             session.tcp_state = .established;
             self.promotePendingTcpConnTuple(session);
         } else {
             tcp_ctrl.remote_ip6 = pending.remote_ip6;
             self.unbindTcpV6Wildcard(session);
-            self.bindTcpV6Exact(session, pending.local_ip6, pending.remote_ip6, pending.remote_port) catch unreachable;
+            self.bindTcpV6Exact(session, pending.local_ip6, pending.remote_ip6, pending.remote_port) catch {
+                // IPv6 绑定失败不应崩溃 daemon：标记会话为 closed 并记账
+                session.state = .closed;
+                session.tcp_state = .closed;
+                return;
+            };
+            // finalizeAcceptedTcpConn: SYN Cookie 验证通过后的内部提升
             session.state = .established;
             session.tcp_state = .established;
         }

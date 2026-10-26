@@ -22,6 +22,7 @@ const timer_mod = @import("../timer/timer.zig");
 const event_mod = @import("event.zig");
 const deadline_mod = @import("deadline.zig");
 const flow_ctrl_mod = @import("flow_ctrl.zig");
+const dos_protection = @import("dos_protection.zig");
 const session_types = @import("../session/types.zig");
 const ipv4_reassembly = @import("../l3/ipv4_reassembly.zig");
 
@@ -155,6 +156,7 @@ pub const Engine = struct {
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
+    dos_protector: dos_protection.DosProtector = .{ .config = .{} },
     gc_udp_index: u32 = 0,
     last_udp_gc_ns: u64 = 0,
     flow_ctrl: *const flow_ctrl_mod.FlowCtrlState = &flow_ctrl_mod.default_state,
@@ -325,9 +327,8 @@ pub const Engine = struct {
             curr = next;
         }
     }
-    pub fn sendIcmpUnreachable(self: *Engine, target_ip: types.Ipv4Addr, local_ip: types.Ipv4Addr, target_mac: types.MacAddr, original_pkt: *buffer_mod.PacketBuf) void {
-        _ = self; _ = target_ip; _ = local_ip; _ = target_mac; _ = original_pkt;
-    }
+    // sendIcmpUnreachable: removed dead code (was empty stub, never called).
+    // If ICMP Unreachable support is needed in the future, implement in engine_icmp.zig.
 
     // MARK: - 时间推进
     pub fn advance(self: *Engine, now_ns: u64) types.Error!void { return timer_impl.advance(self, now_ns); }

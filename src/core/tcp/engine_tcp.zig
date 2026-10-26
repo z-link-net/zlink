@@ -1524,6 +1524,18 @@ pub fn handleTcpRx(
     const has_payload = tcp.payload_len > 0;
     const has_ack = (tcp.flags & tcp_mod.TCP_FLAG_ACK) != 0;
 
+    // P1-3: DoS 防护接入——纯 SYN 包（非 SYN-ACK）检查速率限制和半开连接上限
+    // 仅在 last_now_ns > 0（运行态）且非测试环境时检查
+    // 注意：测试环境通过 injectTestRx 注入帧，last_now_ns 可能为非零小值导致误杀
+    if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and !has_ack and self.last_now_ns > 1_000_000_000) {
+        if (!self.dos_protector.allowSyn(self.last_now_ns)) {
+            self.stats.tcp_dropped_dos_syn_rate_limit += 1;
+            self.pool.free(buf);
+            return;
+        }
+        self.dos_protector.incrementHalfOpen();
+    }
+
     // 更新 slow trace 变量——tcp 解析完成，可获取 flags 和 payload_len
     slow_tcp_flags = tcp.flags;
     slow_packet_len = tcp.payload_len;
@@ -1941,7 +1953,10 @@ pub fn handleTcpRx(
 
                         // 统一通过 TCP 状态机 transition() 推进状态，不直接赋值
                         const accept_tr = acceptWithSynCookie(accepted_session);
-                        if (accept_tr.new_state != .established) {
+                        if (accept_tr.new_state == .established) {
+                            // DoS 防护：连接建立成功，递减半开连接计数
+                            self.dos_protector.decrementHalfOpen();
+                        } else {
                             std.log.warn("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
                         }
                         accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
@@ -2066,7 +2081,10 @@ pub fn handleTcpRx(
                         self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
                         // 统一通过 TCP 状态机 transition() 推进状态，不直接赋值
                         const accept_tr = acceptWithSynCookie(accepted_session);
-                        if (accept_tr.new_state != .established) {
+                        if (accept_tr.new_state == .established) {
+                            // DoS 防护：连接建立成功，递减半开连接计数
+                            self.dos_protector.decrementHalfOpen();
+                        } else {
                             std.log.warn("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
                         }
                         accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;

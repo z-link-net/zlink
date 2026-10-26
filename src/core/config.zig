@@ -145,6 +145,8 @@ pub const OffloadConfig = struct {
     tx_udp_checksum: bool = true,
     /// 开启 TSO (TCP Segmentation Offload)
     tx_tso: bool = false,
+    /// 开启 RX 聚合（阶段 A：网卡 RSC/GRO；阶段 B：栈内软聚合），默认关，经 A/B 后开启
+    rx_gro: bool = false,
 };
 
 /// TCP 乱序重组模式
@@ -189,6 +191,18 @@ pub const TcpConfig = struct {
     syn_cookie_slot_seconds: u64 = 64,
     /// 可被接受的 SYN Cookie 时间槽数量深度
     syn_cookie_accepted_slots: u32 = 2,
+    /// 是否启用 RFC 5961 接收校验（窗口外 ACK/RST 走 challenge ACK + 限速），默认关，A/B 后开启
+    enable_rfc5961: bool = false,
+    /// RFC 5961 challenge ACK 每连接速率上限（个/秒），0 表示不限速
+    challenge_ack_rate_per_s: u32 = 100,
+    /// 是否启用 PRR (RFC 6937) 恢复期收敛，默认关（需 on_ack_info 可用）
+    enable_prr: bool = false,
+    /// 是否启用 TLP (RFC 8375) 尾丢弃探测，默认关
+    enable_tlp: bool = false,
+    /// TLP 最大连续探测次数（超出升级为 RTO 处理）
+    tlp_max_probes: u8 = 2,
+    /// 栈内软聚合单次最大合并段数（0 表示禁用软聚合）
+    gro_max_merge_segs: u16 = 8,
 };
 
 /// 默认配置

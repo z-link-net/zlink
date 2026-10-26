@@ -251,24 +251,27 @@ pub const Stats = struct {
 
     // === 逐级诊断计数器 (Pipeline Stage Diagnostics) ===
     // RX → TCP → Deliver → App → Send → TX → Complete
-    stage_rx_tcp_input: u64 = 0,        // TCP 段进入处理 (有 payload 的 TCP 包)
-    stage_rx_tcp_payload: u64 = 0,      // TCP 有效载荷包
-    stage_rx_tcp_syn: u64 = 0,          // TCP SYN 段到达
+    stage_rx_tcp_input: u64 = 0, // TCP 段进入处理 (有 payload 的 TCP 包)
+    stage_rx_tcp_payload: u64 = 0, // TCP 有效载荷包
+    stage_rx_tcp_syn: u64 = 0, // TCP SYN 段到达
     tcp_dropped_dos_syn_rate_limit: u64 = 0, // DoS 防护：SYN 速率限制丢弃
-    stage_deliver_ok: u64 = 0,          // 成功 deliver 到 conn_rx_queue
-    stage_deliver_drop_clone: u64 = 0,  // clonePayloadToStableBuffer 失败
-    stage_deliver_drop_queue: u64 = 0,  // enqueuePacketToConn 失败 (队列满)
-    rx_dropped_batch_fail: u64 = 0,     // processFrameBatch 返回错误 (handleTcpRx 失败等)
-    rx_dropped_frame_fail: u64 = 0,     // processFrame fallback 返回错误
+    stage_deliver_ok: u64 = 0, // 成功 deliver 到 conn_rx_queue
+    stage_deliver_drop_clone: u64 = 0, // clonePayloadToStableBuffer 失败
+    stage_deliver_drop_queue: u64 = 0, // enqueuePacketToConn 失败 (队列满)
+    // P2 阶段B 栈内软聚合（GRO）取证计数（仅 cfg.offload.rx_gro 为真时累加）。
+    gro_merge_runs: u64 = 0, // 命中聚合的运行数（合并 >=2 段）
+    gro_merged_segs: u64 = 0, // 被聚合合并的段总数（含每运行末端）
+    rx_dropped_batch_fail: u64 = 0, // processFrameBatch 返回错误 (handleTcpRx 失败等)
+    rx_dropped_frame_fail: u64 = 0, // processFrame fallback 返回错误
     // 诊断：payload 已接受但 queueReadableBytes==0 的不产生读事件采样节流
     payload_no_readable_log_tick: u64 = 0,
-    rx_dropped_udp_deliver: u64 = 0,    // UDP deliver 路径失败 (clone/queue)
-    stage_tx_ring_push_ok: u64 = 0,     // tx_ring.push 成功
-    stage_tx_ring_push_fail: u64 = 0,   // tx_ring.push 失败 (队列满)
-    stage_send_wouldblock: u64 = 0,     // engine.send 返回 WouldBlock (cwnd/wnd=0)
+    rx_dropped_udp_deliver: u64 = 0, // UDP deliver 路径失败 (clone/queue)
+    stage_tx_ring_push_ok: u64 = 0, // tx_ring.push 成功
+    stage_tx_ring_push_fail: u64 = 0, // tx_ring.push 失败 (队列满)
+    stage_send_wouldblock: u64 = 0, // engine.send 返回 WouldBlock (cwnd/wnd=0)
     // === 用户态 TSO（软件 GSO）统计 (P0-TASK7) ===
-    tcp_tso_sends: u64 = 0,         // 命中 TSO 分段路径的 send 调用次数
-    tcp_tso_segments: u64 = 0,      // 由此产生的 TX 分段（MSS 帧）总数
+    tcp_tso_sends: u64 = 0, // 命中 TSO 分段路径的 send 调用次数
+    tcp_tso_segments: u64 = 0, // 由此产生的 TX 分段（MSS 帧）总数
 
     // === TX send 子阶段耗时 (ns) — 由 engine_session_api.send 累计 ===
     // 原子计数器，支持多线程（多个 IO worker 共享同一 engine）并发累加
@@ -434,7 +437,6 @@ pub inline fn hashKeyWithSeed(key: PcbKey, seed: [16]u8) u32 {
     a ^= a >> 27;
     return @as(u32, @intCast(a & 0xFFFFFFFF));
 }
-
 
 /// 比较两个会话键是否相等
 /// Compare two session keys for equality

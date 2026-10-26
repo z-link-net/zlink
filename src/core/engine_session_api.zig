@@ -213,6 +213,63 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                 }
             }
         },
+        .tcp_tlp => |pcb_id| {
+            // TLP (RFC 8375) 尾丢弃探测：由 enable_tlp 门控（默认关）。
+            if (!self.cfg.tcp.enable_tlp) return;
+            if (self.sessions.getByPcb(pcb_id)) |session| {
+                if (session.tcp_state != .established) return;
+                const tcp_ctrl = self.sessions.getTcpCtrl(session);
+                // 待发数据已被 ACK 清空：清 id 与计数，自然收敛（不升级）。
+                if (tcp_ctrl.rtx_list == null) {
+                    tcp_ctrl.tlp_timer_id = 0;
+                    tcp_ctrl.tlp_probes_sent = 0;
+                    return;
+                }
+                const rto_min_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+                if (tcp_rtx.handleTlpTimeout(tcp_ctrl, self.getPool(), self.cfg.tcp.tlp_max_probes)) |probe| {
+                    // 尾丢探测：重发尾段，不通知 CC、不折半 RTO、不重置 cwnd。
+                    if (!self.tx.tx_ring.push(probe)) {
+                        self.getPool().free(probe);
+                        self.stats.tx_dropped_queue_full += 1;
+                    } else {
+                        self.stats.tx_frames += 1;
+                    }
+                    // 单飞重挂下一个 PTO（旧 id 已被 pollBatch 消费）。
+                    const pto = tcp_rtx.computePtoNs(tcp_ctrl, rto_min_ns);
+                    tcp_ctrl.tlp_timer_id = self.timer.schedule(now_ns + pto, .{ .tcp_tlp = pcb_id }) catch 0;
+                } else {
+                    // 探测次数超阈值仍无新 ACK → 升级为标准 RTO 超时处理（退避 + 通知 CC）。
+                    tcp_ctrl.tlp_timer_id = 0;
+                    tcp_ctrl.tlp_probes_sent = 0;
+                    if (tcp_ctrl.retrans_count >= self.cfg.tcp.max_retrans) {
+                        std.log.err("handleRawTimerEvent: TLP-escalated ESTABLISHED timeout (retrans_count={} >= max_retrans={}) pcb_id={}", .{ tcp_ctrl.retrans_count, self.cfg.tcp.max_retrans, pcb_id });
+                        try pushEvent(self, .{
+                            .typ = .err,
+                            .conn = session.connHandle(),
+                            .l3_proto = sessionL3Proto(session),
+                            .l4_proto = .tcp,
+                            .err = types.Error.Timeout,
+                        });
+                        closeTimedOutTcpSession(self, session);
+                        return;
+                    }
+                    if (tcp_rtx.handleRtoTimeout(tcp_ctrl, self.getPool())) |rtx_pkt| {
+                        const conn_cc = tcp_ctrl.getCc(self.cc);
+                        notifyLoss(conn_cc, .timeout);
+                        if (!self.tx.tx_ring.push(rtx_pkt)) {
+                            self.getPool().free(rtx_pkt);
+                            self.stats.tx_dropped_queue_full += 1;
+                        } else {
+                            self.stats.tx_frames += 1;
+                        }
+                        if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
+                        tcp_ctrl.rtx_timer_id = self.timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch 0;
+                    } else {
+                        tcp_ctrl.rtx_timer_id = 0;
+                    }
+                }
+            }
+        },
         .tcp_close_timeout => |pcb_id| {
             if (self.sessions.getByPcb(pcb_id)) |session| {
                 if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_1 or session.tcp_state == .fin_wait_2 or session.tcp_state == .last_ack or session.tcp_state == .closing or session.tcp_state == .close_wait) {
@@ -1444,6 +1501,15 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
                     // 单飞重传定时器：重新挂载前先取消旧 id，避免同 pcb 堆积多个定时器。
                     if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
                     tcp_ctrl.rtx_timer_id = self.timer.schedule(self.last_now_ns + rto, .{ .tcp_retransmit = session.pcb_id }) catch 0;
+                    // TLP (RFC 8375)：门控关闭时零开销；开启时与 RTO 并存，PTO < RTO 故 TLP 先触发。
+                    // 后续每个推进 ACK 在 processTcpAck 里单飞重挂，使其跟踪真实尾包（尾丢检测）。
+                    if (self.cfg.tcp.enable_tlp) {
+                        const rto_min_ns = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+                        const pto = tcp_rtx.computePtoNs(tcp_ctrl, rto_min_ns);
+                        if (tcp_ctrl.tlp_timer_id != 0) self.timer.cancel(tcp_ctrl.tlp_timer_id);
+                        tcp_ctrl.tlp_probes_sent = 0;
+                        tcp_ctrl.tlp_timer_id = self.timer.schedule(self.last_now_ns + pto, .{ .tcp_tlp = session.pcb_id }) catch 0;
+                    }
                     const t3_end = probeNow(self);
                     probeRecord(self, &self.stats.send_finalize_timer_ns, t3_end - t3);
                     if (self.cfg.debug_mode and t3_end - t3 > 100_000) {

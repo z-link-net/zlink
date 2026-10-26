@@ -36,6 +36,8 @@ pub const Event = union(enum) {
     tcp_persist: session.PcbId,
     /// TCP空闲保活 (Keepalive Timer)
     tcp_keepalive: session.PcbId,
+    /// TCP 尾丢弃探测 (TLP, RFC 8375)，早于 RTO 触发的尾包探测定时器
+    tcp_tlp: session.PcbId,
     /// ARP超时事件
     arp_timeout: core.Ipv4Addr,
     /// 自定义事件
@@ -112,6 +114,7 @@ pub const Timer = struct {
     diag_sched_keepalive: u64 = 0,
     diag_sched_arp: u64 = 0,
     diag_sched_custom: u64 = 0,
+    diag_sched_tlp: u64 = 0,
     diag_fired_dropped: u64 = 0,
     diag_fast_forward: u64 = 0,
     diag_early_requeue: u64 = 0,
@@ -220,6 +223,7 @@ pub const Timer = struct {
             .tcp_keepalive => self.diag_sched_keepalive +%= 1,
             .arp_timeout => self.diag_sched_arp +%= 1,
             .custom => self.diag_sched_custom +%= 1,
+            .tcp_tlp => self.diag_sched_tlp +%= 1,
         }
         const entry_idx = self.findFreeEntry() orelse return core.Error.NoMem;
         const entry = &self.entries[entry_idx];
@@ -426,11 +430,12 @@ pub const Timer = struct {
         return self.deadline_heap.capacity;
     }
 
-    pub fn diagCounters(self: *const Timer) [9]u64 {
+    pub fn diagCounters(self: *const Timer) [10]u64 {
         return .{
             self.diag_sched_total,   self.diag_sched_retransmit, self.diag_sched_close_timeout,
             self.diag_sched_persist, self.diag_sched_keepalive,  self.diag_sched_arp,
             self.diag_sched_custom,  self.diag_fired_dropped,    self.diag_fast_forward,
+            self.diag_sched_tlp,
         };
     }
 

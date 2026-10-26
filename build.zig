@@ -161,10 +161,57 @@ pub fn build(b: *std.Build) void {
     const fuzz_smoke_step = b.step("test-fuzz-smoke", "Run short fuzz smoke coverage tests");
     fuzz_smoke_step.dependOn(&run_fuzz_smoke_tests.step);
 
+    // 确定性种子语料回归：仅跑结构化 grammar 用例（固定 seed），无需 libFuzzer
+    // 运行时即可在 CI 复现；命中崩溃时把最小化样本落入 corpus/ 并在此回放。
+    const fuzz_corpus_tests = b.addTest(.{
+        .root_module = fuzz_smoke_root,
+        .filters = &.{"fuzz structured"},
+    });
+    const run_fuzz_corpus = b.addRunArtifact(fuzz_corpus_tests);
+    const fuzz_corpus_step = b.step("test-fuzz-corpus", "Replay deterministic structured-fuzz corpus regression");
+    fuzz_corpus_step.dependOn(&run_fuzz_corpus.step);
+
+    // ASAN 目标：Zig 0.16 的 `-ffuzz` 仅添加 `-lc++`、不链接 libFuzzer 运行时，
+    // 故不依赖它。改用 `-fsanitize-c=full`（ASAN/UBSAN）+ tests/fuzz.zig 的 `main`
+    // 实现一个确定可跑的 ASAN grammar 自 fuzz / corpus 回放二进制。为让协议栈本身
+    // 受 sanitizer 保护，zlink 库需以相同 sanitizer 单独编译（仅本 step 使用）。
+    // 作为独立 named step，默认 `zig build`/`zig build test` 不触发（避免无 sanitizer
+    // 工具链环境破坏主构建）。
+    {
+        const zlink_asan_mod = b.createModule(.{
+            .root_source_file = b.path("src/lib.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .omit_frame_pointer = false,
+            .link_libc = true,
+            .sanitize_c = .full,
+        });
+        zlink_asan_mod.addOptions("build_options", options);
+
+        const fuzz_asan_root = b.createModule(.{
+            .root_source_file = b.path("tests/fuzz.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .sanitize_c = .full,
+        });
+        fuzz_asan_root.addImport("zlink", zlink_asan_mod);
+        fuzz_asan_root.addOptions("build_options", options);
+
+        const fuzz_asan_exe = b.addExecutable(.{
+            .name = "zlink-fuzz-asan",
+            .root_module = fuzz_asan_root,
+        });
+        const install_fuzz_asan = b.addInstallArtifact(fuzz_asan_exe, .{});
+        const fuzz_asan_step = b.step("fuzz-asan", "Build the ASAN self-fuzz / corpus-replay binary");
+        fuzz_asan_step.dependOn(&install_fuzz_asan.step);
+    }
+
     const all_tests_step = b.step("test-all", "Run correctness and integration tests");
     all_tests_step.dependOn(&run_lib_tests.step);
     all_tests_step.dependOn(&run_integration_tests.step);
     all_tests_step.dependOn(&run_fuzz_smoke_tests.step);
+    all_tests_step.dependOn(&run_fuzz_corpus.step);
 
     const bench_tcp_root = b.createModule(.{
         .root_source_file = b.path("benchmark/benchmark_tcp.zig"),

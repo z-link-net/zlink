@@ -301,6 +301,35 @@ pub const Scoreboard = struct {
         self.loss_bytes = bytes;
     }
 
+    /// 当前被 SACK 但尚未累积确认的字节数（.sacked 区间长度之和）
+    pub fn sackedBytes(self: *const Scoreboard) u32 {
+        var b: u32 = 0;
+        if (self.count > MAX_ENTRIES) return 0;
+        for (0..self.count) |i| {
+            if (self.entries[i].state == .sacked) b +|= self.entries[i].len();
+        }
+        return b;
+    }
+
+    /// 当前被 SACK 但尚未累积确认的段数（.sacked 条目数），BBRv2 sacked_pkts 信号用。
+    pub fn sackedCount(self: *const Scoreboard) u32 {
+        var c: u32 = 0;
+        if (self.count > MAX_ENTRIES) return 0;
+        for (0..self.count) |i| {
+            if (self.entries[i].state == .sacked) c +|= 1;
+        }
+        return c;
+    }
+
+    /// RFC 6675/6937 Packet In Flight (Pipe)：
+    ///   (snd_nxt - snd_una) - SACKed_bytes - lost_bytes
+    /// .retransmitted 段计入在途。结果饱和到 0，防止统计窗口未满时的中间态下溢。
+    pub fn flightSize(self: *const Scoreboard, snd_una: u32, snd_nxt: u32) u32 {
+        const outstanding = snd_nxt -% snd_una;
+        const out = self.sackedBytes() +% self.loss_bytes;
+        return if (outstanding > out) outstanding - out else 0;
+    }
+
     /// 维护 HighSeq
     fn updateHighSeq(self: *Scoreboard, end_seq: u32) void {
         if (self.high_seq == 0 or tcp.seqLt(self.high_seq, end_seq)) {
@@ -335,3 +364,18 @@ pub const Scoreboard = struct {
         self.loss_bytes = 0;
     }
 };
+
+test "Scoreboard flightSize = outstanding - sacked - lost (saturating)" {
+    const testing = std.testing;
+    var sb = Scoreboard.init();
+    sb.count = 3;
+    sb.entries[0] = .{ .seq = 1000, .end_seq = 2000, .state = .unacked };
+    sb.entries[1] = .{ .seq = 2000, .end_seq = 3000, .state = .sacked };
+    sb.entries[2] = .{ .seq = 3000, .end_seq = 3500, .state = .lost };
+    sb.loss_bytes = 500; // = [3000,3500)
+
+    // outstanding = 3500-1000 = 2500; sacked = 1000; lost = 500 → flight = 1000
+    try testing.expectEqual(@as(u32, 1000), sb.flightSize(1000, 3500));
+    // sacked+lost 超过 outstanding 时饱和到 0（不回绕）
+    try testing.expectEqual(@as(u32, 0), sb.flightSize(2000, 2200));
+}

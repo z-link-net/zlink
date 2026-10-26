@@ -138,16 +138,35 @@ pub fn processTcpAck(
     now_ns: u64,
     persist_interval_ns: u64,
     pcb_id: u32,
+    rfc5961_enabled: bool,
+    prr_enabled: bool,
+    tlp_enabled: bool,
 ) ?u64 {
     const tcp_ctrl = session_table.getTcpCtrl(session);
     const prev_snd_una = tcp_ctrl.snd_una;
     const prev_snd_wnd = tcp_ctrl.snd_wnd;
 
+    // RFC 5961 §5：ACK 必须落在 [SND.UNA, SND.NXT]。ack > snd_nxt 为离路伪造候选，
+    // 若照常处理会把 snd_una 推到 snd_nxt 之外造成窗口/数据错乱，故整段忽略、不改任何状态。
+    if (rfc5961_enabled and tcp_mod.seqGt(tcp.ack_num, tcp_ctrl.snd_nxt)) {
+        return 0;
+    }
+
     const scaled_window = if (tcp_ctrl.wscale_ok)
         @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
     else
         @as(u32, tcp.window);
-    tcp_ctrl.snd_wnd = scaled_window;
+    // RFC 5961 §4：仅当本 ACK 推进左边界，或新右边界不小于历史高水位时才更新 snd_wnd；
+    // 否则忽略 SEG.WIN，防止离路 ACK 把发送窗口恶意缩小到 0 造成停滞。默认关闭时保持原覆盖语义。
+    var accepted_wnd = scaled_window;
+    if (rfc5961_enabled) {
+        accepted_wnd = if (rfc5961MayUpdateWindow(tcp.seq_num, tcp.ack_num, prev_snd_una, prev_snd_wnd, scaled_window)) scaled_window else prev_snd_wnd;
+    }
+    tcp_ctrl.snd_wnd = accepted_wnd;
+    if (rfc5961_enabled) {
+        const eff_right = tcp.ack_num +% accepted_wnd;
+        if (tcp_mod.seqGt(eff_right, tcp_ctrl.snd_hiwat)) tcp_ctrl.snd_hiwat = eff_right;
+    }
 
     if (tcp.sack_permitted) {
         tcp_ctrl.sack_permitted = true;
@@ -170,7 +189,7 @@ pub fn processTcpAck(
         tcp_ctrl.recv_sack_blocks_len = write_idx;
     }
 
-    if (scaled_window == 0 and prev_snd_wnd > 0) {
+    if (accepted_wnd == 0 and prev_snd_wnd > 0) {
         _ = timer.schedule(now_ns + persist_interval_ns, .{ .tcp_persist = pcb_id }) catch {};
     }
 
@@ -193,10 +212,17 @@ pub fn processTcpAck(
     }
 
     if (tcp_rtx.maybeFastRetransmit(tcp_ctrl, tcp.ack_num, pool, now_ns)) |rtx_pkt| {
+        const pre_in_recovery = if (conn_cc.algo == .newreno) @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx))).in_recovery else false;
         notifyLoss(conn_cc, .dup_ack);
         if (conn_cc.algo == .newreno) {
             const newreno = @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
             newreno.recover_seq = tcp_ctrl.snd_nxt;
+            // PRR (RFC 6937 §3)：仅在刚进入恢复时快照 RecoverFS = snd_nxt - snd_una，
+            // 恢复期内的额外快速重传不得重置（否则比例基准失真）。
+            if (prr_enabled and !pre_in_recovery) {
+                const fs = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
+                newreno.recover_fs = if (fs >= newreno.mss) fs else newreno.mss;
+            }
         }
 
         if (!tx_ring.push(rtx_pkt)) {
@@ -212,15 +238,56 @@ pub fn processTcpAck(
         }
     }
     if (tcp.ack_num > prev_snd_una) {
-        if (conn_cc.algo == .newreno) {
+        const delivered: u32 = tcp.ack_num -% prev_snd_una;
+        var cc_handled = false;
+        // BBRv2：交付富信息（in-flight / lost / sacked）驱动三类拥塞信号。仅慢路径、仅 .bbr2。
+        if (conn_cc.algo == .bbr2 and conn_cc.on_ack_info != null) {
+            const pipe = tcp_ctrl.scoreboard.flightSize(tcp_ctrl.snd_una, tcp_ctrl.snd_nxt);
+            const info = @import("../traits.zig").AckInfo{
+                .rtt_ns = rtt_ns,
+                .bytes_acked = delivered,
+                .now_ns = now_ns,
+                .bytes_in_flight = pipe,
+                .lost_pkts = tcp_ctrl.scoreboard.loss_hole_count,
+                .sacked_pkts = tcp_ctrl.scoreboard.sackedCount(),
+            };
+            conn_cc.on_ack_info.?(conn_cc.ctx, &info);
+            cc_handled = true;
+        }
+        if (!cc_handled and conn_cc.algo == .newreno and prr_enabled and conn_cc.on_ack_info != null) {
             const newreno = @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
-            if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
-                newreno.in_recovery = false;
-                newreno.recover_seq = 0;
-                newreno.cwnd = newreno.ssthresh;
+            if (newreno.in_recovery) {
+                const pipe = tcp_ctrl.scoreboard.flightSize(tcp_ctrl.snd_una, tcp_ctrl.snd_nxt);
+                if (tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
+                    // 退出恢复：cwnd = max(ssthresh, pipe) 且不塔陷（不低于 mss）。
+                    newreno.in_recovery = false;
+                    newreno.recover_seq = 0;
+                    newreno.cwnd = @max(newreno.ssthresh, @max(pipe, newreno.mss));
+                    newreno.prr_delivered = 0;
+                    newreno.recover_fs = 0;
+                } else {
+                    const info = @import("../traits.zig").AckInfo{
+                        .rtt_ns = rtt_ns,
+                        .bytes_acked = delivered,
+                        .now_ns = now_ns,
+                        .bytes_in_flight = pipe,
+                    };
+                    conn_cc.on_ack_info.?(conn_cc.ctx, &info);
+                }
+                cc_handled = true;
             }
         }
-        conn_cc.on_ack(conn_cc.ctx, rtt_ns, tcp.ack_num - prev_snd_una, now_ns);
+        if (!cc_handled) {
+            if (conn_cc.algo == .newreno) {
+                const newreno = @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
+                if (newreno.in_recovery and tcp_mod.seqLe(newreno.recover_seq, tcp.ack_num)) {
+                    newreno.in_recovery = false;
+                    newreno.recover_seq = 0;
+                    newreno.cwnd = newreno.ssthresh;
+                }
+            }
+            conn_cc.on_ack(conn_cc.ctx, rtt_ns, delivered, now_ns);
+        }
         // 单飞重传定时器：向 snd_una 推进的 ACK 只需把唯一 RTO 定时器移到新
         // deadline。旧实现每个 ACK 挂一个 → timer heap 堆积。取消旧 id 再挂新 id
         // 会与自然到期（pollBatch 已消费、handleRawTimerEvent 已清 rtx_timer_id）
@@ -231,8 +298,47 @@ pub fn processTcpAck(
             if (tcp_ctrl.rtx_timer_id != 0) timer.cancel(tcp_ctrl.rtx_timer_id);
             tcp_ctrl.rtx_timer_id = timer.schedule(now_ns + tcp_ctrl.rto, .{ .tcp_retransmit = pcb_id }) catch 0;
         }
+        // TLP (RFC 8375)：推进 ACK 说明尾包已达，重置探测计数并把唯一 TLP 定时器
+        // 移到新 PTO（tail-loss 检测随 ACK 前移）。rtx 清空时不取消，自然到期后
+        // handleRawTimerEvent(.tcp_tlp) 见 rtx_list==null 会清 id 不升级。
+        if (tlp_enabled) {
+            tcp_ctrl.tlp_probes_sent = 0;
+            if (tcp_ctrl.rtx_list != null) {
+                const rto_min_ns: u64 = 20 * std.time.ns_per_ms;
+                const pto = tcp_rtx.computePtoNs(tcp_ctrl, rto_min_ns);
+                if (tcp_ctrl.tlp_timer_id != 0) timer.cancel(tcp_ctrl.tlp_timer_id);
+                tcp_ctrl.tlp_timer_id = timer.schedule(now_ns + pto, .{ .tcp_tlp = pcb_id }) catch 0;
+            }
+        }
     } else if (tcp.ack_num == prev_snd_una and tcp_ctrl.rtx_list != null) {
-        conn_cc.on_ack(conn_cc.ctx, 0, 0, now_ns);
+        // 纯重复 ACK（未推进）：若处于 PRR 恢复期，仍走 on_ack_info（delivered=0）
+        // 以重算 sndcnt；否则保持旧行为。
+        var dup_handled = false;
+        if (conn_cc.algo == .bbr2 and conn_cc.on_ack_info != null) {
+            const pipe = tcp_ctrl.scoreboard.flightSize(tcp_ctrl.snd_una, tcp_ctrl.snd_nxt);
+            const info = @import("../traits.zig").AckInfo{
+                .bytes_acked = 0,
+                .now_ns = now_ns,
+                .bytes_in_flight = pipe,
+                .lost_pkts = tcp_ctrl.scoreboard.loss_hole_count,
+            };
+            conn_cc.on_ack_info.?(conn_cc.ctx, &info);
+            dup_handled = true;
+        }
+        if (!dup_handled and conn_cc.algo == .newreno and prr_enabled and conn_cc.on_ack_info != null) {
+            const newreno = @as(*@import("../../l4/tcp/cc_newreno.zig").NewReno, @ptrCast(@alignCast(conn_cc.ctx)));
+            if (newreno.in_recovery) {
+                const pipe = tcp_ctrl.scoreboard.flightSize(tcp_ctrl.snd_una, tcp_ctrl.snd_nxt);
+                const info = @import("../traits.zig").AckInfo{
+                    .bytes_acked = 0,
+                    .now_ns = now_ns,
+                    .bytes_in_flight = pipe,
+                };
+                conn_cc.on_ack_info.?(conn_cc.ctx, &info);
+                dup_handled = true;
+            }
+        }
+        if (!dup_handled) conn_cc.on_ack(conn_cc.ctx, 0, 0, now_ns);
     }
 
     return rtt_ns;
@@ -843,11 +949,47 @@ inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Sessio
     }
 }
 
-inline fn updateScaledSendWindow(tcp_ctrl: *session_table_mod.TcpSession, tcp: tcp_mod.TcpView) void {
-    tcp_ctrl.snd_wnd = if (tcp_ctrl.wscale_ok)
+/// RFC 5961 §4 窗口更新启发式：判定是否接受 SEG.WIN 去更新 SND.WND。
+/// 满足以下任一即接受：
+///   1) SEG.ACK > SND.UNA（ACK 推进左边界）；
+///   2) SEG.SEQ + MAX(SND.WND, SEG.WIN) >= SND.UNA + SND.WND（右边界未倒退）。
+/// 当 SEG.SEQ == SND.UNA 时条件 2 恒成立，因此正常的流控缩小（含缩到 0）仍被 honored；
+/// 只有离路伪造（seq 远离、ack 不推进）才会被忽略，防止窗口被恶意缩小。
+inline fn rfc5961MayUpdateWindow(seg_seq: u32, seg_ack: u32, snd_una: u32, old_wnd: u32, new_wnd: u32) bool {
+    if (tcp_mod.seqGt(seg_ack, snd_una)) return true;
+    const lhs = seg_seq +% @max(old_wnd, new_wnd);
+    const rhs = snd_una +% old_wnd;
+    return !tcp_mod.seqLt(lhs, rhs);
+}
+
+/// RFC 5961 challenge ACK 速率限制（每秒窗口令牌桶）。命中返回 true 并消耗一个令牌。
+/// rate_per_s == 0 表示不限速。
+fn challengeAllowed(ctrl: *session_table_mod.TcpSession, rate_per_s: u32, now_ns: u64) bool {
+    if (rate_per_s == 0) return true;
+    if (now_ns >= ctrl.challenge_win_start_ns + std.time.ns_per_s) {
+        ctrl.challenge_win_start_ns = now_ns;
+        ctrl.challenge_cnt = 0;
+    }
+    if (ctrl.challenge_cnt >= rate_per_s) return false;
+    ctrl.challenge_cnt += 1;
+    return true;
+}
+
+inline fn updateScaledSendWindow(tcp_ctrl: *session_table_mod.TcpSession, tcp: tcp_mod.TcpView, rfc5961_enabled: bool) void {
+    const scaled_window = if (tcp_ctrl.wscale_ok)
         @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
     else
         @as(u32, tcp.window);
+    if (!rfc5961_enabled) {
+        tcp_ctrl.snd_wnd = scaled_window;
+        return;
+    }
+    // 快速路径同样遵循 §4 启发式，否则纯窗口更新 ACK（ack==snd_una）会绕过 processTcpAck 而把窗口恶意缩小。
+    if (rfc5961MayUpdateWindow(tcp.seq_num, tcp.ack_num, tcp_ctrl.snd_una, tcp_ctrl.snd_wnd, scaled_window)) {
+        tcp_ctrl.snd_wnd = scaled_window;
+    }
+    const eff_right = tcp_ctrl.snd_una +% tcp_ctrl.snd_wnd;
+    if (tcp_mod.seqGt(eff_right, tcp_ctrl.snd_hiwat)) tcp_ctrl.snd_hiwat = eff_right;
 }
 
 /// ACK-only hot path: single mask check replaces 10+ serial conditions.
@@ -974,6 +1116,33 @@ fn processMatchedSession(
         if (debug_mode) std.log.info("[TCP_CLOSE] path=rst_received conn_slot={} tcp_state={any} flags=0x{x}\n", .{ conn.slot, session.tcp_state, tcp.flags });
         // 单飞语义：RST 终止前取消 RTO 定时器，避免 timer heap 遗留死元素。
         const rst_ctrl = self.sessions.getTcpCtrl(session);
+        // RFC 5961 §3.3：RST 仅当 seq 落在接收窗口 [rcv_nxt, rcv_nxt+rcv_wnd) 才可信；
+        // 离路伪造的盲 RST 直接丢弃（不终止连接），并按速率上限回一个 challenge ACK。
+        if (self.cfg.tcp.enable_rfc5961) {
+            const win: u32 = @max(rst_ctrl.rcv_wnd, 1);
+            const in_window = tcp_mod.seqGe(tcp.seq_num, rst_ctrl.rcv_nxt) and
+                tcp_mod.seqLt(tcp.seq_num, rst_ctrl.rcv_nxt +% win);
+            if (!in_window) {
+                if (challengeAllowed(rst_ctrl, self.cfg.tcp.challenge_ack_rate_per_s, self.last_now_ns)) {
+                    enqueueTcpControlPacket(
+                        self,
+                        l3_proto,
+                        session.key.local_port,
+                        session.key.remote_port,
+                        session.key.local_ip,
+                        session.key.remote_ip,
+                        peer_mac,
+                        rst_ctrl.snd_nxt,
+                        rst_ctrl.rcv_nxt,
+                        tcp_mod.TCP_FLAG_ACK,
+                    );
+                }
+                self.pool.free(buf);
+                probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+                outcome.free_buf = false;
+                return outcome;
+            }
+        }
         if (rst_ctrl.rtx_timer_id != 0) {
             self.timer.cancel(rst_ctrl.rtx_timer_id);
             rst_ctrl.rtx_timer_id = 0;
@@ -993,7 +1162,7 @@ fn processMatchedSession(
     }
 
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
-        updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp);
+        updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp, self.cfg.tcp.enable_rfc5961);
         // keep-alive 下纯 ACK 通常确认上一响应：必须推进 snd_una、释放 rtx 并
         // 收缩 RTO 定时器，否则 rtx_list 永不清理、重复 ACK 慢路径计数堆积。
         if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una or (matched_ctrl.ecn_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0)) {
@@ -1009,6 +1178,9 @@ fn processMatchedSession(
                 self.last_now_ns,
                 persist_interval_ns,
                 session.pcb_id,
+                self.cfg.tcp.enable_rfc5961,
+                self.cfg.tcp.enable_prr,
+                self.cfg.tcp.enable_tlp,
             );
         }
         self.pool.free(buf);
@@ -1020,7 +1192,7 @@ fn processMatchedSession(
     const is_data_hot = isDataOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack);
     if (is_data_hot) {
         const tcp_ctrl = self.sessions.getTcpCtrl(session);
-        updateScaledSendWindow(tcp_ctrl, tcp);
+        updateScaledSendWindow(tcp_ctrl, tcp, self.cfg.tcp.enable_rfc5961);
 
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
@@ -1068,6 +1240,24 @@ fn processMatchedSession(
         }
         self.stats.stage_deliver_ok += 1;
 
+        // P2 阶段B 软聚合：本段命中 STABLE 数据快路径且属于某聚合运行的非末端成员时，
+        // payload 已交付、rcv_nxt 已推进（零拷贝下每缓冲区仍独立入队，语义不变），但把
+        // rcv_wnd 重算 / ACK 生成 / recv_ready 事件 / processTcpAck 统一延迟到运行末端成员
+        // 处理（把每段簿记摊薄到每批）。rx_gro 关闭时短路，快路径零开销。
+        if (self.cfg.offload.rx_gro and self.rx.gro_suppress_tail) {
+            self.rx.gro_run_bytes +%= outcome.delivered;
+            self.rx.gro_suppress_tail = false;
+            probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
+            probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
+            return outcome;
+        }
+        if (self.cfg.offload.rx_gro) {
+            // 运行末端（或单段）：并入聚合总字节后清零累加器，供末端事件 readable_bytes 使用。
+            // ACK 号仍由 noteDeliveredDataAck 依据当前 rcv_nxt（已含全段）生成，与逐段一致。
+            outcome.delivered +%= self.rx.gro_run_bytes;
+            self.rx.gro_run_bytes = 0;
+        }
+
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
             self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len) * 2048;
@@ -1088,6 +1278,9 @@ fn processMatchedSession(
                 self.last_now_ns,
                 persist_interval_ns,
                 session.pcb_id,
+                self.cfg.tcp.enable_rfc5961,
+                self.cfg.tcp.enable_prr,
+                self.cfg.tcp.enable_tlp,
             );
         }
 
@@ -1123,7 +1316,7 @@ fn processMatchedSession(
 
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     if (isTimestampDataHotPath(session, tcp_ctrl, tcp, has_payload, has_ack)) {
-        updateScaledSendWindow(tcp_ctrl, tcp);
+        updateScaledSendWindow(tcp_ctrl, tcp, self.cfg.tcp.enable_rfc5961);
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
@@ -1185,6 +1378,9 @@ fn processMatchedSession(
                 self.last_now_ns,
                 persist_interval_ns,
                 session.pcb_id,
+                self.cfg.tcp.enable_rfc5961,
+                self.cfg.tcp.enable_prr,
+                self.cfg.tcp.enable_tlp,
             );
         }
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
@@ -1292,6 +1488,9 @@ fn processMatchedSession(
             self.last_now_ns,
             persist_interval_ns,
             session.pcb_id,
+            self.cfg.tcp.enable_rfc5961,
+            self.cfg.tcp.enable_prr,
+            self.cfg.tcp.enable_tlp,
         );
     }
 
@@ -2208,5 +2407,38 @@ pub fn handleTcpRx(
             .l4_proto = .tcp,
             .readable_bytes = result.payload_len,
         });
+    }
+}
+
+test "RFC5961 §4 window heuristic honors legit flow-control shrink but rejects blind shrink" {
+    const testing = std.testing;
+    // seq==una 的纯窗口更新：即使缩到 0 也应接受（正常流控关闭窗口）
+    try testing.expect(rfc5961MayUpdateWindow(1000, 1000, 1000, 5000, 0));
+    // ack 推进左边界：接受新窗口
+    try testing.expect(rfc5961MayUpdateWindow(1000, 1200, 1000, 5000, 3000));
+    // 离路伪造：seq 远小于 una、ack 不推进、右边界倒退 → 忽略 SEG.WIN
+    try testing.expect(!rfc5961MayUpdateWindow(100, 1000, 1000, 5000, 10));
+    // 序列号回绕边界：una 接近 maxInt，seq==una 仍接受缩窗
+    const una = std.math.maxInt(u32) -% 10;
+    try testing.expect(rfc5961MayUpdateWindow(una, una, una, 4000, 0));
+}
+
+test "RFC5961 challenge ACK token bucket rate-limits within a one-second window" {
+    const testing = std.testing;
+    var ctrl: session_table_mod.TcpSession = .{};
+    // 同一秒内前 100 个令牌可消耗
+    var i: u32 = 0;
+    while (i < 100) : (i += 1) {
+        try testing.expect(challengeAllowed(&ctrl, 100, 0));
+    }
+    // 第 101 个在同窗口被拒绝
+    try testing.expect(!challengeAllowed(&ctrl, 100, 0));
+    // 进入下一秒窗口后恢复
+    try testing.expect(challengeAllowed(&ctrl, 100, std.time.ns_per_s));
+    // rate 0 表示不限速
+    var ctrl2: session_table_mod.TcpSession = .{};
+    var k: u32 = 0;
+    while (k < 1000) : (k += 1) {
+        try testing.expect(challengeAllowed(&ctrl2, 0, 0));
     }
 }

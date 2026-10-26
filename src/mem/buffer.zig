@@ -136,14 +136,13 @@ pub const PacketBuf = extern struct {
         self.completion_cb = null;
     }
 
-
     // --- 便捷方法 ---
-        /// 获取数据包头部写入位置（返回 data_off 前的可用空间）
+    /// 获取数据包头部写入位置（返回 data_off 前的可用空间）
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];
     }
 
-        /// 在数据包头部预留指定字节空间（向前移动 data_off），返回写入位置
+    /// 在数据包头部预留指定字节空间（向前移动 data_off），返回写入位置
     pub fn prepend(self: *PacketBuf, len: u16) ![]u8 {
         if (self.data_off < len) return error.NoHeadroom;
         self.data_off -= len;
@@ -160,6 +159,9 @@ pub const OL_TX_TCP_CSUM: u64 = 1 << 4;
 pub const OL_TX_UDP_CSUM: u64 = 1 << 5;
 /// RX 包为 ARP 协议（由接收路径或分发路径设置，避免重复解析以太网头部）
 pub const OL_RX_ARP: u64 = 1 << 6;
+/// RX 包为网卡 RSC/GRO 硬件聚合产出的大段（阶段 A：由 backend 依 ol_flags 标记；
+/// core/rx 对聚合大段走单段交付、单次 ACK/CC 快路径）。默认由 offload.rx_gro 门控。
+pub const OL_RX_GRO: u64 = 1 << 7;
 
 pub const OL_META_TCP_PAYLOAD_LEN_SHIFT: u6 = 16;
 pub const OL_META_TCP_PAYLOAD_LEN_MASK: u64 = @as(u64, 0xFFFF) << OL_META_TCP_PAYLOAD_LEN_SHIFT;
@@ -215,13 +217,13 @@ pub fn clear(buf: *Buffer) void {
     buf.data_len = 0;
 }
 
-    /// 设置 TCP 载荷长度标志位
+/// 设置 TCP 载荷长度标志位
 pub fn setTcpPayloadLenFlag(buf: *Buffer, payload_len: u16) void {
     buf.ol_flags &= ~OL_META_TCP_PAYLOAD_LEN_MASK;
     buf.ol_flags |= (@as(u64, payload_len) << OL_META_TCP_PAYLOAD_LEN_SHIFT);
 }
 
-    /// 获取 TCP 载荷长度标志位
+/// 获取 TCP 载荷长度标志位
 pub fn getTcpPayloadLenFlag(buf: *const Buffer) u16 {
     return @intCast((buf.ol_flags & OL_META_TCP_PAYLOAD_LEN_MASK) >> OL_META_TCP_PAYLOAD_LEN_SHIFT);
 }

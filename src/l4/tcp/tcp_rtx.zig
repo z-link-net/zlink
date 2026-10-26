@@ -48,6 +48,8 @@ pub fn ackRtx(session: *table_mod.TcpSession, ack: u32, pool: *pool_mod.Pool, no
         session.last_ack = ack;
         session.retrans_count = 0;
         session.fast_retx_sent = false;
+        // TLP (RFC 8375)：累计 ACK 推进说明尾包已达，重置当前探测周期的探测计数。
+        session.tlp_probes_sent = 0;
 
         // 记分板同步推进累计确认
         session.scoreboard.onCumulativeAck(ack);
@@ -139,6 +141,36 @@ pub fn handleRtoTimeout(session: *table_mod.TcpSession, pool: *pool_mod.Pool) ?*
         return head;
     }
     return null;
+}
+
+/// 计算 TLP (RFC 8375) 尾丢弃探测超时 PTO（纳秒）。
+/// PTO = SRTT + max(4·RTTVAR, k·RTO_min) + 5ms，k≈2；无 RTT 样本时用 rto 兜底。
+/// 结果钳制在 [rto_min, 60s]。
+pub fn computePtoNs(session: *const table_mod.TcpSession, rto_min_ns: u64) u64 {
+    const srtt: u64 = session.srtt;
+    const rttvar: u64 = session.rttvar;
+    const var_term = @max(4 * rttvar, 2 * rto_min_ns);
+    const base: u64 = if (srtt > 0) srtt else session.rto;
+    var pto = base + var_term + 5 * std.time.ns_per_ms;
+    const max_pto = 60 * std.time.ns_per_s;
+    if (pto > max_pto) pto = max_pto;
+    if (pto < rto_min_ns) pto = rto_min_ns;
+    return pto;
+}
+
+/// 处理 TLP (RFC 8375) 尾丢弃超时。
+/// 返回尾部最后一个含数据的已发段用于探测：不折半 RTO、不通知 CC、不改 cwnd、
+/// 不递增 retrans_count（与超时重传区分）。当无数据可探或本周期探测次数已达
+/// max_probes 时返回 null，由调用方升级为 RTO 处理。
+pub fn handleTlpTimeout(session: *table_mod.TcpSession, pool: *pool_mod.Pool, max_probes: u8) ?*buffer_mod.PacketBuf {
+    if (session.tlp_probes_sent >= max_probes) return null;
+    const tail = session.rtx_tail orelse return null;
+    if (payloadLen(tail) == 0) return null;
+    session.tlp_probes_sent +|= 1;
+    // Karn 算法：探测段不再用于 RTT 采样。
+    tail.tx_time_ns = 0;
+    pool.ref(tail);
+    return tail;
 }
 
 fn isSacked(session: *table_mod.TcpSession, seq: u32, len: u32) bool {
@@ -363,4 +395,68 @@ test "rtx timeout marks retransmitted packet and increments counter" {
 
     session.rtx_list = null;
     pool.free(pkt);
+}
+
+test "rtx tlp probe resends tail without halving rto or touching retrans_count" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var session = table_mod.TcpSession{
+        .snd_una = 1000,
+        .snd_nxt = 1040,
+        .last_ack = 1000,
+        .rto = 200 * std.time.ns_per_ms,
+    };
+
+    const p1 = try pool.alloc(0, 0);
+    p1.data_len = 20;
+    buffer_mod.setTcpPayloadLenFlag(p1, 20);
+    enqueueRtx(&session, p1, 1000, &pool, 1234);
+
+    const p2 = try pool.alloc(0, 0);
+    p2.data_len = 20;
+    buffer_mod.setTcpPayloadLenFlag(p2, 20);
+    enqueueRtx(&session, p2, 1020, &pool, 5678);
+
+    const before_rto = session.rto;
+
+    // 第 1 次探测：应重发尾段 (seq=1020)，不折半 RTO、不递增 retrans_count。
+    const probe = handleTlpTimeout(&session, &pool, 2);
+    try testing.expect(probe != null);
+    try testing.expectEqual(@as(u32, 1020), probe.?.seq);
+    try testing.expectEqual(@as(u8, 1), session.tlp_probes_sent);
+    try testing.expectEqual(before_rto, session.rto);
+    try testing.expectEqual(@as(u8, 0), session.retrans_count);
+    pool.free(probe.?);
+
+    // 第 2 次探测仍成功；第 3 次超出 max_probes=2 → 返回 null 交回升级 RTO。
+    const probe2 = handleTlpTimeout(&session, &pool, 2);
+    try testing.expect(probe2 != null);
+    pool.free(probe2.?);
+
+    const probe3 = handleTlpTimeout(&session, &pool, 2);
+    try testing.expect(probe3 == null);
+
+    session.rtx_list = null;
+    session.rtx_tail = null;
+    pool.free(p1);
+    pool.free(p2);
+}
+
+test "rtx computePtoNs follows RFC8375 formula" {
+    const testing = std.testing;
+    var session = table_mod.TcpSession{
+        .srtt = 30 * std.time.ns_per_ms,
+        .rttvar = 5 * std.time.ns_per_ms,
+        .rto = 200 * std.time.ns_per_ms,
+    };
+    const rto_min = 20 * std.time.ns_per_ms;
+    // 30ms + max(4*5ms=20ms, 2*20ms=40ms) + 5ms = 75ms
+    const pto = computePtoNs(&session, rto_min);
+    try testing.expectEqual(@as(u64, 75 * std.time.ns_per_ms), pto);
+
+    // 无 RTT 样本时用 rto 兜底：rto(200ms) + 40ms + 5ms = 245ms
+    var fresh = table_mod.TcpSession{ .rto = 200 * std.time.ns_per_ms };
+    try testing.expectEqual(@as(u64, 245 * std.time.ns_per_ms), computePtoNs(&fresh, rto_min));
 }

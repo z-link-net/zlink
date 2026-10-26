@@ -82,6 +82,7 @@ pub const cc_newreno = @import("l4/tcp/cc_newreno.zig");
 pub const tcp_scoreboard = @import("l4/tcp/tcp_scoreboard.zig");
 pub const tcp_dsack = @import("l4/tcp/tcp_dsack.zig");
 pub const bbr = @import("cc/bbr.zig");
+pub const bbr2 = @import("cc/bbr2.zig");
 pub const bbr_types = @import("cc/bbr_types.zig");
 pub const estimator = @import("cc/estimator.zig");
 pub const pacer = @import("cc/pacer.zig");

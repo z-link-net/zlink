@@ -35,6 +35,54 @@ pub fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketB
     return stable;
 }
 
+/// P2 阶段B 软聚合运行长度探测：从 start 起返回可合并的最大连续段数（>=1）。
+/// 聚合前提：同一四元组（src/dst ip + src/dst port，per-core 下唯一映射一个 TCP 会话）、
+/// seq 首尾相接、ack_num 恒定、纯 ACK 数据段（无 SYN/FIN/RST、无 TS/SACK、payload>0），
+/// 并受 gro_max_merge_segs 与批内边界约束。任一条件不满足立即停止扩展；返回 1 表示不聚合。
+/// 说明：这是"乐观"探测——不依赖 Stage2c 的会话指针（SYN-cookie/accept 会话在此可能未
+/// 命中）；每段仍经 handleTcpRx 自行解析会话并做快/慢路径命中判定，未命中者各走完整路径。
+fn groDetectRunLen(
+    metas: []const FastParser.TcpParseResult,
+    is_udp: []const bool,
+    start: usize,
+    count: usize,
+    valid_mask: u64,
+    skip_mask: u64,
+    max_segs: u16,
+) usize {
+    if (max_segs == 0) return 1;
+    const control = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST;
+    const base = metas[start];
+    const bm = base.meta;
+    if (bm.payload_len == 0) return 1;
+    if ((bm.flags & control) != 0) return 1;
+    if ((bm.flags & tcp_mod.TCP_FLAG_ACK) == 0) return 1;
+    if (bm.tsval != null or bm.sack_blocks_len != 0) return 1;
+    const cap: usize = @min(@as(usize, max_segs), count - start);
+    if (cap < 2) return 1;
+    var run: usize = 1;
+    var expect_seq: u32 = bm.seq_num +% bm.payload_len;
+    while (run < cap) {
+        const idx = start + run;
+        if ((valid_mask >> @as(u6, @intCast(idx))) & 1 == 0) break;
+        if ((skip_mask >> @as(u6, @intCast(idx))) & 1 != 0) break;
+        if (is_udp[idx]) break;
+        const cur = metas[idx];
+        if (cur.src_ip != base.src_ip or cur.dst_ip != base.dst_ip) break;
+        const mm = cur.meta;
+        if (mm.src_port != bm.src_port or mm.dst_port != bm.dst_port) break;
+        if (mm.payload_len == 0) break;
+        if ((mm.flags & control) != 0) break;
+        if ((mm.flags & tcp_mod.TCP_FLAG_ACK) == 0) break;
+        if (mm.tsval != null or mm.sack_blocks_len != 0) break;
+        if (mm.ack_num != bm.ack_num) break;
+        if (mm.seq_num != expect_seq) break;
+        expect_seq +%= mm.payload_len;
+        run += 1;
+    }
+    return run;
+}
+
 /// 批量处理帧（向量化处理语义 - 64 报文流水线）
 pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, processed_count: *usize) types.Error!void {
     processed_count.* = 0;
@@ -75,7 +123,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                 const tcp_diag_sample = if (debug_mode and proto == 6) ingest_tcp_diag.fetchAdd(1, .monotonic) else 16;
                 if (debug_mode and proto == 6 and tcp_diag_sample < 16) {
                     std.log.debug("INGEST_TCP_DIAG preparse self=0x{x} idx={} off={} len={} eth=0x{x} ip=0x{x} proto={} bytes={x}", .{
-                        @intFromPtr(self), i, pkt.data_off, pkt.data_len, eth_type, ip_data[0], proto,
+                        @intFromPtr(self),                                       i, pkt.data_off, pkt.data_len, eth_type, ip_data[0], proto,
                         data[0..@min(@as(usize, pkt.data_len), @as(usize, 64))],
                     });
                 }
@@ -480,6 +528,36 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                 }
             } else {
                 const m = &metas[j];
+                // P2 阶段B 软聚合：rx_gro 门控（默认关）下探测同流连续有序、ack 恒定、
+                // 选项简单的相邻段并合并。每段仍经 handleTcpRx 走完整快/慢路径（复用全部
+                // 守卫与缓冲区生命周期），仅非末端段经 gro_suppress_tail 延迟 rcv_wnd/ACK/事件到末端。
+                const run: usize = if (self.cfg.offload.rx_gro)
+                    groDetectRunLen(&metas, &is_udp, j, count, valid_mask, skip_mask, self.cfg.tcp.gro_max_merge_segs)
+                else
+                    1;
+                if (run >= 2) {
+                    self.stats.gro_merge_runs += 1;
+                    self.stats.gro_merged_segs += run;
+                    self.rx.gro_run_bytes = 0;
+                    var k: usize = 0;
+                    while (k < run) : (k += 1) {
+                        const idx = j + k;
+                        self.rx.gro_suppress_tail = (k + 1 < run);
+                        const gm = &metas[idx];
+                        tcp_impl.handleTcpRx(self, .ipv4, gm.src_ip, gm.dst_ip, gm.peer_mac, frames[idx], gm.meta, tcp_ptrs[idx], null, null) catch |err| {
+                            self.rx.gro_suppress_tail = false;
+                            self.rx.gro_run_bytes = 0;
+                            std.log.debug("processFrameBatch: handleTcpRx (gro) failed, err={s}, dst_port={d}, index={d}", .{ @errorName(err), gm.meta.dst_port, idx });
+                            return err;
+                        };
+                    }
+                    // 运行结束强制清零瞬态状态，杜绝跨包/跨会话泄漏（末端未命中快路径时尤其关键）。
+                    self.rx.gro_suppress_tail = false;
+                    self.rx.gro_run_bytes = 0;
+                    processed_count.* = j + run;
+                    j += run - 1; // while 尾部 :j+=1 → 指向下一未处理段
+                    continue;
+                }
                 tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j], null, null) catch |err| {
                     std.log.debug("processFrameBatch: handleTcpRx (batch tcp) failed, err={s}, dst_port={d}, index={d}", .{ @errorName(err), m.meta.dst_port, j });
                     return err;

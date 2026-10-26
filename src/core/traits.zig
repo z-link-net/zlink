@@ -5,7 +5,6 @@
 /// - Platform 通过函数指针表将平台能力（随机数、时间、日志）注入协议引擎
 ///
 /// 依赖边界：不依赖任何内部模块，仅依赖 Zig 标准库
-
 /// 丢包原因
 /// 用于区分不同类型的丢包事件，以便拥塞控制算法做出差异化响应
 pub const LossReason = enum(u8) {
@@ -20,7 +19,35 @@ pub const AlgorithmId = enum(u8) {
     noop,
     newreno,
     bbr,
+    /// BBRv2：在 BBRv1 的 BtlBw/MinRTT 模型上叠加丢包率/ECN/RTT 三类拥塞信号
+    bbr2,
     custom,
+};
+
+/// ACK 交付富信息
+///
+/// 供高级拥塞控制与丢包恢复算法（PRR/TLP/BBRv2）消费：
+/// - bytes_in_flight：本次 ACK 处理后仍在本地的在途字节（RFC 6675 Pipe），PRR 收敛所需
+/// - lost_pkts / sacked_pkts：本次 ACK 判定为丢失 / 新 SACK 确认的段数，BBRv2 丢包率信号
+/// - is_rtx：本次 ACK 确认的是否为重传段（Karn 算法下 RTT 采样应为 0）
+/// - at_rto：本次确认来自 RTO 超时之后的重传（用于 BBRv2 进入 recover 的判定）
+pub const AckInfo = struct {
+    /// 平滑 RTT 采样（纳秒，0 表示本次无有效采样）
+    rtt_ns: u64 = 0,
+    /// 本次新确认的字节数
+    bytes_acked: u32 = 0,
+    /// 平台真实单调时间（纳秒）
+    now_ns: u64 = 0,
+    /// ACK 处理后估计的在途字节（Pipe / Packets In Flight * MSS 折算）
+    bytes_in_flight: u32 = 0,
+    /// 本次判定为丢失的段数
+    lost_pkts: u32 = 0,
+    /// 本次新增被 SACK 确认的段数
+    sacked_pkts: u32 = 0,
+    /// 本次确认覆盖的最后一个段是否为重传段
+    is_rtx: bool = false,
+    /// 本次 ACK 之前发生过 RTO 超时
+    at_rto: bool = false,
 };
 
 /// 拥塞控制接口
@@ -53,6 +80,8 @@ pub const CongestionControl = struct {
     on_packet_sent: ?*const fn (ctx: *anyopaque, pkt_len: u32, now_ns: u64) void = null,
     /// 可选扩展：收到 ECN 显式拥塞通知 (ECE 标志或 IP CE 标记)
     on_ecn: ?*const fn (ctx: *anyopaque, now_ns: u64) void = null,
+    /// 可选扩展：携带交付富信息的 ACK 通知（PRR/BBRv2 用）；未实现时引擎仅调用 on_ack
+    on_ack_info: ?*const fn (ctx: *anyopaque, info: *const AckInfo) void = null,
 
     pub inline fn canSend(self: CongestionControl, now_ns: u64) bool {
         if (self.can_send) |f| return f(self.ctx, now_ns);
@@ -65,6 +94,15 @@ pub const CongestionControl = struct {
 
     pub inline fn onEcn(self: CongestionControl, now_ns: u64) void {
         if (self.on_ecn) |f| f(self.ctx, now_ns);
+    }
+
+    /// 若算法实现了 on_ack_info 则调用富信息路径，否则回退到基础 on_ack
+    pub inline fn onAckInfo(self: CongestionControl, info: *const AckInfo) void {
+        if (self.on_ack_info) |f| {
+            f(self.ctx, info);
+        } else {
+            self.on_ack(self.ctx, info.rtt_ns, info.bytes_acked, info.now_ns);
+        }
     }
 };
 
@@ -150,7 +188,7 @@ fn defaultGetTimeNs(ctx: *anyopaque) u64 {
 /// 默认日志实现：直接输出到 stderr 以避免在测试运行期间被 Zig 测试器捕获为错误日志
 fn defaultLog(ctx: *anyopaque, level: std.log.Level, msg: []const u8) void {
     _ = ctx;
-    std.debug.print("[zlink:{s}] {s}\n", .{@tagName(level), msg});
+    std.debug.print("[zlink:{s}] {s}\n", .{ @tagName(level), msg });
 }
 
 /// 默认平台上下文占位

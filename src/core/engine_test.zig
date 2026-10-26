@@ -1302,7 +1302,8 @@ test "engine sendExternal builds tcp frame into external buffer without tx ring 
 }
 
 // 测试 engine send 创建待发送的 TX 元数据并生成 send_ready 事件
-test "engine send creates pending tx metadata and send_ready event" {    const testing = std.testing;
+test "engine send creates pending tx metadata and send_ready event" {
+    const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
@@ -2357,8 +2358,7 @@ test "engine tcp RFC 3168 ECN handshake negotiation and SYN-ACK ECE reply" {
         0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
         0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
         0x1f, 0x90, 0x00, 0x00, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x00, 0x50,
-        tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
+        0x00, 0x00, 0x00, 0x00, 0x50, tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
         0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     };
     try ingestOneForTest(&engine, syn_frame[0..]);
@@ -2385,16 +2385,15 @@ test "engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CWR" {
     const client_port: u16 = 0x2345;
     const client_seq: u32 = 100;
     var handshake_frame = [_]u8{
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
-        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-        0x08, 0x00, 0x45, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
-        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02, @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
-        0x1f, 0x90, @as(u8, @truncate(client_seq >> 24)), @as(u8, @truncate(client_seq >> 16)), @as(u8, @truncate(client_seq >> 8)), @as(u8, @truncate(client_seq)),
-        0x00, 0x00, 0x00, 0x00, 0x50,
-        tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
-        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x11, 0x22,                                 0x33,                                 0x44,                                 0x55,
+        0x66, 0x77, 0x88,                                 0x99,                                 0xaa,                                 0xbb,
+        0x08, 0x00, 0x45,                                 0x00,                                 0x00,                                 0x28,
+        0x00, 0x00, 0x00,                                 0x00,                                 0x40,                                 0x06,
+        0x00, 0x00, 0xc0,                                 0xa8,                                 0x01,                                 0x01,
+        0xc0, 0xa8, 0x01,                                 0x02,                                 @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        0x1f, 0x90, @as(u8, @truncate(client_seq >> 24)), @as(u8, @truncate(client_seq >> 16)), @as(u8, @truncate(client_seq >> 8)),  @as(u8, @truncate(client_seq)),
+        0x00, 0x00, 0x00,                                 0x00,                                 0x50,                                 tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
+        0xff, 0xff, 0x00,                                 0x00,                                 0x00,                                 0x00,
     };
     try ingestOneForTest(&engine, handshake_frame[0..]);
     drainTxForTest(&engine);
@@ -2429,16 +2428,29 @@ test "engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CWR" {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
         0x08, 0x00,
-        0x45, 0x03, // TOS = 0x03 (ECN CE)
-        0x00, 0x2d,
-        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
-        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02, @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
-        0x1f, 0x90, @as(u8, @truncate(ack_seq >> 24)), @as(u8, @truncate(ack_seq >> 16)), @as(u8, @truncate(ack_seq >> 8)), @as(u8, @truncate(ack_seq)),
-        @as(u8, @truncate(ack_num >> 24)), @as(u8, @truncate(ack_num >> 16)), @as(u8, @truncate(ack_num >> 8)), @as(u8, @truncate(ack_num)),
-        0x50, tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
-        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
-        'd', 'a', 't', 'a', '!',
+        0x45,                                 0x03, // TOS = 0x03 (ECN CE)
+        0x00,                                 0x2d,
+        0x00,                                 0x00,
+        0x00,                                 0x00,
+        0x40,                                 0x06,
+        0x00,                                 0x00,
+        0xc0,                                 0xa8,
+        0x01,                                 0x01,
+        0xc0,                                 0xa8,
+        0x01,                                 0x02,
+        @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        0x1f,                                 0x90,
+        @as(u8, @truncate(ack_seq >> 24)),    @as(u8, @truncate(ack_seq >> 16)),
+        @as(u8, @truncate(ack_seq >> 8)),     @as(u8, @truncate(ack_seq)),
+        @as(u8, @truncate(ack_num >> 24)),    @as(u8, @truncate(ack_num >> 16)),
+        @as(u8, @truncate(ack_num >> 8)),     @as(u8, @truncate(ack_num)),
+        0x50,                                 tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH,
+        0xff,                                 0xff,
+        0x00,                                 0x00,
+        0x00,                                 0x00,
+        'd',                                  'a',
+        't',                                  'a',
+        '!',
     };
     try ingestOneForTest(&engine, ce_data_frame[0..]);
     _ = engine.pollEvent();
@@ -2457,20 +2469,182 @@ test "engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CWR" {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
         0x08, 0x00,
-        0x45, 0x00, // TOS = 0x00
-        0x00, 0x2d,
-        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
-        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
-        0xc0, 0xa8, 0x01, 0x02, @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
-        0x1f, 0x90, 0x00, 0x00, 0x00, 0x6a,
-        @as(u8, @truncate(ack_num >> 24)), @as(u8, @truncate(ack_num >> 16)), @as(u8, @truncate(ack_num >> 8)), @as(u8, @truncate(ack_num)),
-        0x50, tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_CWR,
-        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
-        'c', 'w', 'r', '!', '!',
+        0x45,                                 0x00, // TOS = 0x00
+        0x00,                                 0x2d,
+        0x00,                                 0x00,
+        0x00,                                 0x00,
+        0x40,                                 0x06,
+        0x00,                                 0x00,
+        0xc0,                                 0xa8,
+        0x01,                                 0x01,
+        0xc0,                                 0xa8,
+        0x01,                                 0x02,
+        @as(u8, @truncate(client_port >> 8)), @as(u8, @truncate(client_port)),
+        0x1f,                                 0x90,
+        0x00,                                 0x00,
+        0x00,                                 0x6a,
+        @as(u8, @truncate(ack_num >> 24)),    @as(u8, @truncate(ack_num >> 16)),
+        @as(u8, @truncate(ack_num >> 8)),     @as(u8, @truncate(ack_num)),
+        0x50,                                 tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_CWR,
+        0xff,                                 0xff,
+        0x00,                                 0x00,
+        0x00,                                 0x00,
+        'c',                                  'w',
+        'r',                                  '!',
+        '!',
     };
     try ingestOneForTest(&engine, cwr_frame[0..]);
     _ = engine.pollEvent();
 
     // 验证 ecn_echo 已被正确清除
     try testing.expect(!ctrl.ecn_echo);
+}
+
+// ── P2 阶段B：栈内软聚合（rx_gro，默认关）正确性测试 ──
+// 构造一个与现有逐段用例同构的 IPv4/TCP 数据帧（无选项，flags=ACK，ack 恒定）。
+fn groDataFrame(seq: u32) [59]u8 {
+    var f = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x2d,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x01, 0x01,
+        0xc0, 0xa8, 0x01, 0x02, 0x12, 0x34,
+        0x1f, 0x90, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x50, 0x10,
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        'h',  'e',  'l',  'l',  'o',
+    };
+    f[38] = @truncate(seq >> 24);
+    f[39] = @truncate(seq >> 16);
+    f[40] = @truncate(seq >> 8);
+    f[41] = @truncate(seq);
+    return f;
+}
+
+// 把多帧作为一个批次一次性交付（命中 processFrameBatch 的软聚合 Stage4）。
+fn groIngestBatch(engine: *Engine, segs: []const [59]u8) types.Error!void {
+    var pkts: [64]*buffer_mod.PacketBuf = undefined;
+    for (segs, 0..) |fb, i| {
+        const pkt = engine.getPool().alloc(0, 0) catch return types.Error.NoMem;
+        pkt.data_off = packetHeadroom(engine.cfg);
+        @memcpy(pkt.buf_addr[pkt.data_off .. pkt.data_off + fb.len], fb[0..]);
+        pkt.data_len = @intCast(fb.len);
+        // 标记硬件校验和已验（测试帧 checksum=0），否则 Stage2a 软件验与会 continue
+        // → 落入 processFrame 回退，绕过批量软聚合路径。rx_checksum 默认 true 时跳过校验。
+        pkt.ol_flags |= buffer_mod.OL_RX_CSUM_OK;
+        pkts[i] = pkt;
+    }
+    engine.ingestBatch(pkts[0..segs.len], engine.last_now_ns);
+}
+
+fn groRcvNext(engine: *Engine, conn: ConnHandle) u32 {
+    const session = engine.sessions.getByConnHandle(conn) orelse return 0xFFFF_FFFF;
+    return engine.sessions.getTcpCtrl(session).rcv_nxt;
+}
+
+fn groEstablishedConn(engine: *Engine) types.Error!ConnHandle {
+    const listener = try engine.listen(8080);
+    _ = engine.pollEvent();
+    try simulateInboundHandshake(engine, 8080);
+    const conn = try engine.accept(listener);
+    _ = engine.pollEvent();
+    drainTxForTest(engine);
+    try engine.setTcpRecvNext(conn, 2);
+    return conn;
+}
+
+// 验收点：连续段合并后字节序（rcv_nxt）与逐段完全一致，且命中聚合取证计数。
+test "engine gro merges contiguous in-order segments without changing rcv_nxt" {
+    const testing = std.testing;
+
+    const segs = [_][59]u8{ groDataFrame(2), groDataFrame(7), groDataFrame(12), groDataFrame(17) };
+
+    // 基线：逐段注入（rx_gro 关）
+    var cfg_off = config_mod.defaultConfig();
+    cfg_off.offload.rx_gro = false;
+    var eoff = try Engine.init(testing.allocator, cfg_off);
+    defer eoff.deinit();
+    const coff = try groEstablishedConn(&eoff);
+    for (segs) |s| {
+        try ingestOneForTest(&eoff, s[0..]);
+        _ = eoff.pollEvent();
+    }
+    const rcv_off = groRcvNext(&eoff, coff);
+    try testing.expectEqual(@as(u32, 22), rcv_off); // 2 + 4*5
+    try testing.expectEqual(@as(u64, 0), eoff.getStats().gro_merge_runs);
+
+    // 聚合：一批注入（rx_gro 开）
+    var cfg_on = config_mod.defaultConfig();
+    cfg_on.offload.rx_gro = true;
+    cfg_on.tcp.gro_max_merge_segs = 8;
+    var eon = try Engine.init(testing.allocator, cfg_on);
+    defer eon.deinit();
+    const con = try groEstablishedConn(&eon);
+    try groIngestBatch(&eon, segs[0..]);
+    while (eon.pollEvent() != null) {}
+    const rcv_on = groRcvNext(&eon, con);
+
+    // 合并后 rcv_nxt 与逐段一致；4 个连续段被识别为一个聚合运行。
+    try testing.expectEqual(rcv_off, rcv_on);
+    try testing.expectEqual(@as(u64, 1), eon.getStats().gro_merge_runs);
+    try testing.expectEqual(@as(u64, 4), eon.getStats().gro_merged_segs);
+}
+
+// 验收点：乱序段不并入聚合运行（仅合并连续前缀），交付结果仍与逐段一致。
+test "engine gro does not merge across a sequence gap" {
+    const testing = std.testing;
+
+    // seq 2,7 连续；seq 17 有 gap（12 缺失）→ 只有前两段可合并。
+    const segs = [_][59]u8{ groDataFrame(2), groDataFrame(7), groDataFrame(17) };
+
+    var cfg_off = config_mod.defaultConfig();
+    cfg_off.offload.rx_gro = false;
+    var eoff = try Engine.init(testing.allocator, cfg_off);
+    defer eoff.deinit();
+    const coff = try groEstablishedConn(&eoff);
+    for (segs) |s| {
+        try ingestOneForTest(&eoff, s[0..]);
+        _ = eoff.pollEvent();
+    }
+    const rcv_off = groRcvNext(&eoff, coff);
+    try testing.expectEqual(@as(u32, 12), rcv_off); // gap 后 rcv_nxt 停在 12
+
+    var cfg_on = config_mod.defaultConfig();
+    cfg_on.offload.rx_gro = true;
+    cfg_on.tcp.gro_max_merge_segs = 8;
+    var eon = try Engine.init(testing.allocator, cfg_on);
+    defer eon.deinit();
+    const con = try groEstablishedConn(&eon);
+    try groIngestBatch(&eon, segs[0..]);
+    while (eon.pollEvent() != null) {}
+    const rcv_on = groRcvNext(&eon, con);
+
+    try testing.expectEqual(rcv_off, rcv_on);
+    // 只合并了连续前缀 2 段（跨 gap 的段不并入）。
+    try testing.expectEqual(@as(u64, 1), eon.getStats().gro_merge_runs);
+    try testing.expectEqual(@as(u64, 2), eon.getStats().gro_merged_segs);
+}
+
+// 验收点：ack_num 变化的相邻段不并入同一聚合运行（不扇入不同确认号）。
+test "engine gro does not merge segments with differing ack numbers" {
+    const testing = std.testing;
+
+    // seq 2,7 连续但 ack 从 2 变到 3 → 不合并。
+    const seg_a = groDataFrame(2);
+    var seg_b = groDataFrame(7);
+    seg_b[45] = 0x03; // ack_num 低字节 2 -> 3
+
+    var cfg_on = config_mod.defaultConfig();
+    cfg_on.offload.rx_gro = true;
+    cfg_on.tcp.gro_max_merge_segs = 8;
+    var eon = try Engine.init(testing.allocator, cfg_on);
+    defer eon.deinit();
+    _ = try groEstablishedConn(&eon);
+    try groIngestBatch(&eon, &[_][59]u8{ seg_a, seg_b });
+    while (eon.pollEvent() != null) {}
+
+    // ack 不同→不聚合。
+    try testing.expectEqual(@as(u64, 0), eon.getStats().gro_merge_runs);
+    try testing.expectEqual(@as(u64, 0), eon.getStats().gro_merged_segs);
 }

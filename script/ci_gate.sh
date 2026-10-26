@@ -125,6 +125,16 @@ run_stage "fuzz_smoke" zig build test-fuzz-smoke --summary all
 step "4b. 模糊测试 ReleaseSafe 冒烟"
 run_stage_soft "fuzz_release_safe" zig build test-fuzz-smoke -Doptimize=ReleaseSafe --summary all
 
+# 4c. 结构化语法语料回归（确定性 seed）：定向变异 TCP options/IPv4 分片，
+# 真正进入 parseOptions / ipv4_reassembly 边界，阻塞门禁。
+step "4c. 结构化 Fuzz 语料回归 (test-fuzz-corpus)"
+run_stage "fuzz_corpus" zig build test-fuzz-corpus --summary all
+
+# 4d. ASAN 结构化自 fuzz（软门禁，短时限）：-fsanitize-c=full 下跑 grammar，
+# 捕获解析/重组/拥塞路径内存错误。固定 seed 可复现；命中崩溃最小化入 corpus。
+step "4d. ASAN 结构化 Fuzz (fuzz-asan, 软门禁 120s)"
+run_stage_soft "fuzz_asan" bash -c "zig build fuzz-asan && ASAN_OPTIONS=detect_leaks=0 timeout 120 ./zig-out/bin/zlink-fuzz-asan"
+
 # 5. 性能基准与高负载压力测试 (Debug 模式无越界与无 Panic 校验)
 if [[ "$DO_PERF" == true ]]; then
     step "5. 性能与高并发压力回归 (14 perf benchmarks)"

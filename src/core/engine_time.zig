@@ -65,7 +65,7 @@ pub fn pollBounded(timer: *timer_mod.Timer, now_ns: u64, timer_budget: usize) Ad
                 };
                 result.event_count += 1;
             },
-            .tcp_retransmit, .tcp_close_timeout, .tcp_persist, .tcp_keepalive => {
+            .tcp_retransmit, .tcp_close_timeout, .tcp_persist, .tcp_keepalive, .tcp_tlp => {
                 result.raw_events[result.raw_event_count] = raw_evs[i];
                 result.raw_event_count += 1;
             },

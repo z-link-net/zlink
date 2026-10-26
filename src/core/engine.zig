@@ -121,6 +121,14 @@ pub const Engine = struct {
         last_flow_src_port: types.Port = 0,
         last_flow_dst_port: types.Port = 0,
         last_flow_conn: ConnHandle = ConnHandle.invalid(),
+
+        // P2 阶段B 栈内软聚合（GRO）瞬态状态，仅当 cfg.offload.rx_gro 为真时由
+        // processFrameBatch 在每段 handleTcpRx 前置位、由 is_data_hot 尾部消费。
+        // rx_gro 关闭时这两个字段永不被读取，快路径零开销（保持默认关）。
+        //   gro_suppress_tail: 本段是聚合运行的非末端成员 → 延迟 rcv_wnd/ACK/事件到末端。
+        //   gro_run_bytes: 本聚合运行内非末端成员已交付字节累加，末端事件据此给总量。
+        gro_suppress_tail: bool = false,
+        gro_run_bytes: u32 = 0,
     };
 
     pub const MemoryRuntime = struct {};
@@ -161,7 +169,9 @@ pub const Engine = struct {
     last_udp_gc_ns: u64 = 0,
     flow_ctrl: *const flow_ctrl_mod.FlowCtrlState = &flow_ctrl_mod.default_state,
 
-    pub fn setFlowCtrl(self: *Engine, ctrl: *const flow_ctrl_mod.FlowCtrlState) void { self.flow_ctrl = ctrl; }
+    pub fn setFlowCtrl(self: *Engine, ctrl: *const flow_ctrl_mod.FlowCtrlState) void {
+        self.flow_ctrl = ctrl;
+    }
     pub fn findSessionByTuple(self: *const Engine, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, flow_hash: u32) ?SharedFlowResult {
         if (self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash)) |entry| {
             return .{ .conn = entry.connHandle(), .shard_idx = self.shard_idx };
@@ -230,19 +240,41 @@ pub const Engine = struct {
         session_api.deinitEngine(self);
         engine_init.deinitCachesAndPool(self);
     }
-    pub fn resetPerfProbe(self: *Engine) void { self.perf_probe = .{}; }
-    pub fn getPerfProbe(self: *const Engine) PerfProbe { return self.perf_probe; }
-    pub fn perfNowNs(self: *const Engine) u64 { return tcp_impl.perfNowNs(self.platform); }
-    pub inline fn probeNow(self: *const Engine, enabled: bool) u64 { return tcp_impl.probeNow(self.platform, enabled); }
-    pub inline fn probeAdd(self: *const Engine, enabled: bool, target: *u64, start_ns: u64) void { tcp_impl.probeAdd(self.platform, enabled, target, start_ns); }
+    pub fn resetPerfProbe(self: *Engine) void {
+        self.perf_probe = .{};
+    }
+    pub fn getPerfProbe(self: *const Engine) PerfProbe {
+        return self.perf_probe;
+    }
+    pub fn perfNowNs(self: *const Engine) u64 {
+        return tcp_impl.perfNowNs(self.platform);
+    }
+    pub inline fn probeNow(self: *const Engine, enabled: bool) u64 {
+        return tcp_impl.probeNow(self.platform, enabled);
+    }
+    pub inline fn probeAdd(self: *const Engine, enabled: bool, target: *u64, start_ns: u64) void {
+        tcp_impl.probeAdd(self.platform, enabled, target, start_ns);
+    }
 
     // MARK: - RX 接收路径
-    pub fn cleanupUnprocessedBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, processed_count: usize) void { rx_impl.cleanupUnprocessedBatch(self, frames, processed_count); }
-    pub fn ingestBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, now_ns: u64) void { rx_impl.ingestBatch(self, frames, now_ns); }
-    pub fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void { return rx_impl.processFrame(self, l2_buf); }
-    pub fn validateUdpChecksumIpv4(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr) types.Error!void { return rx_impl.engine_rx_frame.validateUdpChecksumIpv4(self, l4_buf, src_ip, dst_ip); }
-    pub fn validateUdpChecksumIpv6(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void { return rx_impl.engine_rx_frame.validateUdpChecksumIpv6(self, l4_buf, src_ip, dst_ip); }
-    pub fn validateIcmpv6Checksum(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void { return rx_impl.engine_rx_frame.validateIcmpv6Checksum(self, l4_buf, src_ip, dst_ip); }
+    pub fn cleanupUnprocessedBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, processed_count: usize) void {
+        rx_impl.cleanupUnprocessedBatch(self, frames, processed_count);
+    }
+    pub fn ingestBatch(self: *Engine, frames: []const *buffer_mod.PacketBuf, now_ns: u64) void {
+        rx_impl.ingestBatch(self, frames, now_ns);
+    }
+    pub fn processFrame(self: *Engine, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
+        return rx_impl.processFrame(self, l2_buf);
+    }
+    pub fn validateUdpChecksumIpv4(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr) types.Error!void {
+        return rx_impl.engine_rx_frame.validateUdpChecksumIpv4(self, l4_buf, src_ip, dst_ip);
+    }
+    pub fn validateUdpChecksumIpv6(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
+        return rx_impl.engine_rx_frame.validateUdpChecksumIpv6(self, l4_buf, src_ip, dst_ip);
+    }
+    pub fn validateIcmpv6Checksum(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
+        return rx_impl.engine_rx_frame.validateIcmpv6Checksum(self, l4_buf, src_ip, dst_ip);
+    }
     pub fn handleUdpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.PacketBuf) types.Error!void {
         var free_buf = true;
         errdefer if (free_buf) self.pool.free(buf);
@@ -265,7 +297,9 @@ pub const Engine = struct {
                     self.stats.rx_dropped_udp_deliver += 1;
                     return;
                 };
-                if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf)) |_| { free_buf = true; } else |_| {
+                if (deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf)) |_| {
+                    free_buf = true;
+                } else |_| {
                     self.pool.free(stable_buf);
                     self.stats.dropped_frames += 1;
                     self.stats.rx_dropped_udp_deliver += 1;
@@ -331,37 +365,89 @@ pub const Engine = struct {
     // If ICMP Unreachable support is needed in the future, implement in engine_icmp.zig.
 
     // MARK: - 时间推进
-    pub fn advance(self: *Engine, now_ns: u64) types.Error!void { return timer_impl.advance(self, now_ns); }
-    pub fn advanceBounded(self: *Engine, now_ns: u64, timer_budget: usize) types.Error!void { return timer_impl.advanceBounded(self, now_ns, timer_budget); }
-    pub fn advanceWithTimeBudget(self: *Engine, now_ns: u64, timer_budget: usize, time_budget_ns: u64) types.Error!void { return timer_impl.advanceWithTimeBudget(self, now_ns, timer_budget, time_budget_ns); }
-    pub fn nextDeadline(self: *const Engine) Deadline { return timer_impl.nextDeadline(self); }
+    pub fn advance(self: *Engine, now_ns: u64) types.Error!void {
+        return timer_impl.advance(self, now_ns);
+    }
+    pub fn advanceBounded(self: *Engine, now_ns: u64, timer_budget: usize) types.Error!void {
+        return timer_impl.advanceBounded(self, now_ns, timer_budget);
+    }
+    pub fn advanceWithTimeBudget(self: *Engine, now_ns: u64, timer_budget: usize, time_budget_ns: u64) types.Error!void {
+        return timer_impl.advanceWithTimeBudget(self, now_ns, timer_budget, time_budget_ns);
+    }
+    pub fn nextDeadline(self: *const Engine) Deadline {
+        return timer_impl.nextDeadline(self);
+    }
     pub fn scheduleCustomDeadline(self: *Engine, deadline_ns: u64, value: u64) types.Error!void {
         self.deadline = try time_impl.scheduleCustom(&self.timer, deadline_ns, value);
     }
 
     // MARK: - 会话 API 门面
-    pub fn openUdp(self: *Engine, local_port: types.Port) types.Error!ConnHandle { return session_api.openUdp(self, local_port); }
-    pub fn openUdp6(self: *Engine, local_port: types.Port) types.Error!ConnHandle { return session_api.openUdp6(self, local_port); }
-    pub fn listen(self: *Engine, local_port: types.Port) types.Error!ListenerHandle { return session_api.listen(self, local_port); }
-    pub fn listen6(self: *Engine, local_port: types.Port) types.Error!ListenerHandle { return session_api.listen6(self, local_port); }
-    pub fn createAcceptedTcp(self: *Engine, local_port: types.Port) types.Error!ConnHandle { return session_api.createAcceptedTcp(self, local_port); }
-    pub fn setTcpRecvNext(self: *Engine, conn: ConnHandle, rcv_nxt: u32) types.Error!void { return session_api.setTcpRecvNext(self, conn, rcv_nxt); }
-    pub fn countActiveNonListenerSessions(self: *const Engine) u32 { return session_api.countActiveNonListenerSessions(self); }
-    pub fn hasPendingAccept(self: *Engine, listener: ListenerHandle) bool { return session_api.hasPendingAccept(self, listener); }
-    pub fn accept(self: *Engine, listener: ListenerHandle) types.Error!ConnHandle { return session_api.accept(self, listener); }
-    pub fn connect(self: *Engine, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle { return session_api.connect(self, remote_ip, remote_port); }
-    pub fn connect6(self: *Engine, remote_ip: types.Ipv6Addr, remote_port: types.Port) types.Error!ConnHandle { return session_api.connect6(self, remote_ip, remote_port); }
-    pub fn sendBuf(self: *Engine, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void { return session_api.sendBuf(self, conn, data_buf); }
-    pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) types.Error!usize { return session_api.send(self, conn, data); }
-    pub fn sendExternal(self: *Engine, conn: ConnHandle, out_buf: []u8, payload: []const u8) types.Error!usize { return session_api.sendExternal(self, conn, out_buf, payload); }
-    pub fn sendTo(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize { return session_api.sendTo(self, conn, dst_ip, dst_port, data); }
-    pub fn sendTo6(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port: types.Port, data: []const u8) types.Error!usize { return session_api.sendTo6(self, conn, dst_ip, dst_port, data); }
-    pub fn recvPacket(self: *Engine, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf { return session_api.recvPacket(self, conn); }
-    pub fn hasReadablePackets(self: *Engine, conn: ConnHandle) bool { return deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn) > 0; }
-    pub fn recvBatch(self: *Engine, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize { return session_api.recvBatch(self, conn, out); }
-    pub fn releaseRxPacket(self: *Engine, pkt: *buffer_mod.PacketBuf) void { session_api.releaseRxPacket(self, pkt); }
-    pub fn close(self: *Engine, conn: ConnHandle) types.Error!void { return session_api.close(self, conn); }
-    pub fn abort(self: *Engine, conn: ConnHandle) types.Error!void { return session_api.abort(self, conn); }
+    pub fn openUdp(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        return session_api.openUdp(self, local_port);
+    }
+    pub fn openUdp6(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        return session_api.openUdp6(self, local_port);
+    }
+    pub fn listen(self: *Engine, local_port: types.Port) types.Error!ListenerHandle {
+        return session_api.listen(self, local_port);
+    }
+    pub fn listen6(self: *Engine, local_port: types.Port) types.Error!ListenerHandle {
+        return session_api.listen6(self, local_port);
+    }
+    pub fn createAcceptedTcp(self: *Engine, local_port: types.Port) types.Error!ConnHandle {
+        return session_api.createAcceptedTcp(self, local_port);
+    }
+    pub fn setTcpRecvNext(self: *Engine, conn: ConnHandle, rcv_nxt: u32) types.Error!void {
+        return session_api.setTcpRecvNext(self, conn, rcv_nxt);
+    }
+    pub fn countActiveNonListenerSessions(self: *const Engine) u32 {
+        return session_api.countActiveNonListenerSessions(self);
+    }
+    pub fn hasPendingAccept(self: *Engine, listener: ListenerHandle) bool {
+        return session_api.hasPendingAccept(self, listener);
+    }
+    pub fn accept(self: *Engine, listener: ListenerHandle) types.Error!ConnHandle {
+        return session_api.accept(self, listener);
+    }
+    pub fn connect(self: *Engine, remote_ip: types.Ipv4Addr, remote_port: types.Port) types.Error!ConnHandle {
+        return session_api.connect(self, remote_ip, remote_port);
+    }
+    pub fn connect6(self: *Engine, remote_ip: types.Ipv6Addr, remote_port: types.Port) types.Error!ConnHandle {
+        return session_api.connect6(self, remote_ip, remote_port);
+    }
+    pub fn sendBuf(self: *Engine, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf) types.Error!void {
+        return session_api.sendBuf(self, conn, data_buf);
+    }
+    pub fn send(self: *Engine, conn: ConnHandle, data: []const u8) types.Error!usize {
+        return session_api.send(self, conn, data);
+    }
+    pub fn sendExternal(self: *Engine, conn: ConnHandle, out_buf: []u8, payload: []const u8) types.Error!usize {
+        return session_api.sendExternal(self, conn, out_buf, payload);
+    }
+    pub fn sendTo(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
+        return session_api.sendTo(self, conn, dst_ip, dst_port, data);
+    }
+    pub fn sendTo6(self: *Engine, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
+        return session_api.sendTo6(self, conn, dst_ip, dst_port, data);
+    }
+    pub fn recvPacket(self: *Engine, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
+        return session_api.recvPacket(self, conn);
+    }
+    pub fn hasReadablePackets(self: *Engine, conn: ConnHandle) bool {
+        return deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn) > 0;
+    }
+    pub fn recvBatch(self: *Engine, conn: ConnHandle, out: []?*buffer_mod.PacketBuf) types.Error!usize {
+        return session_api.recvBatch(self, conn, out);
+    }
+    pub fn releaseRxPacket(self: *Engine, pkt: *buffer_mod.PacketBuf) void {
+        session_api.releaseRxPacket(self, pkt);
+    }
+    pub fn close(self: *Engine, conn: ConnHandle) types.Error!void {
+        return session_api.close(self, conn);
+    }
+    pub fn abort(self: *Engine, conn: ConnHandle) types.Error!void {
+        return session_api.abort(self, conn);
+    }
     pub fn purgeConn(self: *Engine, conn: ConnHandle) void {
         if (!conn.isValid()) return;
         if (self.sessions.getByConnHandle(conn)) |session| {
@@ -378,11 +464,21 @@ pub const Engine = struct {
             deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
         }
     }
-    pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!session_types.SockOpt { return session_api.getSockOpt(self, conn); }
-    pub fn setSockOpt(self: *Engine, conn: ConnHandle, opt: session_types.SockOpt) types.Error!void { return session_api.setSockOpt(self, conn, opt); }
-    pub fn getSockName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr { return session_api.getSockName(self, conn); }
-    pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr { return session_api.getPeerName(self, conn); }
-    pub fn getTcpState(self: *Engine, conn: ConnHandle) types.Error!session_types.TcpState { return session_api.getTcpState(self, conn); }
+    pub fn getSockOpt(self: *Engine, conn: ConnHandle) types.Error!session_types.SockOpt {
+        return session_api.getSockOpt(self, conn);
+    }
+    pub fn setSockOpt(self: *Engine, conn: ConnHandle, opt: session_types.SockOpt) types.Error!void {
+        return session_api.setSockOpt(self, conn, opt);
+    }
+    pub fn getSockName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
+        return session_api.getSockName(self, conn);
+    }
+    pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
+        return session_api.getPeerName(self, conn);
+    }
+    pub fn getTcpState(self: *Engine, conn: ConnHandle) types.Error!session_types.TcpState {
+        return session_api.getTcpState(self, conn);
+    }
 
     // MARK: - 缓冲区与内存池
     pub fn allocPacket(self: *Engine, size: u16) types.Error!*buffer_mod.PacketBuf {
@@ -439,28 +535,62 @@ pub const Engine = struct {
         count += self.pool.allocBatch(size, out[count..]);
         return count;
     }
-    pub fn getPool(self: *Engine) *pool_mod.Pool { return &self.pool; }
-    pub fn getPoolConst(self: *const Engine) *const pool_mod.Pool { return &self.pool; }
-    pub fn getArpCache(self: *Engine) *arp_mod.ArpCache { return &self.arp_cache; }
-    pub fn getNdpCache(self: *Engine) *icmpv6_mod.NeighborCache { return &self.ndp_cache; }
-    pub fn getDefaultRouter(self: *const Engine) ?icmpv6_mod.DefaultRouter { return self.ndp_cache.getDefaultRouter(self.last_now_ns); }
+    pub fn getPool(self: *Engine) *pool_mod.Pool {
+        return &self.pool;
+    }
+    pub fn getPoolConst(self: *const Engine) *const pool_mod.Pool {
+        return &self.pool;
+    }
+    pub fn getArpCache(self: *Engine) *arp_mod.ArpCache {
+        return &self.arp_cache;
+    }
+    pub fn getNdpCache(self: *Engine) *icmpv6_mod.NeighborCache {
+        return &self.ndp_cache;
+    }
+    pub fn getDefaultRouter(self: *const Engine) ?icmpv6_mod.DefaultRouter {
+        return self.ndp_cache.getDefaultRouter(self.last_now_ns);
+    }
     /// Returns true if the engine was configured with a local IPv6 address.
-    pub fn hasIpv6(self: *const Engine) bool { return self.cfg.ipv6_addr != null; }
+    pub fn hasIpv6(self: *const Engine) bool {
+        return self.cfg.ipv6_addr != null;
+    }
 
     // MARK: - TX 诊断与兼容接口
-    pub fn peekTx(self: *const Engine) ?TxFrameMeta { return tx_compat.peekTx(self); }
-    pub fn flushTx(self: *Engine, out_array: []*buffer_mod.PacketBuf) usize { return self.tx.tx_ring.popBatch(out_array); }
-    pub fn writeNextTx(self: *Engine, out: []u8) types.Error!usize { return tx_compat.writeNextTx(self, out); }
-    pub fn getStats(self: *const Engine) Stats { return tx_compat.getStats(self); }
-    pub fn getStatsFast(self: *const Engine) Stats { return tx_compat.getStatsFast(self); }
+    pub fn peekTx(self: *const Engine) ?TxFrameMeta {
+        return tx_compat.peekTx(self);
+    }
+    pub fn flushTx(self: *Engine, out_array: []*buffer_mod.PacketBuf) usize {
+        return self.tx.tx_ring.popBatch(out_array);
+    }
+    pub fn writeNextTx(self: *Engine, out: []u8) types.Error!usize {
+        return tx_compat.writeNextTx(self, out);
+    }
+    pub fn getStats(self: *const Engine) Stats {
+        return tx_compat.getStats(self);
+    }
+    pub fn getStatsFast(self: *const Engine) Stats {
+        return tx_compat.getStatsFast(self);
+    }
 
     // MARK: - 事件队列
-    pub fn pushEvent(self: *Engine, ev: Event) types.Error!void { return session_api.pushEvent(self, ev); }
-    pub fn pollEvent(self: *Engine) ?Event { return event_api.pollEventDynamic(self); }
-    pub fn pollEvents(self: *Engine, out: []Event) usize { return event_api.pollEventsDynamic(self, out); }
-    pub fn eventQueueDepth(self: *const Engine) usize { return self.events.pending_event_count; }
-    pub fn eventQueueDropped(self: *const Engine) u64 { return self.stats.event_queue_dropped; }
-    pub fn txRingDepth(self: *const Engine) usize { return self.tx.tx_ring.depth(); }
+    pub fn pushEvent(self: *Engine, ev: Event) types.Error!void {
+        return session_api.pushEvent(self, ev);
+    }
+    pub fn pollEvent(self: *Engine) ?Event {
+        return event_api.pollEventDynamic(self);
+    }
+    pub fn pollEvents(self: *Engine, out: []Event) usize {
+        return event_api.pollEventsDynamic(self, out);
+    }
+    pub fn eventQueueDepth(self: *const Engine) usize {
+        return self.events.pending_event_count;
+    }
+    pub fn eventQueueDropped(self: *const Engine) u64 {
+        return self.stats.event_queue_dropped;
+    }
+    pub fn txRingDepth(self: *const Engine) usize {
+        return self.tx.tx_ring.depth();
+    }
     pub fn ensureRxRing(self: *Engine, slot: usize) types.Error!*spsc_ring_mod.SpscRing {
         if (slot >= self.rx.rx_rings.len) return types.Error.NotFound;
         if (self.rx.rx_rings[slot]) |ring| return ring;

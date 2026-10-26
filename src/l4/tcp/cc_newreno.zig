@@ -29,6 +29,11 @@ pub const NewReno = struct {
     /// 快速恢复开始时的发送序列号
     recover_seq: u32,
 
+    /// PRR (RFC 6937)：恢复期累计已交付字节
+    prr_delivered: u32 = 0,
+    /// PRR：进入恢复时的 Packet In Flight (RecoverFS)
+    recover_fs: u32 = 0,
+
     /// 初始化拥塞控制状态
     /// cwnd 初始为 10 * MSS (RFC 6928)，ssthresh 初始为 65535
     pub fn init(mss: u32) NewReno {
@@ -48,6 +53,7 @@ pub const NewReno = struct {
             .algo = .newreno,
             .init = ccInit,
             .on_ack = ccOnAck,
+            .on_ack_info = ccOnAckInfo,
             .on_loss = ccOnLoss,
             .on_loss_ex = ccOnLossEx,
             .cwnd = ccCwnd,
@@ -61,6 +67,8 @@ pub const NewReno = struct {
         self.ssthresh = 65535;
         self.in_recovery = false;
         self.recover_seq = 0;
+        self.prr_delivered = 0;
+        self.recover_fs = 0;
     }
 
     /// 收到 ACK 时更新拥塞窗口
@@ -96,6 +104,52 @@ pub const NewReno = struct {
         }
     }
 
+    /// 富信息 ACK 回调（仅当引擎 enable_prr 且本算法处于恢复期时驱动 PRR）。
+    /// 非恢复期：回退为标准慢启动/拥塞避免（与 ccOnAck 语义一致）。
+    /// 恢复期：按 RFC 6937 §3 PRR-Algorithm 计算本 ACK 许可发送量 sndcnt，
+    /// 并以 cwnd = pipe + sndcnt 约束发送器（cwnd 驱动型集成）。
+    fn ccOnAckInfo(ctx: *anyopaque, info: *const traits.AckInfo) void {
+        const self: *NewReno = @ptrCast(@alignCast(ctx));
+        if (!self.in_recovery) {
+            const bytes_acked = info.bytes_acked;
+            if (bytes_acked == 0) return;
+            if (self.cwnd < self.ssthresh) {
+                self.cwnd +|= @min(bytes_acked, self.mss);
+            } else {
+                const inc = (self.mss * self.mss) / self.cwnd;
+                self.cwnd +|= if (inc > 0) inc else 1;
+            }
+            return;
+        }
+
+        const mss = self.mss;
+        const ssthresh = self.ssthresh;
+        const pipe = info.bytes_in_flight;
+        const delivered = info.bytes_acked;
+        self.prr_delivered +|= delivered;
+        const rf: u32 = if (self.recover_fs > 0) self.recover_fs else @max(mss, 1);
+        // prr_out 由包守恒估算：自恢复开始已发 = prr_delivered + pipe - RecoverFS
+        const sum = self.prr_delivered +% pipe;
+        const prr_out: u32 = if (sum > rf) sum - rf else 0;
+
+        var sndcnt: u32 = 0;
+        if (pipe > ssthresh) {
+            // 比例速率下调：sndcnt = CEIL(prr_delivered * ssthresh / RecoverFS) - prr_out
+            const num: u64 = @as(u64, self.prr_delivered) * @as(u64, ssthresh);
+            const ceilv: u64 = (num + @as(u64, rf) - 1) / @as(u64, rf);
+            sndcnt = if (ceilv > prr_out) @intCast(@min(ceilv - prr_out, @as(u64, 0xFFFF_FFFF))) else 0;
+        } else {
+            // PRR-SSRB：limit = max(prr_delivered - prr_out, delivered) + MSS
+            const dr: u32 = if (self.prr_delivered > prr_out) self.prr_delivered - prr_out else 0;
+            const limit = @max(dr, delivered) +| mss;
+            const room: u32 = if (ssthresh > pipe) ssthresh - pipe else 0;
+            sndcnt = @min(room, limit);
+        }
+        var c = pipe +% sndcnt;
+        if (c < mss) c = mss;
+        self.cwnd = c;
+    }
+
     /// 检测到丢包时调用（默认为 DupACK 触发）
     fn ccOnLoss(ctx: *anyopaque) void {
         ccOnLossEx(ctx, .dup_ack);
@@ -113,6 +167,9 @@ pub const NewReno = struct {
                 if (!self.in_recovery) {
                     self.in_recovery = true;
                     self.cwnd = self.ssthresh +| 3 * self.mss;
+                    // PRR：初始化恢复期状态（RecoverFS 由引擎在快速重传时按 pipe 填入）
+                    self.prr_delivered = 0;
+                    self.recover_fs = 0;
                 } else {
                     self.cwnd = self.ssthresh;
                 }
@@ -121,6 +178,8 @@ pub const NewReno = struct {
                 self.cwnd = self.mss;
                 self.in_recovery = false;
                 self.recover_seq = 0;
+                self.prr_delivered = 0;
+                self.recover_fs = 0;
             },
         }
     }
@@ -163,4 +222,45 @@ test "NewReno timeout loss resets to slow start" {
     iface.on_loss_ex.?(iface.ctx, .timeout);
     try testing.expectEqual(@as(u32, 1200), iface.cwnd(iface.ctx));
     try testing.expectEqual(false, cc.in_recovery);
+}
+
+test "NewReno PRR proportional bound (pipe > ssthresh)" {
+    const testing = std.testing;
+    var cc = NewReno.init(1000);
+    var iface = cc.interface();
+    iface.init(iface.ctx);
+
+    // 进入恢复：ssthresh = 10000/2 = 5000
+    iface.on_loss_ex.?(iface.ctx, .dup_ack);
+    try testing.expectEqual(true, cc.in_recovery);
+    cc.recover_fs = 10000; // 引擎在快速重传时快照
+
+    // pipe 6000 > ssthresh 5000 → 比例下调：
+    // prr_delivered=2000, prr_out=max(0, 2000+6000-10000)=0,
+    // sndcnt=CEIL(2000*5000/10000)-0=1000, cwnd=6000+1000=7000
+    const info = traits.AckInfo{ .bytes_acked = 2000, .bytes_in_flight = 6000 };
+    try testing.expect(iface.on_ack_info != null);
+    iface.on_ack_info.?(iface.ctx, &info);
+    try testing.expectEqual(@as(u32, 7000), cc.cwnd);
+}
+
+test "NewReno PRR SSRB caps cwnd at ssthresh and never collapses below mss" {
+    const testing = std.testing;
+    var cc = NewReno.init(1000);
+    var iface = cc.interface();
+    iface.init(iface.ctx);
+
+    iface.on_loss_ex.?(iface.ctx, .dup_ack); // ssthresh=5000
+    cc.recover_fs = 10000;
+
+    // pipe 4000 < ssthresh 5000 → PRR-SSRB：
+    // limit=max(1000-0,1000)+1000=2000, room=5000-4000=1000, sndcnt=1000 → cwnd=5000
+    const info = traits.AckInfo{ .bytes_acked = 1000, .bytes_in_flight = 4000 };
+    iface.on_ack_info.?(iface.ctx, &info);
+    try testing.expectEqual(@as(u32, 5000), cc.cwnd);
+
+    // pipe 跌至 0（全部确认）仍不低于 mss：不塔陷
+    const info2 = traits.AckInfo{ .bytes_acked = 500, .bytes_in_flight = 0 };
+    iface.on_ack_info.?(iface.ctx, &info2);
+    try testing.expect(cc.cwnd >= cc.mss);
 }

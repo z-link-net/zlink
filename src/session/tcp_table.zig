@@ -14,6 +14,7 @@ const tcp_mod = @import("../l4/tcp/tcp.zig");
 const buffer_mod = @import("../mem/buffer.zig");
 const scoreboard_mod = @import("../l4/tcp/tcp_scoreboard.zig");
 const bbr_mod = @import("../cc/bbr.zig");
+const bbr2_mod = @import("../cc/bbr2.zig");
 const newreno_mod = @import("../l4/tcp/cc_newreno.zig");
 const traits_mod = @import("../core/traits.zig");
 
@@ -96,6 +97,13 @@ pub const TcpSession = struct {
     snd_nxt: u32 = 0,
     /// 发送窗口大小
     snd_wnd: u32 = 0,
+    /// RFC 5961 §4：发送窗口右边界高水位（snd_una + snd_wnd 的历史最大值），
+    /// 用于判定新通告窗口是否扩展了右边界，防止离路伪造 ACK 将窗口恶意缩小。
+    snd_hiwat: u32 = 0,
+    /// RFC 5961：challenge ACK 速率限制——当前统计窗口起始时间（ns）
+    challenge_win_start_ns: u64 = 0,
+    /// RFC 5961：当前统计窗口内已发送的 challenge ACK 数
+    challenge_cnt: u32 = 0,
     /// 期望接收的下一个序列号
     rcv_nxt: u32 = 0,
     /// 接收窗口大小
@@ -132,6 +140,8 @@ pub const TcpSession = struct {
     cc_algo: traits_mod.AlgorithmId = .noop,
     /// BBR 算法实例（per-connection）
     bbr: bbr_mod.Bbr = undefined,
+    /// BBRv2 算法实例（per-connection，M4）
+    bbr2: bbr2_mod.Bbr2 = undefined,
     /// NewReno 算法实例（per-connection）
     newreno: newreno_mod.NewReno = undefined,
     /// RFC 6675 SACK 记分板
@@ -143,6 +153,11 @@ pub const TcpSession = struct {
     /// 当前 RTO 重传定时器 ID（0 = 未挂）用于单飞语义：重新调度前先取消旧定时器，
     /// 避免每个 ACK 都重复挂一个相同 pcb 的重传定时器（93 conn → timer heap 1400 的根因）。
     rtx_timer_id: u32 = 0,
+    /// TLP (RFC 8375) 尾探定时器 ID（0 = 未挂），与 rtx_timer_id 同单飞模式：
+    /// 重新调度前先取消旧 id。仅在 cfg.tcp.enable_tlp 时挂载（默认关）。
+    tlp_timer_id: u32 = 0,
+    /// 当前尾丢探测周期内已发送的 TLP 探测次数（收到推进 ACK 时清零）。
+    tlp_probes_sent: u8 = 0,
     /// 乱序链表头
     ooo_list: ?*buffer_mod.PacketBuf = null,
     /// 乱序数据总字节数
@@ -238,6 +253,10 @@ pub const TcpSession = struct {
             .newreno => {
                 self.newreno = newreno_mod.NewReno.init(mss);
             },
+            .bbr2 => {
+                self.bbr2 = bbr2_mod.Bbr2.init(mss, now_ns);
+            },
+            // .bbr2 的真实实例化在 M4 接入（cc/bbr2.zig）；现阶段回退到引擎级 fallback
             .noop, .custom => {},
         }
     }
@@ -247,6 +266,8 @@ pub const TcpSession = struct {
         return switch (self.cc_algo) {
             .bbr => self.bbr.interface(),
             .newreno => self.newreno.interface(),
+            .bbr2 => self.bbr2.interface(),
+            // .bbr2 在 M4 接入前回退到引擎级 fallback
             .noop, .custom => fallback,
         };
     }
@@ -257,6 +278,8 @@ pub const TcpSession = struct {
         self.rtx_list = null;
         self.rtx_tail = null;
         self.rtx_timer_id = 0;
+        self.tlp_timer_id = 0;
+        self.tlp_probes_sent = 0;
         self.scoreboard.reset();
         self.ooo_list = null;
         self.ooo_bytes = 0;
@@ -290,6 +313,10 @@ pub const TcpSession = struct {
         self.retrans_count = 0;
         self.keepalive_probe_count = 0;
         self.unacked_pkts = 0;
+        // RFC 5961 状态复位（snd_wnd/rcv_wnd 由握手重新播种，此处仅清高水位与限速计数）
+        self.snd_hiwat = 0;
+        self.challenge_win_start_ns = 0;
+        self.challenge_cnt = 0;
     }
 
     /// Check whether an equivalent pending accept is already queued without

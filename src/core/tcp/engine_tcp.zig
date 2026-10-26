@@ -1232,7 +1232,8 @@ fn processMatchedSession(
         }
         if (tcp.wscale) |ws| {
             self.sessions.getTcpCtrl(session).snd_wscale = ws;
-            self.sessions.getTcpCtrl(session).rcv_wscale = 7;
+            // P1-3: Use configured rcv_wscale instead of hardcoded 7
+            self.sessions.getTcpCtrl(session).rcv_wscale = self.cfg.tcp.rcv_wscale;
             self.sessions.getTcpCtrl(session).wscale_ok = true;
         }
         if (transition.notify_established) {

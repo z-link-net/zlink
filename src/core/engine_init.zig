@@ -8,6 +8,7 @@ const session_table_mod = @import("../session/table.zig");
 const deliver_mod = @import("../session/deliver.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const pool_mod = @import("../mem/pool.zig");
+const buffer_mod = @import("../mem/buffer.zig");
 const route_mod = @import("../l3/route.zig");
 const arp_mod = @import("../l2/arp.zig");
 const icmpv6_mod = @import("../l3/icmpv6.zig");
@@ -185,6 +186,9 @@ pub fn initWithFullInto(
     };
     out.mem = .{};
     out.pool = pool;
+    // P0-1: 注入 pending_queue 释放回调，ARP 条目驱逐/过期/删除时释放挂起的 PacketBuf
+    arp_cache.setPendingFreeFn(@ptrCast(&out.pool), arpPendingFreeThunk);
+    out.arp_cache = arp_cache;
     out.deadline = null;
     out.last_now_ns = 0;
     out.syn_cookie_key = syn_cookie_key;
@@ -227,4 +231,10 @@ pub fn initWithFullIntoFromShared(
     out.shared_flow_lookup_ctx = shared_flow_lookup_ctx;
     out.shared_session_lookup_fn = shared_session_lookup_fn;
     out.shared_session_lookup_ctx = shared_session_lookup_ctx;
+}
+
+/// P0-1: ARP pending_queue 释放回调 thunk，适配 Pool.free 签名
+fn arpPendingFreeThunk(ctx: *anyopaque, pkt: *buffer_mod.PacketBuf) void {
+    const pool: *pool_mod.Pool = @ptrCast(@alignCast(ctx));
+    pool.free(pkt);
 }

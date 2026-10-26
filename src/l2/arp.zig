@@ -34,6 +34,10 @@ pub const ARP_CACHE_SIZE = 1024;
 /// ARP cache timeout (nanoseconds, 30 seconds)
 pub const ARP_CACHE_TIMEOUT_NS = 30 * 1000 * 1000 * 1000;
 
+/// pending_queue 最大挂起包数，防止无界增长耗尽 packet pool
+/// Maximum pending packets per ARP entry to prevent unbounded growth
+pub const MAX_PENDING_PACKETS: u8 = 64;
+
 /// ARP 状态
 /// ARP state
 pub const ArpState = enum {
@@ -99,6 +103,10 @@ pub const ArpHdr = extern struct {
 
 /// ARP缓存
 /// ARP cache
+/// pending_queue 释放回调类型
+/// Callback type for freeing pending PacketBuf when an ARP entry is evicted/expired/removed
+pub const PendingFreeFn = *const fn (ctx: *anyopaque, pkt: *mem.PacketBuf) void;
+
 pub const ArpCache = struct {
     allocator: std.mem.Allocator,
     capacity: u32,
@@ -120,6 +128,11 @@ pub const ArpCache = struct {
     free_next: []?u32,
     /// 条目数量
     count: u32,
+    /// pending_queue 释放回调，由 Engine 注入（pool.free）。
+    /// 为 null 时（测试场景）pending 包直接丢弃不释放。
+    pending_free_fn: ?PendingFreeFn = null,
+    /// 传递给 pending_free_fn 的上下文指针（通常是 *Pool）
+    pending_free_ctx: ?*anyopaque = null,
 
     /// 初始化ARP缓存
     pub fn init(allocator: std.mem.Allocator, capacity: u32) core.Error!ArpCache {
@@ -159,7 +172,31 @@ pub const ArpCache = struct {
             .free_head = 0,
             .free_next = free_next,
             .count = 0,
+            .pending_free_fn = null,
+            .pending_free_ctx = null,
         };
+    }
+
+    /// 注入 pending_queue 释放回调（由 Engine 在初始化后调用）
+    pub fn setPendingFreeFn(self: *ArpCache, ctx: *anyopaque, free_fn: PendingFreeFn) void {
+        self.pending_free_ctx = ctx;
+        self.pending_free_fn = free_fn;
+    }
+
+    /// 释放指定 entry 的 pending_queue 链表上的所有 PacketBuf
+    fn freePendingQueue(self: *ArpCache, entry: *ArpEntry) void {
+        var curr = entry.pending_queue;
+        entry.pending_queue = null;
+        while (curr) |pkt| {
+            const next = pkt.next;
+            pkt.next = null;
+            if (self.pending_free_fn) |free_fn| {
+                if (self.pending_free_ctx) |ctx| {
+                    free_fn(ctx, pkt);
+                }
+            }
+            curr = next;
+        }
     }
 
     /// 释放 ARP 缓存占用的所有内存
@@ -308,6 +345,8 @@ pub const ArpCache = struct {
                 return entry.mac;
             }
             // 过期
+            // P0-1: 释放 pending_queue 上的所有 PacketBuf
+            self.freePendingQueue(entry);
             entry.valid = false;
             entry.state = .stale;
             self.removeNode(res.idx, res.prev, self.hash(ip));
@@ -350,7 +389,39 @@ pub const ArpCache = struct {
     pub fn queuePacket(self: *ArpCache, ip: core.Ipv4Addr, pkt: *mem.PacketBuf) void {
         if (self.get(ip)) |entry| {
             if (entry.state != .reachable) {
-                // 简单的单向链表挂起 (最多保留 N 个报文，这里简化为 LIFO)
+                // P0-2: 限制 pending_queue 长度，防止无界增长耗尽 packet pool
+                var count: u8 = 0;
+                var c = entry.pending_queue;
+                while (c) |p| : (c = p.next) {
+                    count +%= 1;
+                    if (count >= MAX_PENDING_PACKETS) break;
+                }
+                if (count >= MAX_PENDING_PACKETS) {
+                    // 队列已满，丢弃最旧的包（链表尾部）
+                    if (entry.pending_queue) |head| {
+                        // LIFO 链表：头部最新，尾部最旧。找到倒数第二个节点。
+                        var prev_node: ?*mem.PacketBuf = null;
+                        var curr_node = head;
+                        while (curr_node.next) |next_node| {
+                            prev_node = curr_node;
+                            curr_node = next_node;
+                        }
+                        // curr_node 是尾部，释放它
+                        if (prev_node) |pn| {
+                            pn.next = null;
+                        } else {
+                            // 只有一个节点
+                            entry.pending_queue = null;
+                        }
+                        curr_node.next = null;
+                        if (self.pending_free_fn) |free_fn| {
+                            if (self.pending_free_ctx) |ctx| {
+                                free_fn(ctx, curr_node);
+                            }
+                        }
+                    }
+                }
+                // 新包插入头部（LIFO）
                 pkt.next = entry.pending_queue;
                 entry.pending_queue = pkt;
             }
@@ -419,6 +490,8 @@ pub const ArpCache = struct {
     /// 参数 ip: 要删除的 IP 地址
     pub fn remove(self: *ArpCache, ip: core.Ipv4Addr) void {
         if (self.findSlot(ip)) |res| {
+            // P0-1: 释放 pending_queue 上的所有 PacketBuf
+            self.freePendingQueue(&self.entries[res.idx]);
             self.entries[res.idx].valid = false;
             self.removeNode(res.idx, res.prev, self.hash(ip));
             self.count -= 1;
@@ -442,6 +515,8 @@ pub const ArpCache = struct {
             return 0;
         };
         const entry = &self.entries[evict_idx];
+        // P0-1: 释放被驱逐条目的 pending_queue
+        self.freePendingQueue(entry);
         const h = self.hash(entry.ip);
 
         var curr = self.buckets[h];
@@ -490,6 +565,8 @@ pub const ArpCache = struct {
             const entry = &self.entries[i];
             if (entry.valid and now_ns > entry.expires_at_ns) {
                 const prev_lru = self.lru_prev[i];
+                // P0-1: 释放过期条目的 pending_queue
+                self.freePendingQueue(entry);
                 entry.valid = false;
                 const h = self.hash(entry.ip);
                 var curr = self.buckets[h];

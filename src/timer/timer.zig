@@ -349,7 +349,10 @@ pub const Timer = struct {
 
         if (now_tick > self.wheel.current_tick and now_tick - self.wheel.current_tick > 100000) {
             self.diag_fast_forward +%= 1;
-            std.log.warn("Timer wheel lagging excessively (current_tick={}, now_tick={}), fast-forwarding to prevent busy loop", .{ self.wheel.current_tick, now_tick });
+            // P2-3: 限制 warn 频率，避免系统负载高时日志风暴（每 256 次仅输出 1 次）
+            if (self.diag_fast_forward % 256 == 0) {
+                std.log.warn("Timer wheel lagging excessively (current_tick={}, now_tick={}), fast-forwarding to prevent busy loop (occurrence #{})", .{ self.wheel.current_tick, now_tick, self.diag_fast_forward });
+            }
             // P0-FIX 2026-08-02: 不能只跳 current_tick——会把上层 wheel 中
             // 未触发的 node 全部遗留（cascade 在跳过的 tick 中永远不会发生），
             // 导致 nextDeadline() 长期返回过期 deadline、engine 空转 advance。

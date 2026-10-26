@@ -53,7 +53,7 @@ pub const TcpFastPathResult = tcp_types_mod.TcpFastPathResult;
 /// events are emitted, so a full event queue must not reclaim the buffer.
 fn pushEventBestEffort(self: anytype, ev: event_mod.Event) void {
     session_api.pushEvent(self, ev) catch |err| {
-        std.log.warn("handleTcpRx: pushEvent failed after PacketBuf ownership settled, err={s}", .{@errorName(err)});
+        std.log.debug("handleTcpRx: pushEvent failed after PacketBuf ownership settled, err={s}", .{@errorName(err)});
     };
 }
 
@@ -705,6 +705,8 @@ const SLOW_TCP_RX_THRESHOLD_NS: u64 = 1_000_000; // 1ms
 threadlocal var slow_tcp_rx_suppressed: u32 = 0;
 
 fn slowTcpRxLog(shard_idx: u16, conn_id: u64, tcp_state: u8, packet_len: u16, tcp_flags: u8, reason: []const u8, elapsed_ns: u64) void {
+    // P1-4: ReleaseFast 下跳过 SLOW 日志的 syscall 开销
+    if (builtin.mode != .Debug) return;
     // Bypass suppression for long-tail events (>= 10ms) to capture anomalies
     if (elapsed_ns < 10_000_000) {
         slow_tcp_rx_suppressed +%= 1;
@@ -1952,7 +1954,7 @@ pub fn handleTcpRx(
                             // DoS 防护：连接建立成功，递减半开连接计数
                             self.dos_protector.decrementHalfOpen();
                         } else {
-                            std.log.warn("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
+                            std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
                         }
                         accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
                         tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
@@ -2080,7 +2082,7 @@ pub fn handleTcpRx(
                             // DoS 防护：连接建立成功，递减半开连接计数
                             self.dos_protector.decrementHalfOpen();
                         } else {
-                            std.log.warn("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
+                            std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
                         }
                         accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
                         tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
@@ -2114,7 +2116,7 @@ pub fn handleTcpRx(
             // [REFACTOR] Converge listener flow: if port has a listener but no accepted connection
             // has been taken via accept(), we drop the packet instead of pushing a "naked payload" event.
             if (debug_mode and probeEnabled()) {
-                std.log.warn("ZLINK listener packet dropped before conn match tcp_state? flags=0x{x} has_ack={} payload_len={} listener_port={}", .{
+                std.log.debug("ZLINK listener packet dropped before conn match tcp_state? flags=0x{x} has_ack={} payload_len={} listener_port={}", .{
                     tcp.flags,
                     has_ack,
                     tcp.payload_len,

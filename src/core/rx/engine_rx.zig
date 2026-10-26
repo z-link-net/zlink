@@ -352,7 +352,7 @@ pub fn ingestBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, now_ns:
             var processed_count: usize = 0;
             engine_rx_batch.processFrameBatch(self, valid_frames[0..valid_count], &processed_count) catch |err| {
                 cleanupUnprocessedBatch(self, valid_frames[0..valid_count], processed_count);
-                std.log.warn("ingestBatch: processFrameBatch failed (batch full), err={s}, processed={d}, dropping suffix={d} frames", .{ @errorName(err), processed_count, valid_count - @min(processed_count, valid_count) });
+                std.log.debug("ingestBatch: processFrameBatch failed (batch full), err={s}, processed={d}, dropping suffix={d} frames", .{ @errorName(err), processed_count, valid_count - @min(processed_count, valid_count) });
                 self.stats.dropped_frames += 1;
                 self.stats.rx_dropped_batch_fail += 1;
             };
@@ -364,7 +364,7 @@ pub fn ingestBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, now_ns:
         var processed_count: usize = 0;
         engine_rx_batch.processFrameBatch(self, valid_frames[0..valid_count], &processed_count) catch |err| {
             cleanupUnprocessedBatch(self, valid_frames[0..valid_count], processed_count);
-            std.log.warn("ingestBatch: processFrameBatch failed (tail), err={s}, processed={d}, dropping suffix={d} frames", .{ @errorName(err), processed_count, valid_count - @min(processed_count, valid_count) });
+            std.log.debug("ingestBatch: processFrameBatch failed (tail), err={s}, processed={d}, dropping suffix={d} frames", .{ @errorName(err), processed_count, valid_count - @min(processed_count, valid_count) });
             self.stats.dropped_frames += 1;
             self.stats.rx_dropped_batch_fail += 1;
         };

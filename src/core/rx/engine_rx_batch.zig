@@ -434,7 +434,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                     if (self.cfg.zero_copy) {
                         self.pool.ref(pkt);
                         deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), pkt) catch |err| {
-                            std.log.warn("processFrameBatch: enqueuePacketToConn (udp zc) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
+                            std.log.debug("processFrameBatch: enqueuePacketToConn (udp zc) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                             self.stats.dropped_frames += 1;
                             self.stats.rx_dropped_udp_deliver += 1;
                             self.pool.free(pkt);
@@ -445,7 +445,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         self.pool.free(pkt);
                     } else {
                         const stable_pkt = clonePayloadToStableBuffer(self.getPool(), pkt) catch |err| {
-                            std.log.warn("processFrameBatch: clonePayloadToStableBuffer (udp) failed, err={s}", .{@errorName(err)});
+                            std.log.debug("processFrameBatch: clonePayloadToStableBuffer (udp) failed, err={s}", .{@errorName(err)});
                             self.stats.dropped_frames += 1;
                             self.stats.rx_dropped_udp_deliver += 1;
                             self.pool.free(pkt);
@@ -453,7 +453,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                             continue;
                         };
                         deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, s.connHandle(), stable_pkt) catch |err| {
-                            std.log.warn("processFrameBatch: enqueuePacketToConn (udp copy) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
+                            std.log.debug("processFrameBatch: enqueuePacketToConn (udp copy) failed, err={s}, conn_slot={d}", .{ @errorName(err), s.connHandle().slot });
                             self.stats.dropped_frames += 1;
                             self.stats.rx_dropped_udp_deliver += 1;
                             self.pool.free(stable_pkt);
@@ -472,7 +472,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         .l4_proto = .udp,
                         .readable_bytes = udp_payload_len,
                     }) catch |err| {
-                        std.log.warn("processFrameBatch: pushEvent recv_ready failed, err={s}", .{@errorName(err)});
+                        std.log.debug("processFrameBatch: pushEvent recv_ready failed, err={s}", .{@errorName(err)});
                     };
                 } else {
                     std.log.debug("[RX_BATCH_UDP] engine=0x{x} shard={} MISS dst_port={} ip_len={} udp_sessions={d} listeners={d}", .{ @intFromPtr(self), self.shard_idx, metas[j].meta.dst_port, ip_total_len, engine_stats.countActiveUdpSessions(&self.sessions), engine_stats.countActiveListeners(&self.sessions) });
@@ -481,7 +481,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
             } else {
                 const m = &metas[j];
                 tcp_impl.handleTcpRx(self, .ipv4, m.src_ip, m.dst_ip, m.peer_mac, pkt, m.meta, tcp_ptrs[j], null, null) catch |err| {
-                    std.log.warn("processFrameBatch: handleTcpRx (batch tcp) failed, err={s}, dst_port={d}, index={d}", .{ @errorName(err), m.meta.dst_port, j });
+                    std.log.debug("processFrameBatch: handleTcpRx (batch tcp) failed, err={s}, dst_port={d}, index={d}", .{ @errorName(err), m.meta.dst_port, j });
                     return err;
                 };
             }
@@ -548,7 +548,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                             fallback_header[0..fallback_header_len],
                         });
                     } else {
-                        std.log.warn("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
+                        std.log.debug("processFrameBatch: processFrame fallback failed, err={s}", .{@errorName(err)});
                     }
                     self.stats.dropped_frames += 1;
                     self.stats.rx_dropped_frame_fail += 1;

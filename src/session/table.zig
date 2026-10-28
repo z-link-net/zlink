@@ -933,15 +933,27 @@ pub const SessionTable = struct {
         session.key.remote_port = pending.remote_port;
         const tcp_ctrl = self.getTcpCtrl(session);
         tcp_ctrl.is_accepted = true;
-        if (pending.conn_id.slot == 0 or tcp_ctrl.rcv_nxt == 0) {
+        if (pending.conn_id.slot == 0 or session.rcv_nxt == 0) {
+            session.rcv_nxt = pending.rcv_nxt;
+            session.fast_path_expected = pending.rcv_nxt;
+            session.last_ack = pending.rcv_nxt;
             tcp_ctrl.rcv_nxt = pending.rcv_nxt;
         }
-        if (pending.conn_id.slot == 0 or tcp_ctrl.snd_nxt == 0) {
+        if (pending.conn_id.slot == 0 or session.snd_nxt == 0) {
+            session.snd_nxt = pending.snd_nxt;
+            session.snd_una = pending.snd_nxt;
             tcp_ctrl.snd_nxt = pending.snd_nxt;
             tcp_ctrl.snd_una = pending.snd_nxt;
         }
         tcp_ctrl.dst_mac = pending.peer_mac;
         tcp_ctrl.ecn_enabled = tcp_ctrl.ecn_enabled or pending.ecn_enabled;
+        session.ecn_enabled = tcp_ctrl.ecn_enabled;
+        session.rcv_wnd = tcp_ctrl.rcv_wnd;
+        session.snd_wnd = tcp_ctrl.snd_wnd;
+        session.snd_hiwat = tcp_ctrl.snd_hiwat;
+        session.snd_wscale = tcp_ctrl.snd_wscale;
+        session.rcv_wscale = tcp_ctrl.rcv_wscale;
+        session.wscale_ok = tcp_ctrl.wscale_ok;
         if (session.addr_family == .ipv4) {
             session.key.remote_ip = pending.remote_ip;
             self.bindPendingTcpConnTuple(session, pending.local_ip, pending.remote_ip, pending.remote_port);

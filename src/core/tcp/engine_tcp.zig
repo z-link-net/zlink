@@ -105,6 +105,20 @@ pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tc
     if (tcp_ctrl.rtx_list == null) mask |= FP_BIT_NO_RTX;
     session.fast_path_mask = mask;
     session.fast_path_expected = tcp_ctrl.rcv_nxt;
+    session.rcv_nxt = tcp_ctrl.rcv_nxt;
+    session.snd_una = tcp_ctrl.snd_una;
+    session.snd_nxt = tcp_ctrl.snd_nxt;
+    session.snd_wnd = tcp_ctrl.snd_wnd;
+    session.snd_hiwat = tcp_ctrl.snd_hiwat;
+    session.rcv_wnd = tcp_ctrl.rcv_wnd;
+    session.last_ack = tcp_ctrl.last_ack;
+    session.dup_ack_cnt = tcp_ctrl.dup_ack_cnt;
+    session.snd_wscale = tcp_ctrl.snd_wscale;
+    session.rcv_wscale = tcp_ctrl.rcv_wscale;
+    session.wscale_ok = tcp_ctrl.wscale_ok;
+    session.ecn_enabled = tcp_ctrl.ecn_enabled;
+    session.ecn_echo = tcp_ctrl.ecn_echo;
+    session.has_ooo = (tcp_ctrl.ooo_bytes > 0 or tcp_ctrl.ooo_list != null);
 }
 
 inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) void {
@@ -341,6 +355,13 @@ pub fn processTcpAck(
         if (!dup_handled) conn_cc.on_ack(conn_cc.ctx, 0, 0, now_ns);
     }
 
+    session.snd_una = tcp_ctrl.snd_una;
+    session.snd_nxt = tcp_ctrl.snd_nxt;
+    session.snd_wnd = tcp_ctrl.snd_wnd;
+    session.snd_hiwat = tcp_ctrl.snd_hiwat;
+    session.last_ack = tcp_ctrl.last_ack;
+    session.dup_ack_cnt = tcp_ctrl.dup_ack_cnt;
+
     return rtt_ns;
 }
 
@@ -355,7 +376,12 @@ pub fn insertAndDeliverOoo(
     max_ooo_bytes: u32,
     mode: @import("../config.zig").OooMode,
 ) u32 {
-    return tcp_ooo.processRxData(session_table.getTcpCtrl(session), buf, tcp.seq_num, queue, pool, max_ooo_bytes, mode);
+    const tcp_ctrl = session_table.getTcpCtrl(session);
+    const delivered = tcp_ooo.processRxData(tcp_ctrl, buf, tcp.seq_num, queue, pool, max_ooo_bytes, mode);
+    session.rcv_nxt = tcp_ctrl.rcv_nxt;
+    session.fast_path_expected = tcp_ctrl.rcv_nxt;
+    session.has_ooo = (tcp_ctrl.ooo_bytes > 0 or tcp_ctrl.ooo_list != null);
+    return delivered;
 }
 
 /// 构造 TCP 控制包
@@ -553,15 +579,15 @@ pub fn enqueueTemplatedAck(
             const tcp_off = 14 + 20;
             std.mem.writeInt(u32, frame[tcp_off + 4 ..][0..4], seq_num, .big);
             std.mem.writeInt(u32, frame[tcp_off + 8 ..][0..4], ack_num, .big);
-            const ack_flags: u8 = if (tcp_ctrl.ecn_enabled and tcp_ctrl.ecn_echo)
+            const ack_flags: u8 = if (session.ecn_enabled and session.ecn_echo)
                 (tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
             else
                 tcp_mod.TCP_FLAG_ACK;
             frame[tcp_off + 13] = ack_flags;
-            const win: u32 = if (tcp_ctrl.wscale_ok)
-                tcp_ctrl.rcv_wnd >> @as(u5, @intCast(@min(tcp_ctrl.rcv_wscale, 14)))
+            const win: u32 = if (session.wscale_ok)
+                session.rcv_wnd >> @as(u5, @intCast(@min(session.rcv_wscale, 14)))
             else
-                tcp_ctrl.rcv_wnd;
+                session.rcv_wnd;
             std.mem.writeInt(u16, frame[tcp_off + 14 ..][0..2], @intCast(@min(win, 65535)), .big);
 
             if (!self.cfg.offload.tx_tcp_checksum) {
@@ -931,9 +957,9 @@ const SessionRxOutcome = struct {
     event_type: ?EventType = null,
 };
 
-inline fn shouldFlushAckNow(self: anytype, tcp_ctrl: *const session_table_mod.TcpSession, force_immediate: bool) bool {
+inline fn shouldFlushAckNow(self: anytype, session: *const session_table_mod.Session, force_immediate: bool) bool {
     if (force_immediate) return true;
-    if (tcp_ctrl.unacked_pkts >= 2 or tcp_ctrl.rcv_wnd == 0) return true;
+    if (session.unacked_pkts >= 2 or session.rcv_wnd == 0) return true;
     // P0-PERF: 自适应延时 ACK（Adaptive Delayed ACK）
     // 当 TX 环为空（轻载/单请求低排队）时，立即发送纯 ACK 消除客户端开窗延迟；
     // 当 TX 环有滞留（重载/高并发排队）时，抑制独立纯 ACK 实行捎带确认，削减 50% 小包流量！
@@ -941,15 +967,19 @@ inline fn shouldFlushAckNow(self: anytype, tcp_ctrl: *const session_table_mod.Tc
 }
 
 inline fn noteDeliveredDataAck(self: anytype, session: *session_table_mod.Session, l3_proto: EventL3Proto, force_immediate: bool) void {
-    const tcp_ctrl = self.sessions.getTcpCtrl(session);
-    tcp_ctrl.unacked_pkts += 1;
-    if (shouldFlushAckNow(self, tcp_ctrl, force_immediate)) {
-        if (tcp_ctrl.sack_permitted and (tcp_ctrl.ooo_list != null or tcp_ctrl.ooo_bytes > 0)) {
-            enqueueSackAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
+    session.unacked_pkts +%= 1;
+    if (shouldFlushAckNow(self, session, force_immediate)) {
+        if (session.has_ooo) {
+            const tcp_ctrl = self.sessions.getTcpCtrl(session);
+            if (tcp_ctrl.sack_permitted and (tcp_ctrl.ooo_list != null or tcp_ctrl.ooo_bytes > 0)) {
+                enqueueSackAck(self, session, l3_proto, session.snd_nxt, session.rcv_nxt);
+            } else {
+                enqueueTemplatedAck(self, session, l3_proto, session.snd_nxt, session.rcv_nxt);
+            }
         } else {
-            enqueueTemplatedAck(self, session, l3_proto, tcp_ctrl.snd_nxt, tcp_ctrl.rcv_nxt);
+            enqueueTemplatedAck(self, session, l3_proto, session.snd_nxt, session.rcv_nxt);
         }
-        tcp_ctrl.unacked_pkts = 0;
+        session.unacked_pkts = 0;
     }
 }
 
@@ -979,27 +1009,28 @@ fn challengeAllowed(ctrl: *session_table_mod.TcpSession, rate_per_s: u32, now_ns
     return true;
 }
 
-inline fn updateScaledSendWindow(tcp_ctrl: *session_table_mod.TcpSession, tcp: tcp_mod.TcpView, rfc5961_enabled: bool) void {
-    const scaled_window = if (tcp_ctrl.wscale_ok)
-        @as(u32, tcp.window) << @as(u5, @intCast(tcp_ctrl.snd_wscale))
+inline fn updateScaledSendWindow(target: anytype, tcp: tcp_mod.TcpView, rfc5961_enabled: bool) void {
+    const scaled_window = if (target.wscale_ok)
+        @as(u32, tcp.window) << @as(u5, @intCast(target.snd_wscale))
     else
         @as(u32, tcp.window);
     if (!rfc5961_enabled) {
-        tcp_ctrl.snd_wnd = scaled_window;
+        target.snd_wnd = scaled_window;
         return;
     }
     // 快速路径同样遵循 §4 启发式，否则纯窗口更新 ACK（ack==snd_una）会绕过 processTcpAck 而把窗口恶意缩小。
-    if (rfc5961MayUpdateWindow(tcp.seq_num, tcp.ack_num, tcp_ctrl.snd_una, tcp_ctrl.snd_wnd, scaled_window)) {
-        tcp_ctrl.snd_wnd = scaled_window;
+    if (rfc5961MayUpdateWindow(tcp.seq_num, tcp.ack_num, target.snd_una, target.snd_wnd, scaled_window)) {
+        target.snd_wnd = scaled_window;
     }
-    const eff_right = tcp_ctrl.snd_una +% tcp_ctrl.snd_wnd;
-    if (tcp_mod.seqGt(eff_right, tcp_ctrl.snd_hiwat)) tcp_ctrl.snd_hiwat = eff_right;
+    const eff_right = target.snd_una +% target.snd_wnd;
+    if (tcp_mod.seqGt(eff_right, target.snd_hiwat)) target.snd_hiwat = eff_right;
 }
 
 /// ACK-only hot path: single mask check replaces 10+ serial conditions.
 /// Accepts FP_MASK_STABLE (no-SACK) and FP_MASK_STABLE_SACK (SACK-negotiated) so
 /// that modern TCP stacks that always negotiate SACK are not permanently locked out.
 inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    _ = self;
     if (!has_ack or has_payload) return false;
     // Accept both STABLE and STABLE_SACK masks (established + no-TS + no-RTX).
     if (!isFpMaskStableNoTs(session.fast_path_mask)) return false;
@@ -1008,10 +1039,8 @@ inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_tab
     // NOTE: tcp.sack_permitted is set ONLY on SYN/SYN-ACK options; DATA packets never
     // carry it, so checking it here would be a no-op in practice — but be safe.
     if (tcp.tsval != null or tcp.sack_blocks_len != 0) return false;
-    const ctrl = self.sessions.getTcpCtrlConst(session);
-    // 兼容 keep-alive 请求/响应：客户端纯 ACK 可能是对上一响应的确认（ack > snd_una）。
-    // 只要 ACK 在 [snd_una, snd_nxt] 窗口内即走快路径，避免每个响应 ACK 都落慢路径。
-    return tcp_mod.seqLe(ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, ctrl.snd_nxt);
+    // P1-2: 直接读取热字段 session.snd_una / snd_nxt，完全消除冷区 cache miss
+    return tcp_mod.seqLe(session.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, session.snd_nxt);
 }
 
 /// Data hot path: header-prediction seq gate (hot field) + in-order/window validation.
@@ -1024,6 +1053,7 @@ inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_tab
 /// In-order DATA packets never carry SACK-Permitted (Kind=4) options; those appear
 /// only in SYN/SYN-ACK. Checking tcp.sack_permitted here was a semantic error.
 inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
+    _ = self;
     if (!has_ack or !has_payload) return false;
     // Accept both STABLE and STABLE_SACK masks.
     if (!isFpMaskStableNoTs(session.fast_path_mask)) return false;
@@ -1033,14 +1063,14 @@ inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_ta
     // notification from the remote); reject to walk the SACK scoreboard on slow path.
     if (tcp.tsval != null or tcp.sack_blocks_len != 0) return false;
     // Header prediction: reject out-of-order / retransmitted segments with the HOT
-    // mirrored expected seq only. Only when it matches do we validate the cold state.
+    // mirrored expected seq only.
     if (tcp.seq_num != session.fast_path_expected) return false;
-    const tcp_ctrl = self.sessions.getTcpCtrlConst(session);
-    if (tcp_ctrl.ooo_bytes != 0) return false;
+    // P1-2: 直接读取热字段 session.has_ooo / rcv_nxt / snd_una / snd_nxt，热路径完全不碰冷结构！
+    if (session.has_ooo) return false;
     // payload 必须严格按序；ACK 允许在 [snd_una, snd_nxt] 窗口内（keep-alive 下
     // 请求通常携带对前一响应的确认），避免整个 HTTP 周期都走慢路径。
-    return tcp_ctrl.rcv_nxt == session.fast_path_expected and
-        tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);
+    return session.rcv_nxt == session.fast_path_expected and
+        tcp_mod.seqLe(session.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, session.snd_nxt);
 }
 
 /// Timestamp DATA hot path: timestamps are common on real TCP clients, but
@@ -1104,13 +1134,15 @@ fn processMatchedSession(
     else
         .not_ect;
 
-    const matched_ctrl = self.sessions.getTcpCtrl(session);
-    if (matched_ctrl.ecn_enabled) {
+    if (session.ecn_enabled) {
+        const matched_ctrl = self.sessions.getTcpCtrl(session);
         if (pkt_ecn == .ce) {
             matched_ctrl.ecn_echo = true;
+            session.ecn_echo = true;
         }
         if ((tcp.flags & tcp_mod.TCP_FLAG_CWR) != 0) {
             matched_ctrl.ecn_echo = false;
+            session.ecn_echo = false;
         }
     }
 
@@ -1166,10 +1198,10 @@ fn processMatchedSession(
     }
 
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
-        updateScaledSendWindow(self.sessions.getTcpCtrl(session), tcp, self.cfg.tcp.enable_rfc5961);
+        updateScaledSendWindow(session, tcp, self.cfg.tcp.enable_rfc5961);
         // keep-alive 下纯 ACK 通常确认上一响应：必须推进 snd_una、释放 rtx 并
         // 收缩 RTO 定时器，否则 rtx_list 永不清理、重复 ACK 慢路径计数堆积。
-        if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una or (matched_ctrl.ecn_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0)) {
+        if (tcp.ack_num != session.snd_una or (session.ecn_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0)) {
             _ = processTcpAck(
                 &self.sessions,
                 session,
@@ -1195,8 +1227,7 @@ fn processMatchedSession(
 
     const is_data_hot = isDataOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack);
     if (is_data_hot) {
-        const tcp_ctrl = self.sessions.getTcpCtrl(session);
-        updateScaledSendWindow(tcp_ctrl, tcp, self.cfg.tcp.enable_rfc5961);
+        updateScaledSendWindow(session, tcp, self.cfg.tcp.enable_rfc5961);
 
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
@@ -1205,6 +1236,7 @@ fn processMatchedSession(
         self.stats.stage_rx_tcp_payload += 1;
         if (self.cfg.zero_copy) {
             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, buf) catch {
+                session.rcv_wnd = 0;
                 self.sessions.getTcpCtrl(session).rcv_wnd = 0;
                 self.stats.dropped_frames += 1;
                 self.stats.stage_deliver_drop_queue += 1;
@@ -1213,12 +1245,13 @@ fn processMatchedSession(
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
                 return outcome;
             };
-            self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
-            session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
+            session.rcv_nxt += tcp.payload_len;
+            session.fast_path_expected = session.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = false;
         } else {
             const stable_buf = clonePayloadToStableBuffer(self.getPool(), buf) catch {
+                session.rcv_wnd = 0;
                 self.sessions.getTcpCtrl(session).rcv_wnd = 0;
                 self.stats.dropped_frames += 1;
                 self.stats.stage_deliver_drop_clone += 1;
@@ -1229,6 +1262,7 @@ fn processMatchedSession(
             };
             deliver_mod.enqueuePacketToConn(self.rx.conn_rx_queues, conn, stable_buf) catch {
                 self.pool.free(stable_buf);
+                session.rcv_wnd = 0;
                 self.sessions.getTcpCtrl(session).rcv_wnd = 0;
                 self.stats.dropped_frames += 1;
                 self.stats.stage_deliver_drop_queue += 1;
@@ -1237,8 +1271,8 @@ fn processMatchedSession(
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
                 return outcome;
             };
-            self.sessions.getTcpCtrl(session).rcv_nxt += tcp.payload_len;
-            session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
+            session.rcv_nxt += tcp.payload_len;
+            session.fast_path_expected = session.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
         }
@@ -1264,12 +1298,13 @@ fn processMatchedSession(
 
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
-            self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleWindowBytes(self.cfg.tcp.max_rx_window_bytes, self.cfg.tables.max_rx_frames_per_conn, queue_len);
+            const scaled_wnd = self.flow_ctrl.scaleWindowBytes(self.cfg.tcp.max_rx_window_bytes, self.cfg.tables.max_rx_frames_per_conn, queue_len);
+            session.rcv_wnd = scaled_wnd;
             noteDeliveredDataAck(self, session, l3_proto, !self.cfg.tcp.enable_delayed_ack);
         }
         // keep-alive 请求携带对上一响应的确认：推进 snd_una、释放 rtx 并收缩 RTO。
         // 若不处理，rtx_list 永远非空导致 timer/重传状态不健康。
-        if (tcp.ack_num != self.sessions.getTcpCtrlConst(session).snd_una) {
+        if (tcp.ack_num != session.snd_una) {
             _ = processTcpAck(
                 &self.sessions,
                 session,

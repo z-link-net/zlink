@@ -644,6 +644,8 @@ pub fn sendBuf(self: anytype, conn: ConnHandle, data_buf: *buffer_mod.PacketBuf)
         tcp_rtx.enqueueRtx(ctrl, hdr_buf, ctrl.snd_nxt, self.getPool(), self.last_now_ns);
         ctrl.snd_nxt +%= payload_len;
         ctrl.unacked_pkts = 0;
+        session.snd_nxt = ctrl.snd_nxt;
+        session.unacked_pkts = 0;
 
         if (is_first) {
             const rto = if (ctrl.rto > 0) ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
@@ -907,6 +909,8 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
         tcp_rtx.enqueueRtx(tcp_ctrl, mirror, meta.tcp_seq_num, self.getPool(), self.last_now_ns);
         tcp_ctrl.snd_nxt +%= payload_len;
         tcp_ctrl.unacked_pkts = 0;
+        session.snd_nxt = tcp_ctrl.snd_nxt;
+        session.unacked_pkts = 0;
         if (is_first) {
             const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
             if (tcp_ctrl.rtx_timer_id != 0) self.timer.cancel(tcp_ctrl.rtx_timer_id);
@@ -1104,6 +1108,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
         // FIN consumes one sequence number; advance snd_nxt so the client's
         // ACK (ack_num == our_old_snd_nxt + 1) is accepted without RST.
         self.sessions.getTcpCtrl(session).snd_nxt +%= 1;
+        session.snd_nxt = self.sessions.getTcpCtrl(session).snd_nxt;
 
         const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
         _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {

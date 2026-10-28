@@ -53,6 +53,38 @@ pub const TcpSessionEntry = struct {
     /// 会话是否在使用中
     in_use: bool = false,
 
+    // TCP 控制块热字段（P1-2: 每次数据包处理直接访问，消除冷结构 cache miss）
+    /// 未确认的最小序列号（最老的未确认字节）
+    snd_una: u32 = 0,
+    /// 下一个要发送的序列号
+    snd_nxt: u32 = 0,
+    /// 发送窗口大小
+    snd_wnd: u32 = 0,
+    /// RFC 5961 §4：发送窗口右边界高水位
+    snd_hiwat: u32 = 0,
+    /// 期望接收的下一个序列号
+    rcv_nxt: u32 = 0,
+    /// 接收窗口大小
+    rcv_wnd: u32 = 0,
+    /// 最后确认的序列号
+    last_ack: u32 = 0,
+    /// Duplicate ACK 计数
+    dup_ack_cnt: u8 = 0,
+    /// 发送窗口缩放因子
+    snd_wscale: u8 = 0,
+    /// 接收窗口缩放因子
+    rcv_wscale: u8 = 0,
+    /// 是否启用窗口缩放
+    wscale_ok: bool = false,
+    /// 未确认报文计数（延时 ACK 判定）
+    unacked_pkts: u8 = 0,
+    /// 是否存在乱序数据（快速路径检查避免读取冷结构 ooo_bytes）
+    has_ooo: bool = false,
+    /// RFC 3168 ECN 支持协商状态
+    ecn_enabled: bool = false,
+    /// 接收端收到 CE 标记后需要向发送方回显 ECE 标志
+    ecn_echo: bool = false,
+
     /// 生成连接句柄
     pub fn connHandle(self: *const TcpSessionEntry) types.ConnHandle {
         return .{ .slot = self.slot_index, .generation = self.conn_generation };

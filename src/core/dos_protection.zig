@@ -59,12 +59,12 @@ pub const DosProtectionConfig = struct {
 pub const RateCounter = struct {
     /// 当前时间窗口内的计数
     count: u32 = 0,
-    /// 当前时间窗口的起始时间（纳秒）
-    window_start_ns: u64 = 0,
+    /// 当前时间窗口的起始时间（纳秒），null 表示未初始化
+    window_start_ns: ?u64 = null,
 
     /// 检查并更新速率
     pub fn checkAndUpdate(self: *RateCounter, now_ns: u64, limit: u32, window_ns: u64) bool {
-        if (self.window_start_ns == 0 or now_ns -| self.window_start_ns >= window_ns) {
+        if (self.window_start_ns == null or now_ns -| self.window_start_ns.? >= window_ns) {
             self.count = 0;
             self.window_start_ns = now_ns;
         }
@@ -80,7 +80,7 @@ pub const RateCounter = struct {
     /// 重置计数器
     pub fn reset(self: *RateCounter) void {
         self.count = 0;
-        self.window_start_ns = 0;
+        self.window_start_ns = null;
     }
 };
 

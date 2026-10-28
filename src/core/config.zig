@@ -175,6 +175,10 @@ pub const TcpConfig = struct {
     max_retrans: u8 = 5,
     /// TCP 控制报文默认窗口
     default_ctrl_window: u16 = 65535,
+    /// TCP 最大接收窗口上限（字节），默认 1MB (1048576)。
+    /// 与 tables.max_rx_frames_per_conn 解耦：
+    /// 后者控制每连接物理 ConnRxQueue 的项数（节省内存），前者控制通告给对端的接收窗口大小。
+    max_rx_window_bytes: u32 = 1048576,
     /// 是否启用 RX fast path
     rx_fastpath_enabled: bool = true,
     /// TCP 乱序重组模式选择
@@ -270,6 +274,7 @@ pub fn validate(cfg: *const Config) types.Error!void {
     if (cfg.tcp.tx_inline_payload_cap == 0) return types.Error.Invalid;
     if (cfg.tcp.tx_inline_payload_cap > 9000) return types.Error.Invalid;
     if (cfg.tcp.default_ctrl_window == 0) return types.Error.Invalid;
+    if (cfg.tcp.max_rx_window_bytes == 0) return types.Error.Invalid;
     if (cfg.tcp.icmp_rate_window_frames == 0) return types.Error.Invalid;
     if (cfg.tcp.icmp_rate_budget_frames > cfg.tcp.icmp_rate_window_frames) return types.Error.Invalid;
 

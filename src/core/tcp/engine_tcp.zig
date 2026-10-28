@@ -558,7 +558,11 @@ pub fn enqueueTemplatedAck(
             else
                 tcp_mod.TCP_FLAG_ACK;
             frame[tcp_off + 13] = ack_flags;
-            std.mem.writeInt(u16, frame[tcp_off + 14 ..][0..2], @intCast(@min(tcp_ctrl.rcv_wnd, 65535)), .big);
+            const win: u32 = if (tcp_ctrl.wscale_ok)
+                tcp_ctrl.rcv_wnd >> @as(u5, @intCast(@min(tcp_ctrl.rcv_wscale, 14)))
+            else
+                tcp_ctrl.rcv_wnd;
+            std.mem.writeInt(u16, frame[tcp_off + 14 ..][0..2], @intCast(@min(win, 65535)), .big);
 
             if (!self.cfg.offload.tx_tcp_checksum) {
                 std.mem.writeInt(u16, frame[tcp_off + 16 ..][0..2], 0, .big);
@@ -1260,7 +1264,7 @@ fn processMatchedSession(
 
         {
             const queue_len = deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn);
-            self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, queue_len) * 2048;
+            self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleWindowBytes(self.cfg.tcp.max_rx_window_bytes, self.cfg.tables.max_rx_frames_per_conn, queue_len);
             noteDeliveredDataAck(self, session, l3_proto, !self.cfg.tcp.enable_delayed_ack);
         }
         // keep-alive 请求携带对上一响应的确认：推进 snd_una、释放 rtx 并收缩 RTO。
@@ -1363,7 +1367,7 @@ fn processMatchedSession(
         }
 
         self.stats.stage_deliver_ok += 1;
-        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
+        tcp_ctrl.rcv_wnd = self.flow_ctrl.scaleWindowBytes(self.cfg.tcp.max_rx_window_bytes, self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn));
         noteDeliveredDataAck(self, session, l3_proto, !self.cfg.tcp.enable_delayed_ack);
         if (tcp.ack_num != tcp_ctrl.snd_una) {
             _ = processTcpAck(
@@ -1437,6 +1441,7 @@ fn processMatchedSession(
         if (transition.notify_established) {
             self.sessions.promotePendingTcpConnTuple(session);
             self.sessions.getTcpCtrl(session).initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+            self.sessions.getTcpCtrl(session).rcv_wnd = self.cfg.tcp.max_rx_window_bytes;
         }
         if (!has_payload and transition.notify_established) outcome.event_type = .connected;
         // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
@@ -1513,7 +1518,7 @@ fn processMatchedSession(
             self.cfg.tcp.ooo_mode,
         );
         outcome.free_buf = !self.cfg.zero_copy;
-        self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleCtrl(self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn)) * 2048;
+        self.sessions.getTcpCtrl(session).rcv_wnd = self.flow_ctrl.scaleWindowBytes(self.cfg.tcp.max_rx_window_bytes, self.cfg.tables.max_rx_frames_per_conn, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn));
         session.fast_path_expected = self.sessions.getTcpCtrl(session).rcv_nxt;
         if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) == 0) {
             noteDeliveredDataAck(self, session, l3_proto, true);

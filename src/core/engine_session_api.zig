@@ -331,7 +331,14 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                                 .seq_num = self.sessions.getTcpCtrl(session).snd_una -% 1,
                                 .ack_num = self.sessions.getTcpCtrl(session).rcv_nxt,
                                 .data_offset_flags = tcp_mod.buildOffsetFlags(5, tcp_mod.TCP_FLAG_ACK),
-                                .window = @intCast(@min(self.sessions.getTcpCtrl(session).rcv_wnd, 65535)),
+                                .window = blk: {
+                                    const ctrl = self.sessions.getTcpCtrl(session);
+                                    const win: u32 = if (ctrl.wscale_ok)
+                                        ctrl.rcv_wnd >> @as(u5, @intCast(@min(ctrl.rcv_wscale, 14)))
+                                    else
+                                        ctrl.rcv_wnd;
+                                    break :blk @intCast(@min(win, 65535));
+                                },
                                 .checksum = 0,
                                 .urgent_ptr = 0,
                             });

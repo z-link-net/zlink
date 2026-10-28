@@ -108,10 +108,7 @@ run_stage "unit_tests" zig build test --summary all
 
 # 2b. ReleaseSafe 单元回归：保留边界/溢出检查，同时对齐生产优化级别
 step "2b. ReleaseSafe 单元回归"
-# 已知既有缺陷：ReleaseSafe 全量下 "session table unified IPv6 lookup miss
-# counters" 稳定失败（230/231），隔离运行通过，未含本轮改动的原始代码同样复现。
-# 根因待独立调试；修复后应改回 run_stage 使其重新阻塞门禁。
-run_stage_soft "unit_tests_release_safe" zig build test -Doptimize=ReleaseSafe --summary all
+run_stage "unit_tests_release_safe" zig build test -Doptimize=ReleaseSafe --summary all
 
 # 3. 协议端到端集成测试
 step "3. 协议集成测试 (23 integration tests)"

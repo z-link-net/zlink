@@ -172,7 +172,7 @@ pub const Engine = struct {
     pub fn setFlowCtrl(self: *Engine, ctrl: *const flow_ctrl_mod.FlowCtrlState) void {
         self.flow_ctrl = ctrl;
     }
-    pub fn findSessionByTuple(self: *const Engine, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, flow_hash: u32) ?SharedFlowResult {
+    pub fn findSessionByTuple(self: *Engine, dst_ip: u32, dst_port: types.Port, src_ip: u32, src_port: types.Port, flow_hash: u32) ?SharedFlowResult {
         if (self.sessions.findTcpConnForPacketFamily(dst_ip, dst_port, src_ip, src_port, .ipv4, flow_hash)) |entry| {
             return .{ .conn = entry.connHandle(), .shard_idx = self.shard_idx };
         }

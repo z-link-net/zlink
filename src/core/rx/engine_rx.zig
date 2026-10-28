@@ -126,8 +126,8 @@ pub fn handleTcpParsed(
     dst_ip: types.Ipv4Addr,
     tcp: tcp_mod.TcpView,
 ) types.Error!TcpMatchResult {
-    std.log.warn("DIAG entry handleTcpParsed: tcp.flags=0x{x} dst_port={}", .{ tcp.flags, tcp.hdr.dst_port });
     const probe_enabled = builtin.mode == .Debug;
+    if (probe_enabled) std.log.debug("handleTcpParsed: tcp.flags=0x{x} dst_port={}", .{ tcp.flags, tcp.hdr.dst_port });
     const family: session_types.AddressFamily = switch (l3_proto) {
         .ipv4, .arp => .ipv4,
         .ipv6 => .ipv6,
@@ -187,7 +187,7 @@ pub fn handleTcpParsed(
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_ACK) == 0) {
         const listener_lookup_t0 = if (probe_enabled) monotonicNowNs() else 0;
         const listener_session = ctx.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family);
-        std.log.warn("DIAG handleTcpParsed: findTcpListenerUnified dst_port={} family={s} -> listener_session={any}", .{
+        if (probe_enabled) std.log.debug("handleTcpParsed: findTcpListenerUnified dst_port={} family={s} -> listener_session={any}", .{
             tcp.hdr.dst_port,
             @tagName(family),
             listener_session != null,

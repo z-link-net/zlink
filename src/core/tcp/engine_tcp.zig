@@ -1724,7 +1724,7 @@ pub fn handleTcpRx(
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
         self.stats.stage_rx_tcp_syn += 1;
-        std.log.warn("DIAG handleTcpRx: engine=0x{x} worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{ @intFromPtr(self), self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len });
+        if (debug_mode) std.log.debug("handleTcpRx: engine=0x{x} worker={} SYN received from 0x{x}:{} to 0x{x}:{}, hlen={}, payload_len={}", .{ @intFromPtr(self), self.shard_idx, src_ip, tcp.hdr.src_port, dst_ip, tcp.hdr.dst_port, tcp.data_offset, tcp.payload_len });
     }
 
     const has_control_flags = (tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0;
@@ -1736,7 +1736,7 @@ pub fn handleTcpRx(
     // 注意：测试环境通过 injectTestRx 注入帧，last_now_ns 可能为非零小值导致误杀
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0 and !has_ack and self.last_now_ns > 1_000_000_000) {
         if (!self.dos_protector.allowSyn(self.last_now_ns)) {
-            std.log.warn("DIAG allowSyn FAILED: last_now_ns={} half_open={}", .{ self.last_now_ns, self.dos_protector.half_open_count });
+            if (debug_mode) std.log.debug("allowSyn FAILED: last_now_ns={} half_open={}", .{ self.last_now_ns, self.dos_protector.half_open_count });
             self.stats.tcp_dropped_dos_syn_rate_limit += 1;
             self.pool.free(buf);
             return;
@@ -1850,9 +1850,9 @@ pub fn handleTcpRx(
     const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
     if ((tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
         const syn_rx_classify_t0 = probeNow(self.platform, debug_mode);
-        std.log.warn("DIAG about to call handleTcpParsed engine=0x{x} shard={}", .{ @intFromPtr(self), self.shard_idx });
+        if (debug_mode) std.log.debug("about to call handleTcpParsed engine=0x{x} shard={}", .{ @intFromPtr(self), self.shard_idx });
         const result = try rx_impl.handleTcpParsed(rx_ctx, l3_proto, src_ip, dst_ip, tcp);
-        std.log.warn("DIAG handleTcpRx: engine=0x{x} shard={} handleTcpParsed event_type={s}", .{ @intFromPtr(self), self.shard_idx, @tagName(result.event_type) });
+        if (debug_mode) std.log.debug("handleTcpRx: engine=0x{x} shard={} handleTcpParsed event_type={s}", .{ @intFromPtr(self), self.shard_idx, @tagName(result.event_type) });
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_rx_classify_ns, syn_rx_classify_t0);
         if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_rx_classify_calls += 1;
         if (probeEnabled() and debug_mode) {
@@ -1909,14 +1909,14 @@ pub fn handleTcpRx(
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_synack_branch_total_calls += 1;
             }
             const synack_build_t0 = probeNow(self.platform, debug_mode);
-            std.log.warn("ZLINK SYN received: local_port={}, remote_ip=0x{x}:{}, event_type={any}", .{ tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, result.event_type });
+            if (debug_mode) std.log.debug("SYN received: local_port={}, remote_ip=0x{x}:{}, event_type={any}", .{ tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, result.event_type });
             const ecn_requested = (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) == (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR);
             const syn_ack = if (family == .ipv4)
                 generateSynAckFast(tcp_ctx, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested)
             else
                 generateSynAckV6Fast(tcp_ctx, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested);
             if (syn_ack) |syn_ack_buf| {
-                std.log.warn("ZLINK SYN-ACK generated successfully. Pushing to tx_ring...", .{});
+                if (debug_mode) std.log.debug("SYN-ACK generated successfully. Pushing to tx_ring...", .{});
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_synack_build_calls += 1;
                 const synack_push_t0 = probeNow(self.platform, debug_mode);
@@ -1924,7 +1924,7 @@ pub fn handleTcpRx(
                     std.log.err("ZLINK SYN-ACK tx_ring.push failed!", .{});
                     self.pool.free(syn_ack_buf);
                 } else {
-                    std.log.debug("ZLINK SYN-ACK successfully pushed to tx_ring.", .{});
+                    if (debug_mode) std.log.debug("ZLINK SYN-ACK successfully pushed to tx_ring.", .{});
                     self.stats.tx_frames += 1;
                 }
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_tx_ring_push_ns, synack_push_t0);
@@ -2146,9 +2146,15 @@ pub fn handleTcpRx(
                             tcp_ctrl.ecn_enabled = true;
                         }
                         tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        tcp_ctrl.snd_wscale = 0;
-                        tcp_ctrl.rcv_wscale = 0;
-                        tcp_ctrl.wscale_ok = false;
+                        if (self.cfg.tcp.rcv_wscale > 0) {
+                            tcp_ctrl.rcv_wscale = self.cfg.tcp.rcv_wscale;
+                            tcp_ctrl.snd_wscale = self.cfg.tcp.rcv_wscale;
+                            tcp_ctrl.wscale_ok = true;
+                        } else {
+                            tcp_ctrl.snd_wscale = 0;
+                            tcp_ctrl.rcv_wscale = 0;
+                            tcp_ctrl.wscale_ok = false;
+                        }
                         tcp_ctrl.snd_wnd = if (tcp.hdr.window > 0) tcp.hdr.window else self.cfg.tcp.default_ctrl_window;
                         self.sessions.removeIfWildcard(accepted_session);
                         accepted_session.key.remote_ip = src_ip;
@@ -2275,9 +2281,15 @@ pub fn handleTcpRx(
                         }
                         conn_ecn = tcp_ctrl.ecn_enabled;
                         tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        tcp_ctrl.snd_wscale = 0;
-                        tcp_ctrl.rcv_wscale = 0;
-                        tcp_ctrl.wscale_ok = false;
+                        if (self.cfg.tcp.rcv_wscale > 0) {
+                            tcp_ctrl.rcv_wscale = self.cfg.tcp.rcv_wscale;
+                            tcp_ctrl.snd_wscale = self.cfg.tcp.rcv_wscale;
+                            tcp_ctrl.wscale_ok = true;
+                        } else {
+                            tcp_ctrl.snd_wscale = 0;
+                            tcp_ctrl.rcv_wscale = 0;
+                            tcp_ctrl.wscale_ok = false;
+                        }
                         tcp_ctrl.snd_wnd = if (tcp.hdr.window > 0) tcp.hdr.window else self.cfg.tcp.default_ctrl_window;
                         self.sessions.removeIfWildcard(accepted_session);
                         accepted_session.key.remote_ip = src_ip;

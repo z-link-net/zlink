@@ -88,14 +88,16 @@ pub fn generateSynAckFast(
     ecn_requested: bool,
 ) ?*buffer_mod.PacketBuf {
     const enable_sack = ctx.cfg.tcp.enable_sack;
-    const tcp_opt_len: u16 = if (enable_sack) 8 else 0;
+    // Window Scaling 选项 (3B: Kind=3, Len=3, Val=rcv_wscale)
+    // 总选项: MSS(4B) + SACK-Permitted(2B) + WScale(3B) + NOP(1B) = 10B → 对齐到 12B (3 words)
+    const tcp_opt_len: u16 = if (enable_sack) 12 else 0;
     const tcp_hdr_len: u16 = 20 + tcp_opt_len;
     const ip_total_len: u16 = 20 + tcp_hdr_len;
     const frame_wire_len: u16 = ethernet.ETH_HDR_SIZE + ip_total_len;
     const alloc_len: u16 = @max(frame_wire_len, 60);
 
     if (packet_headroom < alloc_len) {
-        std.log.warn("generateSynAckFast HEADROOM FAIL: packet_headroom={} < alloc_len={}", .{ packet_headroom, alloc_len });
+        std.log.debug("generateSynAckFast HEADROOM FAIL: packet_headroom={} < alloc_len={}", .{ packet_headroom, alloc_len });
         return null;
     }
 
@@ -105,7 +107,7 @@ pub fn generateSynAckFast(
     const isn = cookie.generate(src_ip, dst_ip, src_port, dst_port, slot);
 
     const syn_ack = ctx.pool.allocFast(alloc_len) catch |err| {
-        std.log.warn("SYNACK_ALLOC_FAIL: err={any} headroom={} slab256={} slab512={} slab2048={}", .{
+        std.log.debug("SYNACK_ALLOC_FAIL: err={any} headroom={} slab256={} slab512={} slab2048={}", .{
             err,
             packet_headroom,
             ctx.pool.slab_256.available(),
@@ -154,18 +156,24 @@ pub fn generateSynAckFast(
     std.mem.writeInt(u16, hdr[tcp_off + 18 .. tcp_off + 20], 0, .big);
 
     if (enable_sack) {
-        // TCP Options (8 bytes):
+        // TCP Options (12 bytes, 3 words):
         // MSS (4B): Kind=2, Len=4, Val=1460 (0x05B4)
         hdr[tcp_off + 20] = 0x02;
         hdr[tcp_off + 21] = 0x04;
         hdr[tcp_off + 22] = 0x05;
         hdr[tcp_off + 23] = 0xb4;
+        // NOP (1B)
+        hdr[tcp_off + 24] = 0x01;
+        // Window Scaling (3B): Kind=3, Len=3, Val=rcv_wscale
+        hdr[tcp_off + 25] = 0x03;
+        hdr[tcp_off + 26] = 0x03;
+        hdr[tcp_off + 27] = ctx.cfg.tcp.rcv_wscale;
         // SACK-Permitted (2B): Kind=4, Len=2
-        hdr[tcp_off + 24] = 0x04;
-        hdr[tcp_off + 25] = 0x02;
-        // NOP padding (2B): Kind=1
-        hdr[tcp_off + 26] = 0x01;
-        hdr[tcp_off + 27] = 0x01;
+        hdr[tcp_off + 28] = 0x04;
+        hdr[tcp_off + 29] = 0x02;
+        // NOP padding (2B): 对齐到 4 字节边界
+        hdr[tcp_off + 30] = 0x01;
+        hdr[tcp_off + 31] = 0x01;
     }
 
     if (!ctx.cfg.offload.tx_tcp_checksum) {
@@ -195,7 +203,7 @@ pub fn generateSynAckV6Fast(
     ecn_requested: bool,
 ) ?*buffer_mod.PacketBuf {
     const enable_sack = ctx.cfg.tcp.enable_sack;
-    const tcp_opt_len: u16 = if (enable_sack) 8 else 0;
+    const tcp_opt_len: u16 = if (enable_sack) 12 else 0;
     const tcp_hdr_len: u16 = 20 + tcp_opt_len;
     const frame_len = ethernet.ETH_HDR_SIZE + ipv6_mod.IPV6_HDR_SIZE + tcp_hdr_len;
     if (packet_headroom < frame_len) return null;
@@ -240,10 +248,14 @@ pub fn generateSynAckV6Fast(
         frame[tcp_off + 21] = 0x04;
         frame[tcp_off + 22] = 0x05;
         frame[tcp_off + 23] = 0xb4;
-        frame[tcp_off + 24] = 0x04;
-        frame[tcp_off + 25] = 0x02;
-        frame[tcp_off + 26] = 0x01;
-        frame[tcp_off + 27] = 0x01;
+        frame[tcp_off + 24] = 0x01;
+        frame[tcp_off + 25] = 0x03;
+        frame[tcp_off + 26] = 0x03;
+        frame[tcp_off + 27] = ctx.cfg.tcp.rcv_wscale;
+        frame[tcp_off + 28] = 0x04;
+        frame[tcp_off + 29] = 0x02;
+        frame[tcp_off + 30] = 0x01;
+        frame[tcp_off + 31] = 0x01;
     }
 
     if (!ctx.cfg.offload.tx_tcp_checksum) {

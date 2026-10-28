@@ -496,6 +496,10 @@ pub const Pool = struct {
         return data_ptr >= base_ptr and data_ptr < end_ptr;
     }
 
+    fn ownsBufferInSlab(comptime size: u16, slab: *const SlabAllocator(size, 1), buf: *const buffer.Buffer) bool {
+        return slab.contains(buf) or ownsDataInSlab(size, slab, buf);
+    }
+
     fn validateDataInSlab(comptime size: u16, slab: *const SlabAllocator(size, 1), buf: *const buffer.Buffer) bool {
         if (!slab.initialized or slab.buffers.len == 0) return false;
 
@@ -616,28 +620,19 @@ pub const Pool = struct {
 
             buf.refcnt = 0;
 
-            if (ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf)) {
+            if (ownsBufferInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf)) {
                 self.slab_2048.free(buf);
                 continue;
             }
 
-            if (ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf)) {
+            if (ownsBufferInSlab(BUFFER_SIZE_512, &self.slab_512, buf)) {
                 self.slab_512.free(buf);
                 continue;
             }
 
-            if (ownsDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf)) {
+            if (ownsBufferInSlab(BUFFER_SIZE_256, &self.slab_256, buf)) {
                 self.slab_256.free(buf);
                 continue;
-            }
-
-            const slab_size = buf.buf_len;
-            if (slab_size == BUFFER_SIZE_2048) {
-                self.slab_2048.free(buf);
-            } else if (slab_size == BUFFER_SIZE_512) {
-                self.slab_512.free(buf);
-            } else if (slab_size == BUFFER_SIZE_256) {
-                self.slab_256.free(buf);
             }
         }
     }
@@ -657,27 +652,19 @@ pub const Pool = struct {
 
         buf.refcnt = 0;
 
-        if (ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf)) {
+        if (ownsBufferInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf)) {
             self.slab_2048.free(buf);
             return;
         }
 
-        if (ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf)) {
+        if (ownsBufferInSlab(BUFFER_SIZE_512, &self.slab_512, buf)) {
             self.slab_512.free(buf);
             return;
         }
 
-        if (ownsDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf)) {
+        if (ownsBufferInSlab(BUFFER_SIZE_256, &self.slab_256, buf)) {
             self.slab_256.free(buf);
             return;
-        }
-
-        if (buf.buf_len == BUFFER_SIZE_2048) {
-            self.slab_2048.free(buf);
-        } else if (buf.buf_len == BUFFER_SIZE_512) {
-            self.slab_512.free(buf);
-        } else if (buf.buf_len == BUFFER_SIZE_256) {
-            self.slab_256.free(buf);
         }
     }
 

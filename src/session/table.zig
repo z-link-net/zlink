@@ -144,24 +144,20 @@ pub const SessionTable = struct {
         return @as(usize, self.tcp_slot_count + self.udp_slot_count + 1);
     }
 
-    inline fn recordLookupHit(self: *const SessionTable) void {
-        const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) _ = mutable.lookup_hits.fetchAdd(1, .monotonic);
+    inline fn recordLookupHit(self: *SessionTable) void {
+        if (self.lookup_stats_enabled) _ = self.lookup_hits.fetchAdd(1, .monotonic);
     }
 
-    inline fn recordLookupMiss(self: *const SessionTable) void {
-        const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) _ = mutable.lookup_misses.fetchAdd(1, .monotonic);
+    inline fn recordLookupMiss(self: *SessionTable) void {
+        if (self.lookup_stats_enabled) _ = self.lookup_misses.fetchAdd(1, .monotonic);
     }
 
-    inline fn recordListenerLookupHit(self: *const SessionTable) void {
-        const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) _ = mutable.listener_lookup_hits.fetchAdd(1, .monotonic);
+    inline fn recordListenerLookupHit(self: *SessionTable) void {
+        if (self.lookup_stats_enabled) _ = self.listener_lookup_hits.fetchAdd(1, .monotonic);
     }
 
-    inline fn recordListenerLookupMiss(self: *const SessionTable) void {
-        const mutable: *SessionTable = @constCast(self);
-        if (mutable.lookup_stats_enabled) _ = mutable.listener_lookup_misses.fetchAdd(1, .monotonic);
+    inline fn recordListenerLookupMiss(self: *SessionTable) void {
+        if (self.lookup_stats_enabled) _ = self.listener_lookup_misses.fetchAdd(1, .monotonic);
     }
 
     /// 向 IPv4 通配符槽位列表添加一个 hot 槽位（O(1) 更新）。
@@ -477,7 +473,7 @@ pub const SessionTable = struct {
     }
 
     /// 根据五元组族查找 TCP 连接
-    pub fn findTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
+    pub fn findTcpConnByTupleFamily(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         if (opt_hash) |h| {
             if (h != 0) {
@@ -502,12 +498,12 @@ pub const SessionTable = struct {
     }
 
     /// 根据数据包五元组查找匹配的 TCP 连接
-    pub fn findTcpConnForPacketFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
+    pub fn findTcpConnForPacketFamily(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         return self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash);
     }
 
     /// 查找待决（pending）TCP 连接
-    pub fn findPendingTcpConnByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
+    pub fn findPendingTcpConnByTupleFamily(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32) ?*TcpSessionEntry {
         if (family != .ipv4) return null;
         const key = types.PcbKey{ .proto = .tcp, .family = family, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
         _ = opt_hash;
@@ -578,7 +574,7 @@ pub const SessionTable = struct {
     }
 
     /// 统一查找 TCP 连接（根据地址族自动选择 v4/v6 表）
-    pub fn findTcpConnForPacketUnified(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
+    pub fn findTcpConnForPacketUnified(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily, opt_hash: ?u32, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
         if (family == .ipv4) {
             if (self.findTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
             if (self.findPendingTcpConnByTupleFamily(local_ip, local_port, remote_ip, remote_port, family, opt_hash)) |s| return s;
@@ -594,7 +590,7 @@ pub const SessionTable = struct {
     }
 
     /// 根据本地端口族查找 TCP 连接
-    pub fn findTcpConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+    pub fn findTcpConnByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         if (family == .ipv6) {
             const wildcard_idx = self.tcp_v6_wildcard.get(local_port);
             if (wildcard_idx != common.INVALID_IDX) {
@@ -619,7 +615,7 @@ pub const SessionTable = struct {
     }
 
     /// 根据本地端口查找通配符 TCP 连接
-    pub fn findTcpWildcardConnByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+    pub fn findTcpWildcardConnByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         if (family == .ipv4 and self.ipv4_wildcard_conn_count == 0) {
             self.recordLookupMiss();
             return null;
@@ -677,12 +673,12 @@ pub const SessionTable = struct {
     }
 
     /// 根据本地端口族查找 TCP 监听器
-    pub fn findTcpListenerByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+    pub fn findTcpListenerByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         return self.findTcpConnByLocalPortFamily(local_port, family);
     }
 
     /// 根据本地端口族查找 UDP 会话
-    pub fn findUdpByLocalPortFamily(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+    pub fn findUdpByLocalPortFamily(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         if (family == .ipv6) return self.findUdpByLocalPort6(local_port);
         const key = types.PcbKey{ .proto = .udp, .family = family, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         if (self.udp.find(key, self.hash_seed)) |s| {
@@ -694,12 +690,12 @@ pub const SessionTable = struct {
     }
 
     /// 根据本地端口查找 UDP 会话
-    pub fn findUdpByLocalPort(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
+    pub fn findUdpByLocalPort(self: *SessionTable, local_port: core.Port) ?*UdpSessionEntry {
         return self.findUdpByLocalPortFamily(local_port, .ipv4);
     }
 
     /// 根据四元组族查找 UDP 会话
-    pub fn findUdpByTupleFamily(self: *const SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+    pub fn findUdpByTupleFamily(self: *SessionTable, local_ip: core.Ipv4Addr, local_port: core.Port, remote_ip: core.Ipv4Addr, remote_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         if (family == .ipv6) {
             return self.findUdpByTuple6(local_port, remote_port, [_]u8{0} ** 16);
         }
@@ -712,25 +708,28 @@ pub const SessionTable = struct {
     }
 
     /// 统一查找 TCP 连接（IPv4/IPv6 统一入口）
-    pub fn findTcpConnByTupleUnified(self: *const SessionTable, local_port: core.Port, remote_port: core.Port, family: types.AddressFamily, remote_ip4: core.Ipv4Addr, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
+    pub fn findTcpConnByTupleUnified(self: *SessionTable, local_port: core.Port, remote_port: core.Port, family: types.AddressFamily, remote_ip4: core.Ipv4Addr, remote_ip6: ?core.Ipv6Addr) ?*TcpSessionEntry {
         return switch (family) {
             .ipv4 => self.findTcpConnByTupleFamily(0, local_port, remote_ip4, remote_port, .ipv4, null),
-            .ipv6 => if (remote_ip6) |ip6| self.findTcpConnByTuple6(local_port, ip6, remote_port) else null,
+            .ipv6 => if (remote_ip6) |ip6| self.findTcpConnByTuple6(local_port, ip6, remote_port) else {
+                self.recordLookupMiss();
+                return null;
+            },
         };
     }
 
     /// 统一查找 TCP 监听器（IPv4/IPv6 统一入口）
-    pub fn findTcpListenerUnified(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
+    pub fn findTcpListenerUnified(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*TcpSessionEntry {
         return self.findTcpListenerByLocalPortFamily(local_port, family);
     }
 
     /// 统一查找 UDP 会话（IPv4/IPv6 统一入口）
-    pub fn findUdpByLocalPortUnified(self: *const SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
+    pub fn findUdpByLocalPortUnified(self: *SessionTable, local_port: core.Port, family: types.AddressFamily) ?*UdpSessionEntry {
         return self.findUdpByLocalPortFamily(local_port, family);
     }
 
     /// 查找 IPv6 UDP 会话（通过四元组）
-    pub fn findUdpByTuple6(self: *const SessionTable, local_port: core.Port, remote_port: core.Port, remote_ip6: core.Ipv6Addr) ?*UdpSessionEntry {
+    pub fn findUdpByTuple6(self: *SessionTable, local_port: core.Port, remote_port: core.Port, remote_ip6: core.Ipv6Addr) ?*UdpSessionEntry {
         const key = makeUdpKeyV6(.udp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port);
         if (self.udp_v6_exact.find(self.udp.hot, self.udp.cold, key, self.hash_seed)) |s| {
             self.recordLookupHit();
@@ -740,7 +739,7 @@ pub const SessionTable = struct {
     }
 
     /// 查找 IPv6 TCP 连接（通过五元组）
-    pub fn findTcpConnByTuple6(self: *const SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
+    pub fn findTcpConnByTuple6(self: *SessionTable, local_port: core.Port, remote_ip6: core.Ipv6Addr, remote_port: core.Port) ?*TcpSessionEntry {
         const key = makeTcpKeyV6(.tcp, [_]u8{0} ** 16, local_port, remote_ip6, remote_port);
         if (self.tcp_v6_exact.find(self.tcp.hot, self.tcp.cold, key, self.hash_seed)) |s| {
             self.recordLookupHit();
@@ -751,7 +750,7 @@ pub const SessionTable = struct {
     }
 
     /// 查找 IPv6 TCP 监听器（通过本地端口）
-    pub fn findTcpListenerByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*TcpSessionEntry {
+    pub fn findTcpListenerByLocalPort6(self: *SessionTable, local_port: core.Port) ?*TcpSessionEntry {
         const idx = self.tcp_v6_listeners.get(local_port);
         if (idx != common.INVALID_IDX) {
             self.recordListenerLookupHit();
@@ -762,7 +761,7 @@ pub const SessionTable = struct {
     }
 
     /// 查找 IPv6 UDP 会话（通过本地端口）
-    pub fn findUdpByLocalPort6(self: *const SessionTable, local_port: core.Port) ?*UdpSessionEntry {
+    pub fn findUdpByLocalPort6(self: *SessionTable, local_port: core.Port) ?*UdpSessionEntry {
         const idx = self.udp_v6_wildcard.get(local_port);
         if (idx != common.INVALID_IDX) {
             self.recordListenerLookupHit();

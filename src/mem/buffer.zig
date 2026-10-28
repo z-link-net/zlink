@@ -18,7 +18,7 @@ const CACHE_LINE_SIZE = 64;
 /// Hot 数据：包处理快速路径频繁访问的字段
 /// 严格对齐到 64 字节 Cache Line，避免伪共享
 pub const PacketBufHot = extern struct {
-    // 8 + 8 + 2 + 2 + 2 + 2 + 2 + 1 + 1 + 1 = 29 bytes
+    // 8 + 8 + 2 + 2 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 8 + 4 + 20 = 64 bytes
     buf_addr: [*]u8, // 8 bytes - 数据指针
     ol_flags: u64, // 8 bytes - 硬件卸载标志
     data_off: u16, // 2 bytes - 有效数据偏移
@@ -29,8 +29,11 @@ pub const PacketBufHot = extern struct {
     l2_len: u8, // 1 byte
     l3_len: u8, // 1 byte
     l4_len: u8, // 1 byte
+    _pad0: [3]u8 = [_]u8{0} ** 3, // 3 bytes - 对齐到 8 字节边界
+    next: ?*PacketBuf = null, // 8 bytes - 链表指针（移入 Hot 避免链表遍历跨 Cache Line）
+    seq: u32 = 0, // 4 bytes - TCP 序列号（移入 Hot 避免 TCP 排序跨 Cache Line）
     // 填充到 64 字节 Cache Line
-    _padding: [35]u8 = [_]u8{0} ** 35,
+    _padding: [20]u8 = [_]u8{0} ** 20,
 
     comptime {
         if (@sizeOf(PacketBufHot) != CACHE_LINE_SIZE) {
@@ -41,8 +44,6 @@ pub const PacketBufHot = extern struct {
 
 /// Cold 数据：包处理慢路径或控制路径访问的字段
 pub const PacketBufCold = struct {
-    next: ?*PacketBuf, // 链表指针
-    seq: u32, // TCP 序列号
     tx_time_ns: u64, // 发送时间戳
     free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
     free_ctx: ?*anyopaque = null, // 释放上下文
@@ -69,11 +70,12 @@ pub const PacketBuf = extern struct {
     l2_len: u8, // 1 byte
     l3_len: u8, // 1 byte
     l4_len: u8, // 1 byte
-    _padding: [35]u8 = [_]u8{0} ** 35, // 填充到 64 字节 Cache Line
+    _pad0: [3]u8 = [_]u8{0} ** 3, // 3 bytes - 对齐到 8 字节边界
+    next: ?*PacketBuf = null, // 8 bytes - 链表指针
+    seq: u32 = 0, // 4 bytes - TCP 序列号
+    _padding: [20]u8 = [_]u8{0} ** 20, // 20 bytes - 填充到 64 字节 Cache Line
 
     // Cold 数据：包处理慢路径或控制路径访问的字段
-    next: ?*PacketBuf = null, // 链表指针
-    seq: u32 = 0, // TCP 序列号
     tx_time_ns: u64 = 0, // 发送时间戳
     free_cb: ?*const fn (*PacketBuf) void = null, // 释放回调
     free_ctx: ?*anyopaque = null, // 释放上下文
@@ -83,9 +85,9 @@ pub const PacketBuf = extern struct {
     completion_cb: ?*const fn (*PacketBuf) void = null,
 
     comptime {
-        // 验证 Hot 数据大小 (8+8+2+2+2+2+2+1+1+1+35 = 64)
-        if (@offsetOf(PacketBuf, "next") != CACHE_LINE_SIZE) {
-            @compileError("Hot data must be exactly 64 bytes (one cache line), got " ++ @typeName(@offsetOf(PacketBuf, "next")));
+        // 验证 Hot 数据大小正好为一整个 Cache Line (64 字节)
+        if (@offsetOf(PacketBuf, "tx_time_ns") != CACHE_LINE_SIZE) {
+            @compileError("Hot data must be exactly 64 bytes (one cache line)");
         }
     }
 
@@ -102,9 +104,10 @@ pub const PacketBuf = extern struct {
             .l2_len = 0,
             .l3_len = 0,
             .l4_len = 0,
-            ._padding = [_]u8{0} ** 35,
+            ._pad0 = [_]u8{0} ** 3,
             .next = null,
             .seq = 0,
+            ._padding = [_]u8{0} ** 20,
             .tx_time_ns = 0,
             .free_cb = null,
             .free_ctx = null,

@@ -98,6 +98,8 @@ pub const DosProtector = struct {
     icmp_rate: RateCounter = .{},
     /// 当前半开连接数（用于 SYN Flood 防护）
     half_open_count: u32 = 0,
+    /// 上次半开连接衰减时间戳（纳秒）
+    last_half_open_decay_ns: u64 = 0,
 
     /// 初始化 DoS 防护管理器
     pub fn init(config: DosProtectionConfig) DosProtector {
@@ -118,6 +120,15 @@ pub const DosProtector = struct {
 
     /// 检查是否允许 SYN 包
     pub fn allowSyn(self: *DosProtector, now_ns: u64) bool {
+        const syn_timeout_ns = @as(u64, self.config.timeout.tcp_syn_timeout_ms) * 1_000_000;
+        if (self.last_half_open_decay_ns > 0 and now_ns -| self.last_half_open_decay_ns >= syn_timeout_ns) {
+            // 超时衰减：未完成三次握手的半开连接在超时后自然清零，防止无状态 SYN 攻击导致永久锁死
+            self.half_open_count = 0;
+            self.last_half_open_decay_ns = now_ns;
+        } else if (self.last_half_open_decay_ns == 0 and now_ns > 0) {
+            self.last_half_open_decay_ns = now_ns;
+        }
+
         if (self.half_open_count >= self.config.max_half_open_connections) {
             return false;
         }
@@ -294,4 +305,22 @@ test "dos: near exhaustion detection" {
     }
 
     try testing.expectEqual(true, protector.isNearExhaustion());
+}
+
+test "dos: half open decay on timeout" {
+    const config = DosProtectionConfig{
+        .max_half_open_connections = 3,
+        .timeout = .{ .tcp_syn_timeout_ms = 1000 },
+    };
+    var protector = DosProtector.init(config);
+
+    protector.incrementHalfOpen();
+    protector.incrementHalfOpen();
+    protector.incrementHalfOpen();
+
+    // 在时间窗口内，超过半开上限被拒绝
+    try testing.expectEqual(false, protector.allowSyn(100_000_000));
+
+    // 超过 SYN 超时时间 (1s = 1_000_000_000ns) 后，半开计数衰减重置，恢复允许
+    try testing.expectEqual(true, protector.allowSyn(1_200_000_000));
 }

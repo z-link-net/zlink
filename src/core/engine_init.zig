@@ -19,6 +19,7 @@ const ipv4_reassembly = @import("../l3/ipv4_reassembly.zig");
 const flow_ctrl_mod = @import("flow_ctrl.zig");
 const helpers = @import("engine_helpers.zig");
 const flow_cache = @import("engine_flow_cache.zig");
+const dos_protection = @import("dos_protection.zig");
 
 pub const Config = config_mod.Config;
 pub const Event = event_mod.Event;
@@ -195,6 +196,7 @@ pub fn initWithFullInto(
     out.gc_udp_index = 0;
     out.last_udp_gc_ns = 0;
     out.flow_ctrl = &flow_ctrl_mod.default_state;
+    out.dos_protector = dos_protection.DosProtector.init(.{});
     out.shared_net_view = null;
     out.shared_flow_view = null;
     out.shared_session_view = null;

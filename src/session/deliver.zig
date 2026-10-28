@@ -28,6 +28,7 @@ pub const RxQueue = struct {
     dropped_no_mem: u64,
     cleared_packets: u64,
     lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    single_threaded: bool = true,
 
     pub const DEFAULT_RX_QUEUE_SIZE: u16 = 256;
 
@@ -55,10 +56,12 @@ pub const RxQueue = struct {
             .dropped_no_mem = 0,
             .cleared_packets = 0,
             .lock = std.atomic.Value(bool).init(false),
+            .single_threaded = true,
         };
     }
 
     fn acquire(self: *const RxQueue) void {
+        if (self.single_threaded) return;
         var spins: usize = 0;
         while (@constCast(&self.lock).cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
             spins += 1;
@@ -74,6 +77,7 @@ pub const RxQueue = struct {
     }
 
     fn release(self: *const RxQueue) void {
+        if (self.single_threaded) return;
         @constCast(&self.lock).store(false, .release);
     }
 

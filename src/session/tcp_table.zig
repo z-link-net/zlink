@@ -622,7 +622,10 @@ pub const TcpTable = struct {
     pub fn getByConnHandle(self: *const TcpTable, conn: types.ConnHandle) ?*TcpSessionEntry {
         if (conn.slot == 0 or conn.slot > self.inner.hot.len) return null;
         const s = &self.inner.hot[conn.slot - 1];
-        if (s.in_use and s.conn_generation == conn.generation) return s;
+        if (s.in_use and s.conn_generation == conn.generation) {
+            @prefetch(&self.inner.cold[conn.slot - 1], .{ .rw = .read, .locality = 3, .cache = .data });
+            return s;
+        }
         return null;
     }
 

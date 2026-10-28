@@ -483,12 +483,18 @@ pub const SessionTable = struct {
             if (h != 0) {
                 if (self.tcp.findByHash(key, h)) |s| {
                     self.recordLookupHit();
+                    if (s.slot_index > 0 and s.slot_index - 1 < self.tcp.cold.len) {
+                        @prefetch(&self.tcp.cold[s.slot_index - 1], .{ .rw = .read, .locality = 3, .cache = .data });
+                    }
                     return s;
                 }
             }
         }
         if (self.tcp.find(key, self.hash_seed)) |s| {
             self.recordLookupHit();
+            if (s.slot_index > 0 and s.slot_index - 1 < self.tcp.cold.len) {
+                @prefetch(&self.tcp.cold[s.slot_index - 1], .{ .rw = .read, .locality = 3, .cache = .data });
+            }
             return s;
         }
         self.recordLookupMiss();
@@ -770,7 +776,10 @@ pub const SessionTable = struct {
     pub fn getByConnHandle(self: *const SessionTable, conn: types.ConnHandle) ?*TcpSessionEntry {
         if (conn.slot == 0 or conn.slot > self.tcp_slot_count) return null;
         const s = &self.tcp.hot[conn.slot - 1];
-        if (s.in_use and s.conn_generation == conn.generation) return s;
+        if (s.in_use and s.conn_generation == conn.generation) {
+            @prefetch(&self.tcp.cold[conn.slot - 1], .{ .rw = .read, .locality = 3, .cache = .data });
+            return s;
+        }
         return null;
     }
 

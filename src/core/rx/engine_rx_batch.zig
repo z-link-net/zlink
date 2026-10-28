@@ -186,9 +186,8 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                         valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));
                         is_udp[i] = false;
                         l3_offs[i] = @intCast(l3_off);
-                    } else if (tcp_diag_sample < 16) {
-                        const tcp_raw = if (pkt.data_len >= 48) std.mem.readInt(u16, data[46..48], .big) else 0;
-                        std.log.debug("INGEST_TCP_DIAG parser_miss self=0x{x} idx={} len={} tcp_raw=0x{x}", .{ @intFromPtr(self), i, pkt.data_len, tcp_raw });
+                    } else {
+                        std.log.warn("FastParser FAIL on TCP frame: idx={} len={} data_off={}", .{ i, pkt.data_len, pkt.data_off });
                     }
                 } else if (proto == 17) {
                     const src_ip = std.mem.readInt(u32, ip_data[12..16], .big);

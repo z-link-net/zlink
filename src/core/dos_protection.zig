@@ -64,7 +64,7 @@ pub const RateCounter = struct {
 
     /// 检查并更新速率
     pub fn checkAndUpdate(self: *RateCounter, now_ns: u64, limit: u32, window_ns: u64) bool {
-        if (now_ns - self.window_start_ns >= window_ns) {
+        if (self.window_start_ns == 0 or now_ns -| self.window_start_ns >= window_ns) {
             self.count = 0;
             self.window_start_ns = now_ns;
         }

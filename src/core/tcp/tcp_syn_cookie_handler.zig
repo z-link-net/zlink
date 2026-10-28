@@ -96,7 +96,10 @@ pub fn generateSynAckFast(
     const frame_wire_len: u16 = ethernet.ETH_HDR_SIZE + ip_total_len;
     const alloc_len: u16 = @max(frame_wire_len, 60);
 
-    if (packet_headroom < alloc_len) return null;
+    if (packet_headroom < alloc_len) {
+        std.log.warn("generateSynAckFast HEADROOM FAIL: packet_headroom={} < alloc_len={}", .{ packet_headroom, alloc_len });
+        return null;
+    }
 
     const tcp_syn_cookie = @import("../../l4/tcp/tcp_syn_cookie.zig");
     const cookie = tcp_syn_cookie.SynCookie.init(ctx.syn_cookie_key, ctx.cfg.tcp.syn_cookie_slot_seconds, ctx.cfg.tcp.syn_cookie_accepted_slots);

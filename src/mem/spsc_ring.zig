@@ -30,10 +30,12 @@ pub const SpscRing = struct {
     /// 分配的内存大小
     mmap_size: usize = 0,
 
-    /// 生产者写入位置（64 字节对齐，避免与 tail 伪共享）
+    /// 生产者写入位置及本地缓存的 tail（64 字节对齐，生产者独占缓存行）
     head: u32 align(64) = 0,
-    /// 消费者读取位置（64 字节对齐，避免与 head 伪共享）
+    cached_tail: u32 = 0,
+    /// 消费者读取位置及本地缓存的 head（64 字节对齐，消费者独占缓存行）
     tail: u32 align(64) = 0,
+    cached_head: u32 = 0,
 
     /// 初始化环形队列（线程安全模式）
     pub fn init(allocator: std.mem.Allocator, capacity: u32) types.Error!SpscRing {
@@ -78,9 +80,10 @@ pub const SpscRing = struct {
     /// 如果队列已满则返回 false
     pub fn push(self: *SpscRing, pkt: *buffer_mod.PacketBuf) bool {
         const current_head = @atomicLoad(u32, &self.head, .monotonic);
-        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
-
-        if (current_head -% current_tail >= self.capacity) return false;
+        if (current_head -% self.cached_tail >= self.capacity) {
+            self.cached_tail = @atomicLoad(u32, &self.tail, .acquire);
+            if (current_head -% self.cached_tail >= self.capacity) return false;
+        }
 
         self.buffer[current_head & self.mask] = pkt;
         @atomicStore(u32, &self.head, current_head +% 1, .release);
@@ -91,9 +94,12 @@ pub const SpscRing = struct {
     pub fn pushBatch(self: *SpscRing, pkts: []const *buffer_mod.PacketBuf) usize {
         if (pkts.len == 0) return 0;
         const current_head = @atomicLoad(u32, &self.head, .monotonic);
-        const current_tail = @atomicLoad(u32, &self.tail, .acquire);
-        const used = current_head -% current_tail;
-        if (used >= self.capacity) return 0;
+        var used = current_head -% self.cached_tail;
+        if (used >= self.capacity) {
+            self.cached_tail = @atomicLoad(u32, &self.tail, .acquire);
+            used = current_head -% self.cached_tail;
+            if (used >= self.capacity) return 0;
+        }
 
         const avail_space = self.capacity - used;
         const to_push: u32 = @intCast(@min(pkts.len, avail_space));
@@ -110,9 +116,10 @@ pub const SpscRing = struct {
     /// 如果队列为空则返回 null
     pub fn pop(self: *SpscRing) ?*buffer_mod.PacketBuf {
         const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
-        const current_head = @atomicLoad(u32, &self.head, .acquire);
-
-        if (current_tail == current_head) return null;
+        if (current_tail == self.cached_head) {
+            self.cached_head = @atomicLoad(u32, &self.head, .acquire);
+            if (current_tail == self.cached_head) return null;
+        }
 
         const pkt = self.buffer[current_tail & self.mask];
         @atomicStore(u32, &self.tail, current_tail +% 1, .release);
@@ -123,10 +130,12 @@ pub const SpscRing = struct {
     pub fn popBatch(self: *SpscRing, out: []*buffer_mod.PacketBuf) usize {
         if (out.len == 0) return 0;
         const current_tail = @atomicLoad(u32, &self.tail, .monotonic);
-        const current_head = @atomicLoad(u32, &self.head, .acquire);
-
-        const avail_cnt = current_head -% current_tail;
-        if (avail_cnt == 0 or avail_cnt > self.capacity) return 0;
+        var avail_cnt = self.cached_head -% current_tail;
+        if (avail_cnt == 0 or avail_cnt > self.capacity) {
+            self.cached_head = @atomicLoad(u32, &self.head, .acquire);
+            avail_cnt = self.cached_head -% current_tail;
+            if (avail_cnt == 0 or avail_cnt > self.capacity) return 0;
+        }
 
         const to_pop: u32 = @intCast(@min(out.len, avail_cnt));
         var i: u32 = 0;

@@ -129,7 +129,10 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
 
         fn acquireLock(self: *Self) void {
             var spins: usize = 0;
-            while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            while (true) {
+                if (!self.lock.load(.monotonic)) {
+                    if (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) == null) return;
+                }
                 spins += 1;
                 if (spins < 64) {
                     std.atomic.spinLoopHint();

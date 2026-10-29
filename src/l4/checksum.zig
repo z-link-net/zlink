@@ -53,8 +53,8 @@ fn sumPayload(payload: []const u8) u32 {
             const partial = (even32 << shift) + odd32;
             sum += @reduce(.Add, partial);
         }
-    } else if (builtin.cpu.arch.isX86()) {
-        // SIMD 128-bit 路径 (SSE/AVX: 16 bytes/iter，兼容所有现代 x86_64)
+    } else {
+        // 跨架构 128-bit SIMD 路径 (x86 SSE2 / aarch64 NEON 通用加速: 16 bytes/iter)
         while (i + 15 < payload.len) : (i += 16) {
             const chunk: @Vector(16, u8) = payload[i..][0..16].*;
             const even = @shuffle(u8, chunk, undefined, @Vector(8, i32){ 0, 2, 4, 6, 8, 10, 12, 14 });
@@ -118,17 +118,19 @@ pub fn checksumIpv4(proto: u8, src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, len
 pub fn checksumIpv6(next_header: u8, src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, payload: []const u8) u16 {
     var sum: u32 = 0;
 
-    var i: usize = 0;
-    while (i + 3 < src_ip.len) : (i += 4) {
-        sum += @as(u32, readU16Be(src_ip[i .. i + 2]));
-        sum += @as(u32, readU16Be(src_ip[i + 2 .. i + 4]));
-    }
+    // 快速 SIMD 矢量并行累加 16 字节 IPv6 源地址与目标地址 (u16 Big-Endian)
+    const src_chunk: @Vector(16, u8) = src_ip;
+    const dst_chunk: @Vector(16, u8) = dst_ip;
+    const src_even = @shuffle(u8, src_chunk, undefined, @Vector(8, i32){ 0, 2, 4, 6, 8, 10, 12, 14 });
+    const src_odd = @shuffle(u8, src_chunk, undefined, @Vector(8, i32){ 1, 3, 5, 7, 9, 11, 13, 15 });
+    const dst_even = @shuffle(u8, dst_chunk, undefined, @Vector(8, i32){ 0, 2, 4, 6, 8, 10, 12, 14 });
+    const dst_odd = @shuffle(u8, dst_chunk, undefined, @Vector(8, i32){ 1, 3, 5, 7, 9, 11, 13, 15 });
 
-    i = 0;
-    while (i + 3 < dst_ip.len) : (i += 4) {
-        sum += @as(u32, readU16Be(dst_ip[i .. i + 2]));
-        sum += @as(u32, readU16Be(dst_ip[i + 2 .. i + 4]));
-    }
+    const shift8: @Vector(8, u5) = @splat(8);
+    const src_words = (@as(@Vector(8, u32), src_even) << shift8) + @as(@Vector(8, u32), src_odd);
+    const dst_words = (@as(@Vector(8, u32), dst_even) << shift8) + @as(@Vector(8, u32), dst_odd);
+    sum += @reduce(.Add, src_words);
+    sum += @reduce(.Add, dst_words);
 
     sum += @as(u32, next_header);
     sum += @as(u32, length);

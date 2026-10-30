@@ -823,7 +823,7 @@ pub const SessionTable = struct {
         const s = &self.udp.hot[idx];
         s.slot_index = @as(u32, @intCast(idx + 1 + self.udpSlotBase()));
         s.key = .{ .proto = .udp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
-        s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
+        s.conn_generation = self.next_conn_generation;
         s.last_rx_ns = self.platform.get_time_ns(self.platform.ctx);
         s.socket_id = self.next_socket_id;
         self.next_socket_id += 1;
@@ -891,7 +891,7 @@ pub const SessionTable = struct {
         s.key = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = local_port, .remote_ip = 0, .remote_port = 0 };
         s.state = .syn_received;
         s.tcp_state = .syn_received;
-        s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
+        s.conn_generation = self.next_conn_generation;
         s.socket_id = self.next_socket_id;
         s.pcb_id = self.next_pcb_id;
         self.next_socket_id += 1;
@@ -991,7 +991,7 @@ pub const SessionTable = struct {
         s.addr_family = .ipv4;
         s.state = .syn_sent;
         s.tcp_state = .syn_sent;
-        s.conn_generation = @as(u16, @intCast(self.next_conn_generation & 0xFFFF));
+        s.conn_generation = self.next_conn_generation;
         s.socket_id = self.next_socket_id;
         s.pcb_id = self.next_pcb_id;
         self.next_socket_id += 1;

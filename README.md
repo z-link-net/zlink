@@ -1,5 +1,7 @@
 # zlink
 
+> 完整文档导航见 [docs/INDEX.md](docs/INDEX.md)（含 [Repo Wiki](docs/wiki/Home.md)）
+
 > 文档状态：stable  
 > 适用分支：main  
 > 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`  
@@ -32,7 +34,7 @@
 
 ```bash
 # 本地 fail-closed 门禁（单元/集成/Fuzz/性能全链路）
-./scripts/ci_gate.sh
+./script/ci_gate.sh
 
 # 自动化测试
 zig build test               # 单元测试 (231 项用例)
@@ -104,6 +106,8 @@ if (engine.peekTx()) |_| {
 
 | 文档 | 说明 |
 |------|------|
+| [docs/INDEX.md](docs/INDEX.md) | **全部文档统一导航**（Wiki 19 章 + 既有设计文档） |
+| [docs/wiki/Home.md](docs/wiki/Home.md) | Repo Wiki 首页（基于源码核查的实现事实、代码地图与故障排查） |
 | [01_guide.md](docs/01_guide.md) | 使用指南 |
 | [02_architecture.md](docs/02_architecture.md) | 架构设计 |
 | [03_api.md](docs/03_api.md) | API 参考 |
@@ -116,9 +120,9 @@ if (engine.peekTx()) |_| {
 src/
 ├── lib.zig           # 公共 API 导出
 ├── core/
-│   ├── engine.zig    # 协议引擎
-│   ├── engine_rx.zig # 接收路径辅助逻辑
-│   ├── engine_tx.zig # 发送路径辅助逻辑
+│   ├── engine.zig    # 协议引擎门面（Engine）
+│   ├── rx/           # 接收路径（engine_rx / engine_rx_batch / engine_rx_frame / engine_rx_parser）
+│   ├── tx/           # 发送路径（engine_tx / engine_tx_compat）
 │   ├── config.zig    # 配置
 │   └── types.zig     # 核心类型
 ├── l2/
@@ -129,8 +133,11 @@ src/
 │   ├── ipv6.zig      # IPv6
 │   ├── icmpv4.zig    # ICMPv4
 │   └── icmpv6.zig    # ICMPv6
-├── tcp/              # TCP 实现
-├── udp/              # UDP 实现
+├── l4/
+│   ├── checksum.zig   # L4 校验和
+│   ├── tcp/           # TCP 实现（状态机/乱序重组/SACK/BBR 等）
+│   └── udp/           # UDP 实现
+├── cc/                # 拥塞控制算法（BBR/BBRv2/pacer/estimator）
 ├── session/          # 会话管理
 ├── mem/              # 内存池
 └── timer/            # 定时器

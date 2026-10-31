@@ -34,8 +34,8 @@
 
 | 字段 | 触发点 |
 |------|--------|
-| `rx_dropped_unsupported_proto` | L3 协议号不在支持集；**IPv6 带扩展头（0/43/44/51/60）也计入此项**，见到它以 IPv6 流量为主先查 [17](17-troubleshooting.md) §9 |
-| `rx_dropped_invalid_frame` | L2/L3 结构校验失败（`engine_rx_batch/frame` 的**内联检查**；`validation.zig` 未接线，[08](08-udp-l2l3.md) §11） |
+| `rx_dropped_unsupported_proto` | L3 协议号不在支持集；IPv6 侧指**扩展头链尾值**不在 {TCP,UDP,ICMPv6}（扩展头与分片已于 2026-10-31 接入，见 [12](12-limitations-roadmap.md) §1.1 F-11）|
+| `rx_dropped_invalid_frame` | L2/L3 结构校验失败（`engine_rx_batch/frame` 的**内联检查**；原 `validation.zig` 已于 2026-10-31 删除，见 [08](08-udp-l2l3.md) §11） |
 | `rx_dropped_checksum_fail` | RX 校验和校验失败（未开启卸载时） |
 | `rx_dropped_batch_fail` / `rx_dropped_frame_fail` | 批处理 / 逐帧回退路径失败 |
 | `rx_dropped_udp_deliver` | UDP 交付（clone/入队）失败 |
@@ -45,6 +45,9 @@
 | `reassembly_dropped` | IPv4/IPv6 重组条目耗尽或超时丢弃 |
 | `event_queue_dropped` | 事件队列满且无法覆盖（见 §5） |
 | `tcp_dropped_dos_syn_rate_limit` | DoS 防护 SYN 速率限制丢弃（见 [14](14-dos-flowcontrol.md)） |
+| `icmp_errors_sent` | 已生成并成功推入 `tx_ring` 的 ICMP 差错报文（当前为 Port Unreachable，[08](08-udp-l2l3.md) §6）|
+| `icmp_errors_suppressed` | 因限速（`icmp_rate_*`）或 RFC 1122/4443 不应答规则而未生成的差错报文 |
+| `icmp_errors_dropped` | 差错报文已判定应生成，但构造成 `pool.alloc` 失败或 `tx_ring` 满而丢弃（后者同时累加 `tx_dropped_queue_full`）|
 
 ### 2.3 阶段诊断计数器 `stage_*`（9 个）
 
@@ -73,10 +76,16 @@ RX → TCP 输入 → SYN → Deliver → App → Send → TX → Complete
 | 字段 | 含义 |
 |------|------|
 | `session_inserts` / `session_evictions` | 插入 / 驱逐次数 |
-| `max_exact_collision_chain` / `max_listener_collision_chain` | 精确表 / 监听表最大碰撞链长（8 路组相联超限才发生） |
-| `avg_exact_bucket_depth_x100` / `avg_listener_bucket_depth_x100` | 平均桶深 ×100（放大两位小数） |
+| `max_exact_collision_chain` / `max_listener_collision_chain` | 精确表 / 监听表单槽最大条目数（口径见下） |
+| `avg_exact_bucket_depth_x100` / `avg_listener_bucket_depth_x100` | 非空承载槽的平均条目数 ×100（放大两位小数） |
 
-> 仅 `getStats()`（完整版）会计算 4 个桶深字段；`getStatsFast()` 跳过，见 §3。
+> **口径（2026-10-31，F-17 修复）**：会话表插入优先走 8 路组相联，两级组都满才落主桶链，
+> 所以统计把两类结构都当作“承载槽”：主桶链计**链长**、组计**占用路数**。
+> 于是 `max_chain` 在 `1~8` 区间只说明条目由组相联承载（8 是路数上限，**不是**碰撞）；
+> 只有 `> 8` 才表示有主桶链溢出且该链长度超过 8——那才是真实的哈希碰撞退化。
+> IPv6 exact 表（`tcp_v6_exact`）是纯链式，沿用旧口径。
+>
+> 仅 `getStats()`（完整版）会计算这 4 个字段；`getStatsFast()` 跳过（需扫全部 buckets + 两级 groups），见 §3。
 
 ### 2.5 队列与池水位
 
@@ -109,7 +118,7 @@ RX → TCP 输入 → SYN → Deliver → App → Send → TX → Complete
 | 汇总每连接队列 `dropped_no_mem` / `cleared_packets` | ✅ | — |
 | 回填会话表 lookup/insert/evict 计数 | ✅ | — |
 | 回填 `tx_ring_depth`、`event_queue_depth`、重组丢弃、三级池水位 | ✅ | — |
-| 计算最大碰撞链长与平均桶深 ×100 | — | ✅（O(表规模) 遍历） |
+| 计算单槽最大条目数与平均承载槽占用 ×100 | — | ✅（O(表规模)：扫全部 buckets + 两级 groups） |
 
 **结论**：热路径周期采样用 `getStatsFast()`，只在诊断时用 `getStats()`。
 

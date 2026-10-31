@@ -13,7 +13,7 @@ zlink 内部严格按"协议纯函数层 / 引擎状态层 / 对外门面层"组
 ├────────────────────────────────────────────────────────────┤
 │ 引擎状态层  src/core/{rx,tx,tcp}/、engine_session_api、    │
 │   engine_event、engine_timer、engine_flow_cache、          │
-│   dos_protection、flow_ctrl、resource、validation          │
+│   dos_protection、flow_ctrl、resource                      │
 │   - 通过 `self: anytype` 参数接收 Engine，不反向 import    │
 ├────────────────────────────────────────────────────────────┤
 │ 协议纯函数层  src/l2/、src/l3/、src/l4/、src/cc/           │
@@ -69,8 +69,8 @@ zlink 内部严格按"协议纯函数层 / 引擎状态层 / 对外门面层"组
     │ 边界校验（data_off/data_len vs buf_len），非法帧计入 rx_dropped_invalid_frame
     │ 软件预取 frames[i+2]
     ▼
-  processFrameBatch (engine_rx_batch.zig)  ── 每轮 64 帧向量化路径（64 为字面量；
-                                             BATCH_SIZE 只控制 ingestBatch 的组批深度）
+  processFrameBatch (engine_rx_batch.zig)  ── 每轮 BATCH_SEGMENT_LIMIT（= 64）帧向量化路径；
+                                             BATCH_SIZE 只控制 ingestBatch 的组批深度
     │ FastParser (engine_rx_parser.zig)    ── SIMD/硬件卸载加速的以太网+IPv4+TCP 一次解析
     │ last_flow 四元组快速匹配              ── 命中即跳过查表（RxRuntime.last_flow_*）
     │ Tcp/UdpRxFlowCache                   ── 8 路组相联四元组→ConnHandle 缓存
@@ -166,7 +166,7 @@ zlink 内部严格按"协议纯函数层 / 引擎状态层 / 对外门面层"组
   经 `build_options` 传入 [core/batch.zig](../../src/core/batch.zig)）。
   ⚠️ 它只决定 `ingestBatch` 的**组批深度**（`engine_rx.zig:302` 的
   `valid_frames: [BATCH_SIZE]` 缓冲，收齐即刷一次）；
-  `processFrameBatch` 内部另按**硬编码 64** 分段（`count = @min(frames.len, 64)`，
+  `processFrameBatch` 的向量化段宽是另一个符号 `BATCH_SEGMENT_LIMIT = 64`（`count = @min(frames.len, BATCH_SEGMENT_LIMIT)`，
   尾段递归处理），因此 `-Dbatch_size=128` **不会**把单轮向量化组大小拉到 128。
 - 热/冷数据分离：`PacketBufHot` 严格 64 字节 cache line 对齐（见 [09](09-memory-timer.md)）；
   TCP 会话热字段前置消除 cache miss（git 历史 `af461b4`）。

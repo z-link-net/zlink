@@ -79,7 +79,7 @@ zlink (L2-L4 协议栈、SessionTable、状态机、定时器、内存池)
 | 分级 | 符号 | 含义 |
 |------|------|------|
 | `[FROZEN]` | `Engine`、`Event`、`ConnHandle`、`ListenerHandle` | 禁止重命名或修改基本借用生命周期契约 |
-| `[STABLE]` | `Config`/`defaultConfig`/`validateConfig`/`calculateMemorySize`、协议模块、`TcpState` 等会话类型、`validation` | 接口稳定，字段语义可能微调 |
+| `[STABLE]` | `Config`/`defaultConfig`/`validateConfig`/`calculateMemorySize`、协议模块、`TcpState` 等会话类型 | 接口稳定，字段语义可能微调 |
 | `[INTERNAL]` | `batch`、`mem_pool`、`tcp_rtx`、`session_table`、`tcp_table`、`udp_table`、`engine_tcp`、`engine_session_api` | 内部使用，随时变更 |
 | 顶层收口 | `zlink.setPendingTx` | 下游（zlstack 等）排队待发 TX 帧的**唯一推荐入口**，勿按内部文件名引用 |
 

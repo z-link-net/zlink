@@ -1,7 +1,7 @@
 # zlink 文档索引（INDEX）
 
 > 本文件是 zlink 全部文档的统一导航入口。
-> 最近更新：2026-10-30（新增 Repo Wiki 文档集；同日补充 13~18 章，并新增第 19 章数据流图解、第 20~22 章 ARP 内存安全/ECN/日志降级）。
+> 最近更新：2026-10-31（fix-plan Phase 4 完成 + F-17 碰撞统计修复：ZL-07~ZL-16 + 剩余 5 个配置字段，测试 286/286；全仓 P0/P1/P2 已清零）。
 
 ## Repo Wiki（基于源码核查的实现事实文档）
 
@@ -32,25 +32,9 @@
 | 21 ECN 显式拥塞通知 | [wiki/21-ecn-explicit-congestion.md](wiki/21-ecn-explicit-congestion.md) |
 | 22 日志降级与热路径性能优化 | [wiki/22-log-derating-hotpath.md](wiki/22-log-derating-hotpath.md) |
 
-## 既有设计文档（中文 / 英文对照）
+## 修复规划
 
-| 编号 | 主题 | 中文 | 英文 |
-|------|------|------|------|
-| 01 | 使用指南 | [01_guide.md](01_guide.md) | [01_guide_en.md](01_guide_en.md) |
-| 02 | 架构设计 | [02_architecture.md](02_architecture.md) | [02_architecture_en.md](02_architecture_en.md) |
-| 03 | API 参考 | [03_api.md](03_api.md) | [03_api_en.md](03_api_en.md) |
-| 04 | 代码风格 | [04_code-style.md](04_code-style.md) | [04_code-style_en.md](04_code-style_en.md) |
-| 05 | 限制 | [05_limits.md](05_limits.md) | [05_limits_en.md](05_limits_en.md) |
-| 06 | 测试 | [06_testing.md](06_testing.md) | [06_testing_en.md](06_testing_en.md) |
-| 07 | 时序图 | [07_sequence-diagrams.md](07_sequence-diagrams.md) | [07_sequence-diagrams_en.md](07_sequence-diagrams_en.md) |
-| 08 | 状态机 | [08_state-machines.md](08_state-machines.md) | [08_state-machines_en.md](08_state-machines_en.md) |
-| 09 | 发布流程 | [09_release-process.md](09_release-process.md) | [09_release-process_en.md](09_release-process_en.md) |
-| 10 | 贡献指南 | [10_contributing.md](10_contributing.md) | [10_contributing_en.md](10_contributing_en.md) |
-| 11 | 调优 | [11_tuning.md](11_tuning.md) | [11_tuning_en.md](11_tuning_en.md) |
-| 12 | 外部接入 | [12_external_integration.md](12_external_integration.md) | [12_external_integration_en.md](12_external_integration_en.md) |
-| 13 | API 对齐 | [13_api-alignment.md](13_api-alignment.md) | [13_api-alignment_en.md](13_api-alignment_en.md) |
-| 14 | 包处理流程 | [14_flow-packet-processing.md](14_flow-packet-processing.md) | [14_flow-packet-processing_en.md](14_flow-packet-processing_en.md) |
-| 15 | TCP 状态机流程 | [15_flow-tcp-state-machine.md](15_flow-tcp-state-machine.md) | [15_flow-tcp-state-machine_en.md](15_flow-tcp-state-machine_en.md) |
+- [fix-plan.md](fix-plan.md) — 全部已核实缺陷的分级（P0/P1/P2）、逐项证据与修复方案、验收门禁、实施分期与风险回滚（P0/P1/P2 均已清零，F-1~F-23 全部已修复，2026-10-31）
 
 ## 体系级文档（位于工作区根 docs/）
 
@@ -59,9 +43,9 @@
 - [pressure_testing_methodology.md](../../docs/pressure_testing_methodology.md) — 压测方法论
 - [regression-test-guide.md](../../docs/regression-test-guide.md) — 回归测试指南
 
-## 两类文档的分工
+## 文档唯一来源
 
-- **Wiki（wiki/）**：实现事实与代码地图——每个结论标注源码出处，随代码演进维护；
-- **设计文档（编号 01~15）**：方案、流程与图示——偏设计意图与完整图景。
+- **`wiki/` 是 zlink 唯一的实现事实来源**：每条结论都标注源码出处，与代码同批维护；
+- 旧版编号文档 `docs/01_guide.md` ~ `docs/15_flow-tcp-state-machine.md`（中英共 30 篇，写于 2026-07）已于 2026-10-31 **全部删除**：它们与当前实现大量不一致（文件路径、调用链、状态机细节均已漂移），并与 wiki 形成双重事实来源。其中的有效图景已收敛到 [wiki/19 数据流](wiki/19-dataflow-diagrams.md)、[wiki/06 TCP 状态机](wiki/06-tcp-stack.md)、[wiki/02 架构](wiki/02-architecture.md) 等篇目。
 
-发现两者与源码不一致时，以源码为准，并按 [wiki/12 §2 扩展准入条件](wiki/12-limitations-roadmap.md) 同步修正文档。
+发现文档与源码不一致时，以源码为准，并按 [wiki/12 §2 扩展准入条件](wiki/12-limitations-roadmap.md) 同步修正文档。

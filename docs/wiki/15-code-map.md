@@ -2,37 +2,38 @@
 
 [← 返回 Wiki 首页](Home.md)
 
-> 全部数字由 `wc -l` 实测（2026-10-30）：**76 个 .zig 文件、约 30,839 行**（`src/` 下；
-> 另加 `tests/` 2,876 行、`benchmark/` 1,028 行）。
+> 全部数字由 `wc -l` 实测（2026-10-31，F-17 修复后重测）：**75 个 .zig 文件、约 32,260 行**（`src/` 下；
+> 较 2026-10-30 的 76 文件/30,839 行少的 1 个文件是删除的 `core/validation.zig`）；
+> 另加 `tests/` 2,876 行、`benchmark/` 1,028 行。
 > 行数随代码演进会变，**职责描述比行数更可靠**。
 
 ## 1. 目录总览
 
 | 目录 | 文件数 | 行数 | 职责 |
 |------|-------|------|------|
-| `src/`（顶层） | 2 | 205 | `lib.zig` 公共导出面、`main.zig` 占位入口 |
-| `src/core/` | 24 | 8,884 | 引擎门面、配置、事件、统计、探针、DoS/流控/资源 |
-| `src/core/rx/` | 4 | 1,776 | RX 批处理流水线（批/帧/解析） |
-| `src/core/tx/` | 2 | 528 | TX 环取帧与兼容序列化 |
-| `src/core/tcp/` | 4 | 3,057 | TCP 引擎胶水（收/发/SYN Cookie/ECN） |
-| `src/l2/` | 2 | 900 | 以太网、ARP（含 pending_queue 泄漏防护） |
-| `src/l3/` | 10 | 4,332 | IPv4/IPv6/ICMP/NDP/路由/重组 |
+| `src/`（顶层） | 2 | 199 | `lib.zig` 公共导出面、`main.zig` 占位入口 |
+| `src/core/` | 23 | 9,617 | 引擎门面、配置、事件、统计、探针、DoS/流控/资源 |
+| `src/core/rx/` | 4 | 1,881 | RX 批处理流水线（批/帧/解析） |
+| `src/core/tx/` | 2 | 544 | TX 环取帧与兼容序列化 |
+| `src/core/tcp/` | 4 | 3,055 | TCP 引擎胶水（收/发/SYN Cookie/ECN） |
+| `src/l2/` | 2 | 929 | 以太网、ARP（含 pending_queue 泄漏防护） |
+| `src/l3/` | 10 | 4,737 | IPv4/IPv6/ICMP/NDP/路由/重组 |
 | `src/l4/` | 1 | 141 | L4 校验和公共库 |
-| `src/l4/tcp/` | 9 | 2,808 | TCP 协议实现（状态机/乱序/重传/SACK/DSACK/Cookie） |
+| `src/l4/tcp/` | 9 | 2,837 | TCP 协议实现（状态机/乱序/重传/SACK/DSACK/Cookie） |
 | `src/l4/udp/` | 1 | 177 | UDP 解析/写出/校验和 |
-| `src/session/` | 6 | 3,938 | 会话表、类型、交付队列（含 ECN 字段） |
+| `src/session/` | 6 | 3,960 | 会话表、类型、交付队列（含 ECN 字段） |
 | `src/mem/` | 3 | 1,294 | 缓冲、slab 池、SPSC 环 |
 | `src/timer/` | 2 | 1,110 | 时间轮 + 到期堆 |
-| `src/cc/` | 6 | 1,731 | NewReno 之外的高级 CC（BBRv1/v2、估计器、Pacer） |
+| `src/cc/` | 6 | 1,779 | NewReno 之外的高级 CC（BBRv1/v2、估计器、Pacer） |
 
 ## 2. 入口与门面（`src/`、`src/core/`）
 
 | 文件 | 行 | 职责 | Wiki 章节 |
 |------|----|------|----------|
-| `lib.zig` | 186 | 公共 API 导出面（`[FROZEN]`/`[STABLE]`/`[INTERNAL]` 分区），`setPendingTx` 顶层收口 | [03](03-engine-api.md) |
+| `lib.zig` | 180 | 公共 API 导出面（`[FROZEN]`/`[STABLE]`/`[INTERNAL]` 分区），`setPendingTx` 顶层收口 | [03](03-engine-api.md) |
 | `main.zig` | 19 | 占位可执行入口（仅打印提示，非运行时） | — |
-| `core/engine.zig` | 619 | `Engine` 结构 + 全部 `pub fn` 门面（78 个） | [02](02-architecture.md)、[03](03-engine-api.md) |
-| `core/engine_init.zig` | 242 | 运行时状态分配与初始化（含 ARP pending_free_fn 注入） | [02](02-architecture.md) §2、[20](20-arp-memory-safety.md) §2 |
+| `core/engine.zig` | 710 | `Engine` 结构 + 全部 `pub fn` 门面（78 个） | [02](02-architecture.md)、[03](03-engine-api.md) |
+| `core/engine_init.zig` | 244 | 运行时状态分配与初始化（含 ARP pending_free_fn 注入、IPv4/IPv6 重组缓冲） | [02](02-architecture.md) §2、[20](20-arp-memory-safety.md) §2 |
 | `core/engine_session_api.zig` | 1,908 | 会话 API 实现：accept/connect/send/recv/close、pushEvent（critical 覆盖） | [03](03-engine-api.md) §4、[13](13-observability.md) §5 |
 | `core/engine_event.zig` / `engine_event_q.zig` | 81 / 89 | 单线程无锁事件轮询、环形事件队列原语 | [13](13-observability.md) §5 |
 | `core/engine_flow_cache.zig` | 288 | RX 流查找缓存（flow cache / last-flow） | [02](02-architecture.md) §3、[05](05-session-table.md) §4 |
@@ -40,27 +41,28 @@
 | `core/engine_probe.zig` | 91 | `PerfProbe` 分段计时结构 | [13](13-observability.md) §4 |
 | `core/engine_stats.zig` | 50 | 活跃会话/监听器计数查询 | [13](13-observability.md) §2.4 |
 | `core/engine_timer.zig` / `engine_time.zig` | 94 / 101 | 定时器推进与时间预算 | [09](09-memory-timer.md) |
-| `core/engine_helpers.zig` | 69 | `MAX_PENDING_EVENTS`、`eventCapacity` 等常量/辅助 | [04](04-config.md)、[13](13-observability.md) §5 |
-| `core/engine_test.zig` | 2,650 | 引擎单测（占 core 层 30%） | [10](10-build-testing.md) |
-| `core/config.zig` | 438 | `Config` 全字段 + `validate()` + `calculateMemorySize()` | [04](04-config.md) |
+| `core/engine_helpers.zig` | 203 | `MAX_PENDING_EVENTS`/`eventCapacity`、`tsoSegmentPayload`、**`localMss`/`synOptionLayout`/`writeSynOptions`（TCP 握手 MSS/WS/SACK 的唯一来源）** | [04](04-config.md)、[06](06-tcp-stack.md) §9.4、[13](13-observability.md) §5 |
+| `core/engine_test.zig` | 3,318 | 引擎与集成单测（含 IPv4/IPv6 分片、MSS/WS 握手、ICMP 差错、配置接线端到端用例） | [10](10-build-testing.md) |
+| `core/config.zig` | 512 | `Config` 全字段 + `validate()` + `calculateMemorySize()` | [04](04-config.md) |
 | `core/types.zig` | 212 | `Error`、地址/端口类型、协议枚举、`EcnField` | [03](03-engine-api.md)、[21](21-ecn-explicit-congestion.md) §2 |
 | `core/traits.zig` | 210 | `CongestionControl` vtable、`Platform` 平台抽象 | [07](07-congestion-control.md)、[11](11-integration.md) |
 | `core/event.zig` | 15 | 事件边界 re-export（`Event`/`Stats`/`TxFrameMeta`） | [13](13-observability.md) |
 | `core/handles.zig` | 13 | `ConnHandle`/`ListenerHandle` 定义 | [05](05-session-table.md) §1 |
 | `core/deadline.zig` | 13 | `Deadline` 返回类型 | [03](03-engine-api.md) §3 |
-| `core/batch.zig` | 402 | 批处理通用逻辑 | [02](02-architecture.md) §8 |
+| `core/batch.zig` | 418 | 批处理通用逻辑（`BATCH_SIZE` 组批深度 + `BATCH_SEGMENT_LIMIT` 段宽） | [02](02-architecture.md) §8 |
 | `core/dos_protection.zig` | 326 | DoS 速率/半开控制 | [14](14-dos-flowcontrol.md) §2 |
 | `core/flow_ctrl.zig` | 116 | 窗口流控缩放 | [14](14-dos-flowcontrol.md) §4 |
 | `core/resource.zig` | 299 | 资源限额检查器（未接线） | [14](14-dos-flowcontrol.md) §5 |
-| `core/validation.zig` | 326 | 报文结构校验（未接线） | [14](14-dos-flowcontrol.md) §6 |
+
+> `core/validation.zig`（326 行预留库，无调用点）已于 2026-10-31 删除（fix-plan ZL-10 / §1.1 F-21），RX 结构校验在 `core/rx/engine_rx_frame.zig` 与 `engine_rx_batch.zig` 的内联检查里。
 
 ## 3. RX / TX / TCP 引擎胶水
 
 | 文件 | 行 | 职责 |
 |------|----|------|
 | `core/rx/engine_rx.zig` | 430 | RX 入口：`ingestBatch` 主流程、批失败回退 |
-| `core/rx/engine_rx_batch.zig` | 650 | 批处理与向量化（单轮固定 64 帧分段，见 [02](02-architecture.md) §8） |
-| `core/rx/engine_rx_frame.zig` | 509 | 单帧处理：L2/L3 解析 → 分发 |
+| `core/rx/engine_rx_batch.zig` | 667 | 批处理与向量化（单轮 `BATCH_SEGMENT_LIMIT` = 64 帧分段，见 [02](02-architecture.md) §8） |
+| `core/rx/engine_rx_frame.zig` | 562 | 单帧处理：L2/L3 解析 → 分发（含扩展头、分片重组、`resealL2Header`） |
 | `core/rx/engine_rx_parser.zig` | 187 | FastParser（SIMD 以太网/IP 头解析） |
 | `core/tx/engine_tx.zig` | 395 | TX 环：`flushTx`/`peekTx`/`txRingDepth` |
 | `core/tx/engine_tx_compat.zig` | 133 | 兼容序列化 `writeNextTx` + `getStats(Impl)` 汇总 |
@@ -77,15 +79,15 @@
 | 文件 | 行 | 职责 | 章节 |
 |------|----|------|------|
 | `l2/ethernet.zig` | 184 | 14 字节基础头（不做 VLAN） | [08](08-udp-l2l3.md) §2 |
-| `l2/arp.zig` | 716 | ARP 缓存、请求/应答、pending 队列重放、泄漏防护、MAX_PENDING_PACKETS | [08](08-udp-l2l3.md) §3、[20](20-arp-memory-safety.md) |
+| `l2/arp.zig` | 747 | ARP 缓存（老化时间由 `cfg.timers.arp_cache_timeout_ms` 注入）、请求/应答、pending 队列重放、泄漏防护、MAX_PENDING_PACKETS | [08](08-udp-l2l3.md) §3、[20](20-arp-memory-safety.md) |
 | `l3/ipv4.zig` | 372 | IPv4 头解析/构造、TTL、选项处理 | [08](08-udp-l2l3.md) §4 |
-| `l3/ipv6.zig` | 640 | IPv6 基础头 + 扩展头、ECN 位提取 | [08](08-udp-l2l3.md) §5 |
-| `l3/icmpv4.zig` | 94 | Echo 应答 | [08](08-udp-l2l3.md) §6 |
-| `l3/icmpv6.zig` | 1,412 | Echo/错误报文/邻居缓存/默认路由 | [08](08-udp-l2l3.md) §6 |
+| `l3/ipv6.zig` | 781 | IPv6 基础头 + 扩展头链（`parseWithExtensions`）、ECN 位提取 | [08](08-udp-l2l3.md) §5 |
+| `l3/icmpv4.zig` | 235 | Echo 应答 + Dest Unreachable / Time Exceeded 常量与构造/解析 | [08](08-udp-l2l3.md) §6 |
+| `l3/icmpv6.zig` | 1,447 | Echo/错误报文/邻居缓存（REACHABLE 期由配置注入）/默认路由 | [08](08-udp-l2l3.md) §6 |
 | `l3/ndp.zig` | 412 | 邻居发现（NS/NA/RS/RA） | [08](08-udp-l2l3.md) §7 |
-| `l3/route.zig` | 387 | 路由表（直连/默认路由） | [08](08-udp-l2l3.md) §8 |
+| `l3/route.zig` | 390 | 路由表（直连/默认路由；DXR 一级表 64 MiB 懒分配） | [08](08-udp-l2l3.md) §8 |
 | `l3/ipv4_reassembly.zig` | 451 | IPv4 分片重组 | [08](08-udp-l2l3.md) §9 |
-| `l3/ipv6_reassembly.zig` | 414 | IPv6 分片重组（已实现+单测，**引擎未实例化**） | [08](08-udp-l2l3.md) §9 |
+| `l3/ipv6_reassembly.zig` | 463 | IPv6 分片重组（已由 `Engine.rx.ipv6_reassembly` 实例化，2026-10-31） | [08](08-udp-l2l3.md) §9 |
 | `l3/iface.zig` | 21 | 接口地址/掩码/MAC 描述 | [04](04-config.md) |
 | `l3/ndp_test.zig` | 129 | NDP 单测 | [10](10-build-testing.md) |
 | `l4/checksum.zig` | 141 | 一补码（1's complement）校验和（IPv4/IPv6 伪头、SIMD 加速） | [08](08-udp-l2l3.md) §10 |
@@ -105,8 +107,8 @@
 | 文件 | 行 | 职责 | 章节 |
 |------|----|------|------|
 | `session/types.zig` | 495 | 句柄、事件、`TcpState`（11 态）、`Stats`（67 字段） | [05](05-session-table.md) §1、[13](13-observability.md) |
-| `session/common.zig` | 555 | `ProtocolTable` 泛型、8 路组相联、PortMap、WayCache | [05](05-session-table.md) §3 |
-| `session/table.zig` | 1,438 | `SessionTable` 聚合、查找 API（`find*Unified`、`*6`） | [05](05-session-table.md) §2/§4 |
+| `session/common.zig` | 587 | `ProtocolTable` 泛型、8 路组相联、PortMap、WayCache | [05](05-session-table.md) §3 |
+| `session/table.zig` | 1,404 | `SessionTable` 聚合、查找 API（`find*Unified`、`*6`）；监听器统计复用 TCP 表 | [05](05-session-table.md) §2/§4 |
 | `session/tcp_table.zig` | 772 | TCP 会话热/冷字段、监听器表、重传/TLP 定时器 ID、ECN 字段 | [05](05-session-table.md)、[06](06-tcp-stack.md)、[21](21-ecn-explicit-congestion.md) §3 |
 | `session/udp_table.zig` | 233 | UDP 会话表 | [05](05-session-table.md) §2 |
 | `session/deliver.zig` | 448 | 每连接接收队列、`clonePayloadToStableBuffer`、读就绪判定 | [05](05-session-table.md) §6 |

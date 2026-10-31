@@ -15,7 +15,7 @@
 
 | 选项 | 默认 | 说明 |
 |------|------|------|
-| `-Dbatch_size=N` | 64 | `ingestBatch` 的**组批深度**（`core/batch.zig` 的 `BATCH_SIZE`）；注意 `processFrameBatch` 内部另按硬编码 64 分段，调大该项不会拉大单轮向量化组大小（见 [02](02-architecture.md) §8） |
+| `-Dbatch_size=N` | 64 | `ingestBatch` 的**组批深度**（`core/batch.zig` 的 `BATCH_SIZE`）；`processFrameBatch` 的向量化段宽是另一个独立的固定量 `BATCH_SEGMENT_LIMIT = 64`，调大该项不会拉大单轮向量化组大小（见 [02](02-architecture.md) §8） |
 | `-Doptimize=...` | Debug | 测试/基准可按 step 覆盖（perf 类步骤内置 ReleaseFast 变体） |
 | `-Dtest-filter=...` | - | 单元测试/集成/性能测试的名称过滤 |
 | `zig build run` | - | 运行 demo |
@@ -26,7 +26,7 @@
 
 | step | 内容 |
 |------|------|
-| `test` | 单元测试（README 口径 231 项；含 engine_test 2650 行、bbr_test、scoreboard_test、ndp_test 等） |
+| `test` | 单元测试（当前 **286** 项；含 engine_test 3,318 行、engine_helpers、bbr_test、scoreboard_test、ndp_test 等） |
 | `test-integration` | [tests/integration_test.zig](../../tests/integration_test.zig)：23 项协议端到端（三次握手/关闭/乱序/边界/错误路径/内存泄漏/批量帧/SYN 洪水） |
 | `test-fuzz-smoke` | [tests/fuzz.zig](../../tests/fuzz.zig) 模糊冒烟 |
 | `test-fuzz-corpus` | 确定性结构化 fuzz 语料回归（固定 seed，仅 `"fuzz structured"` 过滤器，无需 libFuzzer 运行时即可 CI 复现） |

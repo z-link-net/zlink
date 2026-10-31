@@ -112,7 +112,7 @@
 | direct benchmark | `bench-*-direct` 系列，真实路径压测，作为性能基线口径 |
 | `zig test` 型基准 | `tests/perf_test.zig`，仅作兼容回归参考 |
 | fail-closed 门禁 | `script/ci_gate.sh`，任一阶段失败即整体失败 |
-| 批处理 | `ingestBatch` 按 `BATCH_SIZE`（`-Dbatch_size`，默认 64）收齐即刷；`processFrameBatch` 自身另按硬编码 64 分段 |
+| 批处理 | `ingestBatch` 按 `BATCH_SIZE`（`-Dbatch_size`，默认 64）收齐即刷；`processFrameBatch` 自身的向量化段宽是另一符号 `BATCH_SEGMENT_LIMIT`（固定 64） |
 
 ## 9. 相关章节
 

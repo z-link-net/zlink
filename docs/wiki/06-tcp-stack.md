@@ -174,8 +174,8 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 | `tcp_tw_reuse` | `true` | ✅ | TIME_WAIT 快速复用，且**只对 IPv4 生效**（`engine_tcp`：1918/2165/2308）|
 | `tcp_init_rto_ms` | 200 | ✅ | 初始 RTO，也是 connect/SYN 侧定时器基准（`engine_session_api`：228/477/501）|
 | `tcp_persist_interval_ms` | 1000 | ✅ | 零窗 persist 探测间隔（`engine_helpers`：56）|
-| `arp_cache_timeout_ms` | 60000 | ❌ | `ArpCache` 用硬编码 30s（[08](08-udp-l2l3.md) §3）|
-| `ndp_cache_timeout_ms` | 60000 | ❌ | 全仓无读取点，NDP 用 `NdpConstants` 硬编码（[08](08-udp-l2l3.md) §7）|
+| `arp_cache_timeout_ms` | 60000 | ✅ | 注入 `ArpCache.timeout_ns`（`engine_init`），3 处 `expires_at_ns` 按它计算（[08](08-udp-l2l3.md) §3）|
+| `ndp_cache_timeout_ms` | 60000 | ✅ | 注入 `NeighborCache.reachable_time_ns`（RFC 4861 REACHABLE_TIME），7 处 `expires_ns` 按它计算（[08](08-udp-l2l3.md) §7）|
 
 ### 9.2 `Config.tcp`（`TcpConfig`，22 个字段）
 
@@ -186,12 +186,12 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 |---|---|---|---|
 | `max_retrans` | 5 | ✅ | RTO 重传次数上限，超限断链（仅 `engine_session_api`：178/244 两处）|
 | `max_rx_window_bytes` | 1048576 | ✅ | 通告窗口上限（1 MiB），经 `scaleWindowBytes` 与队列长度折算 |
-| `rcv_wscale` | 7 | ⚠️ | 我方通告的缩放因子：**但仅当 `enable_sack=true` 时才写入 SYN/SYN-ACK**（见 §9.4）|
+| `rcv_wscale` | 7 | ✅ | 我方通告的缩放因子，同时也是本地接收窗口的缩放依据；`>0` 时 SYN/SYN-ACK 带 WS 选项，`=0` 时不发 WS（见 §9.4）|
 | `max_ooo_bytes`（`tables`） | 1048576 | ✅ | 乱序缓冲字节上限；**在 `TableConfig` 而非 `TcpConfig`** |
 | `ooo_mode` | `bitmap_segmented` | ✅ | `list` / `fast_slots` / `bitmap_segmented` 三路均已实现（`processRxData` 的 `switch`）|
-| `enable_sack` | true | ✅ | SACK 收发 + scoreboard；**同时门控 SYN-ACK 的 MSS/WS/SACK 整块选项** |
+| `enable_sack` | true | ✅ | SACK 收发 + scoreboard；**仅门控 SACK-Permitted 选项**，不再影响 WS/MSS（§9.4）|
 | `enable_delayed_ack` | true | ✅ | 作为 `noteDeliveredDataAck(..., !enable_delayed_ack)` 的"立即 ACK"开关 |
-| `default_mss` | 1460 | ⚠️ | **半接线**：只喂给 `initCc()` 作 CC 的 MSS；不分段、不写 MSS 选项（§9.4）|
+| `default_mss` | 1460 | ⚠️ | **只作 CC 初值**：喂给 `initCc()`；分段上限改为 `snd_mss`（§9.4）|
 | `default_ctrl_window` | 65535 | ✅ | SYN-ACK 通告窗口 + `snd_wnd` 回退值 |
 | `rx_fastpath_enabled` | true | ✅ | 门控 header prediction（`engine_tcp`：1825）|
 | `tx_inline_payload_cap` | 1500 | ✅ | 与 `iface.mtu` 取 min 得 `tsoSegmentPayload`，也是内联上限 |
@@ -201,8 +201,8 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 | `enable_prr` | false | ✅ | 作为参数传入 CC 的 ACK/丢包回调，门控 PRR（[07](07-congestion-control.md) §2）|
 | `enable_tlp` / `tlp_max_probes` | false / 2 | ✅ | 尾丢失探测；超出升级为 RTO |
 | `gro_max_merge_segs` | 8 | ✅ | 栈内软聚合单次最大合并段数（0=禁用）|
-| `enable_nagle` | false | ❌ | **死字段**：收发路径无读取点，实现里不存在 Nagle 合流（[04](04-config.md) §9）|
-| `init_cwnd_segments` | 10 | ❌ | 只有定义与校验；初始 cwnd 由 CC 实现硬编码（NewReno `10×MSS`、BBR `DEFAULT_INITIAL_CWND_SEGMENTS`）|
+| `enable_nagle` | false | ❌ | **Nagle 未实现**：收发路径无读取点；2026-10-31 起置 `true` 会被 `validate()` 以 `NotSupported` 拒绝（[04](04-config.md) §9）|
+| `init_cwnd_segments` | 10 | ✅ | 建连初值：`TcpSession.initCc(algo, mss, now_ns, init_cwnd_segments)` → `Bbr/Bbr2/NewReno.initWithCwnd`（`mss × 段数`）；各 CC 保存 `init_cwnd_segments` 字段，`ccInit` 重置时复用；传 0 回退算法默认（[04](04-config.md) §5）|
 
 ### 9.3 `DosProtectionConfig.timeout`（[dos_protection.zig](../../src/core/dos_protection.zig)：29）
 
@@ -226,34 +226,38 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 > 结论：想调超时/限速，**先确认字段是否被读取**；当前唯一真正生效的 DoS 阈值是
 > `tcp_syn_timeout_ms` 与四个速率上限，且它们只能改源码。
 
-### 9.4 半接线字段与耦合陷阱
+### 9.4 握手选项（MSS / WS / SACK）的接线现状
 
-有些字段确实"有读取点"，但读的地方不是你以为的地方，或者与其他开关绑死：
+2026-10-31 的 ZL-03/ZL-04 已把“线上选项”与“本地会话状态”收成同一来源：
+[engine_helpers.zig](../../src/core/engine_helpers.zig) 的 `synOptionLayout(cfg, v6)` 返回
+`{ len, mss, wscale, sack }`，`writeSynOptions()` 只消费它；SYN-ACK（v4/v6 快路径与
+Cookie 路径）与 `TcpSession` 的 `rcv_wscale` / `wscale_ok` / `snd_mss` 都取自它。
 
-1. **`default_mss` 管不到实际段长**。它只作为 `initCc(algo, default_mss, now)` 的入参（5 处），
-   影响 cwnd 折算与 pacer 速率；真正分段上限是 `iface.mtu - 40` 再与
-   `tx_inline_payload_cap` 取 min（`engine_helpers.tsoSegmentPayload`）。想改段长改 **`iface.mtu`**。
-2. **不遵守对端 MSS**。对端 MSS 被解析进 `tcp.view.mss`（[tcp.zig](../../src/l4/tcp/tcp.zig)：83/136），
-   但全仓无消费点；我方 SYN/SYN-ACK 的 MSS 选项写死 `0x05B4`（1460），既不看 `default_mss`
-   也不看 MTU（`tcp_syn_cookie_handler.zig`：161-164 与 250-253）。对端 MSS 较小时会超额发送。
-3. **`enable_sack=false` 会连带关掉窗口缩放**。SYN/SYN-ACK 的 12 字节选项块
-   （MSS + NOP + WS + SACK-Permitted + NOP×2）整体在 `if (enable_sack)` 内，
-   所以关 SACK 时 WS 也不会通告；但会话状态依然置 `wscale_ok = true` 且
-   `snd_wscale = cfg.rcv_wscale`（`engine_tcp`：2197-2202、2336-2341），
-   于是对端窗口被错误左移 7 位（×128）→ **发送量远超对端可接收**。
-4. **被动打开不读对端的 WS 值**。全文件只有主动打开处（`engine_tcp`：1483）读 `tcp.wscale`；
-   被动打开路径（2199/2338）直接把 `snd_wscale` 写成本地 `rcv_wscale`，
-   对端缩放因子非 7（或未协商）时窗口换算错误，也偏离 RFC 7323 §2 对 `SND.WSCALE` 的定义。
+1. **`default_mss` 仍然不是分段依据**。它只作为 `initCc(algo, default_mss, now)` 的入参，
+   影响 cwnd 折算与 pacer 速率；实际分段上限是 `snd_mss`（见第 2 条），本端 MSS 由
+   `localMss(cfg, v6) = min(mtu − 40 / 60, tx_inline_payload_cap)` 决定。想改段长改 **`iface.mtu`**。
+2. **对端 MSS 已被消费**。`parseTcpOptions` 现在解析 MSS(2)/WS(3)（`ParsedTcpOptions.mss/wscale`），
+   `TcpParsedMeta` 透传给合成的 `TcpView`，主动打开在 SYN-ACK 时收敛
+   `peer_mss = 对端值`、`snd_mss = min(local_mss, peer_mss)`；普通发送、TSO 分段、
+   `sendExternal` 三路都按 `snd_mss` 压缩单段。
+3. **`enable_sack` 只管 SACK**。WS 是否通告改由 `rcv_wscale > 0` 决定，
+   因此 `enable_sack=false` 不再连带关掉窗口缩放；反之 `rcv_wscale=0` 时 SYN-ACK 只有 MSS 选项
+   （4 字节头），会话 `wscale_ok=false`、`snd_wscale=0`。
+4. **被动打开的对端 WS/MSS 按未知处理**（设计取舍，非缺陷）。SYN Cookie 是 32 位纯
+   SipHash，没有冗余位可编码对端参数，ACK 完成时只能 `snd_wscale = 0`（按未缩放的
+   16 位窗口解读，**只会低估、不会超发**）与 `peer_mss = 0`（发送用本端 MSS）。
+   要精确对齐 Linux（cookie 里嵌 WS/MSS 位）属后续项，见 [12](12-limitations-roadmap.md) §1 第 11 条。
 
-> 实践建议：保持 `enable_sack = true`；`rcv_wscale` 与对端对称使用（双方都是 7 时上述偏差恰好被掩盖）；
-> 混合环境（Linux/Windows 默认 WS=7，但部分嵌入式栈为 0）需先验证窗口行为后再上量。
+> 实践建议：混合环境（Linux/Windows 默认 WS=7，部分嵌入式栈为 0）下，被动打开侧看到
+> 的发送窗口是“未缩放值”，吞吐上限受对端 16 位窗口限制；对端主动连接时如需大窗口，
+> 应让本端作为**主动打开方**（或后续把 WS 编进 cookie）。
 
 ## 10. 时序图与状态图资源
 
-原有设计文档含完整序列图与状态迁移图：
-[07_sequence-diagrams.md](../07_sequence-diagrams.md)、
-[08_state-machines.md](../08_state-machines.md)、
-[15_flow-tcp-state-machine.md](../15_flow-tcp-state-machine.md)。
+旧的编号设计文档（`docs/07_sequence-diagrams.md`、`docs/08_state-machines.md`、
+`docs/15_flow-tcp-state-machine.md`）已于 2026-10-31 删除——它们与当前实现的文件路径
+和调用链已漂移。状态枚举与迁移表即本章 §2（`transition(...)` 是唯一入口）；
+端到端报文时序见 [19 数据流图解](19-dataflow-diagrams.md)。
 
 RFC 对应关系、配置门控开关与默认值汇总见 [16 协议合规矩阵](16-protocol-compliance.md)。
 

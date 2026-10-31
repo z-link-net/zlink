@@ -18,7 +18,6 @@
 | `tcp` | `TcpConfig` | 见下 | TCP/ICMP 协议参数 |
 | `reassembly` | `ReassemblyConfig` | 见下 | IP 分片重组 |
 | `hash_seed` | `?[16]u8` | `null` | 会话哈希种子（null 时平台随机，防哈希注入攻击） |
-| `enable_stats` | `bool` | `true` | ⚠️ **死字段**：全仓无读取点，统计始终收集（`getStats()` 不受其影响） |
 | `debug_mode` | `bool` | `false` | 调试模式 |
 | `single_threaded` | `bool` | `true` | Engine 与 App 同线程时移除 SPSC 环原子操作 |
 | `offload` | `OffloadConfig` | 见下 | 硬件卸载协商 |
@@ -28,9 +27,9 @@
 
 | 字段 | 默认 | 约束与实际生效性 |
 |------|------|------|
-| `buffer_size` | 2048 | ⚠️ **未接线**：仅参与范围校验；池实际用 `BUFFER_SIZE_2048/512/256` 常量 |
-| `max_buffers` | 98304（三级池总和 32768×3） | ⚠️ **未接线**：仅参与范围校验（`calculateMemorySize` 也用 `pool_size_*`，不读此值） |
-| `prealloc_buffers` | 同 `max_buffers` | ⚠️ **未接线**：`Pool.initWithConfig` 只读 `pool_size_*` 与 `packet_headroom` |
+| `buffer_size` | 2048 | ✅ **校验基准**（2026-10-31 定性）：slab 尺寸固定 `BUFFER_SIZE_2048`，本字段只约束 `packet_headroom < buffer_size` |
+| `max_buffers` | 98304（三级池总和 32768×3） | ✅ **已接线**（2026-10-31）：`validate()` 强制等于 `pool_size_2048 + pool_size_512 + pool_size_256` |
+| `prealloc_buffers` | 同 `max_buffers` | ✅ **已接线**（2026-10-31）：固定 slab 是全量预分配，`validate()` 强制等于 `max_buffers` |
 | `pool_size_2048/512/256` | 各 32768 | 三级 slab 容量（[mem/pool.zig](../../src/mem/pool.zig) `DEFAULT_POOL_SIZE_*`） |
 | `packet_headroom` | 128 | 必须 < `buffer_size` |
 
@@ -42,7 +41,7 @@
 |---|---|---|---|
 | `max_tcp_conn` | 131072（测试构建 1024） | `tcp_slot_count = nextPow2AtLeast(值)`，hot/cold 各分配这么多项；⚠️ **监听器也从同一池 alloc** | ⚠️ 向上取整；可建连接 = 槽位 − 监听器数 |
 | `max_udp_sessions` | 131072 | `udp_slot_count = nextPow2AtLeast(值)`；索引桶与 TCP **共用同一个 `table_size`** | ⚠️ 向上取整；UDP 表也按 TCP+UDP 总和×4 分桶 |
-| `max_listeners` | 4096 | 只用于 `listener_buckets`（`nextPow2(值×4)`）与 `listener_groups`（`表尺寸/16`）、v6 `PortMap` | ❌ 前两者**无人读取**（仅 alloc/memset/free）；监听器实际配额看 `max_tcp_conn` |
+| `max_listeners` | 4096 | ✅ 监听器配额：`listen()/listen6()` 用 `countActiveListeners >= 值` 前置拦截；v6 监听器 `PortMap` 按 `nextPow2(值×2)` 定容（2026-10-31 删除了两个只 alloc/memset/free 的死数组） | ✅ 自 2026-10-31 起语义明确；但监听器仍从 TCP 槽位池 `alloc()`，可建连接数 = `max_tcp_conn` − 监听器数 |
 | `max_pending_accepts` | 256 | 入队限长 `min(值, 65536)`；backlog 环**按该值定容**（`std.math.clamp(值, 1, 65536)`，首次入队时 `page_allocator` 分配）| ✅ 内存与配置成比例：≈68 B × 值/监听器（默认 256 → ≈17 KiB；曾固定 65536 项 ≈4.25 MiB）|
 | `max_pending_tx` | 4096 | `ringCapacity()` 直接返回该值 → `SpscRing.initWithOpt` 分配 `值×8B` 页对齐区 | ✅ 必须 2 的幂（`validate()` 与运行时双重检查）|
 | `max_ooo_bytes` | 1 MiB | 传入 `processRxData`；三种 ooo 模式插入前都做 `ooo_bytes + len > 值` 检查 | ✅ |
@@ -62,8 +61,8 @@
 2. **accept backlog 的内存曾与配置无关**（**已修复**）。`ensureBacklogSlice()` 在第一个 SYN 入队时
    分配 `clamp(max_pending_accepts, 1, 65536)` 项，单项 `sizeOf(PendingAccept)` 为 67 B、对齐后 68 B；
    默认 256 → **≈17 KiB/监听器**，而此前固定 65536 项（**≈4.25 MiB**）。
-   它仍走 `std.heap.page_allocator` 且不计入 `calculateMemorySize()`，所以按上限 65536 配置时
-   1000 个监听器仍约 4.2 GB——预算需自行加项（见 §8）。
+   自 2026-10-31 起该项已进入 `calculateMemorySize()`（§8 的 accept backlog 行），
+   按上限 65536 配置时仍会线性放大（1000 个监听器 ≈ 4.2 GB）——预估预算时按实际值算。
 3. **`max_rx_frames_per_conn` 的 u16 陷阱**（**已修复**）。它经 `@intCast` 传给 `u16` 形参；
    65536 是 2 的幂、曾能过 `validate()`，却超出 `u16` 表示范围。
    安全上限是 **32768**，`validate()` 自 2026-10-30 起对更大值直接返回 `Error.Invalid`。
@@ -78,8 +77,8 @@
 | `tcp_msl_ms` | 30000 | TIME_WAIT = 2MSL |
 | `tcp_tw_reuse` | `true` | TIME_WAIT 端口快速复用（类 Linux `tcp_tw_reuse`） |
 | `tcp_init_rto_ms` | 200 | TCP 初始 RTO |
-| `arp_cache_timeout_ms` | 60000 | ⚠️ **未接线**：`ArpCache` 用模块内硬编码 30s，改此项无效（见 [08](08-udp-l2l3.md) §3）|
-| `ndp_cache_timeout_ms` | 60000 | ⚠️ **死字段**：全仓无读取点，NDP 用 `NdpConstants` 硬编码（见 [08](08-udp-l2l3.md) §7）|
+| `arp_cache_timeout_ms` | 60000 | ✅ **已接线**（2026-10-31）：注入 `ArpCache.timeout_ns`，3 处 `expires_at_ns` 均按它计算；`gc()` 与 `lookup()` 同步生效。改小即缩短老化，传 0 回退默认 30s（见 [08](08-udp-l2l3.md) §3）|
+| `ndp_cache_timeout_ms` | 60000 | ✅ **已接线**（2026-10-31）：映射为 `NeighborCache.reachable_time_ns`（RFC 4861 REACHABLE_TIME），7 处 `expires_ns` 均按它计算。默认 60s 比 RFC 建议的 30s 更长（邻居可达期更宽松）；`DELAY_FIRST_PROBE_TIME_NS`/`RETRANS_TIMER_NS`/探测次数仍为 RFC 常数（见 [08](08-udp-l2l3.md) §7）|
 | `tcp_persist_interval_ms` | 1000 | 零窗口探测间隔 |
 
 > 逐字段是否真正生效的对照表见 [06 TCP 栈](06-tcp-stack.md) §9；
@@ -89,11 +88,11 @@
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| `init_cwnd_segments` | 10 | ⚠️ **未接线**：只参与校验；初始 cwnd 由 CC 实现硬编码（NewReno `10×MSS`），见 [06](06-tcp-stack.md) §9.2 |
-| `default_mss` | 1460 | ⚠️ **半接线**：只进 `initCc()` 算 cwnd/速率；分段用 `iface.mtu-40`，SYN 的 MSS 选项写死 1460（[06](06-tcp-stack.md) §9.4）|
-| `rcv_wscale` | 7 | 我方通告的缩放因子（≤14）；⚠️ **被动打开时对端 WS 被忽略**，且 `enable_sack=false` 时不再通告 WS（[06](06-tcp-stack.md) §9.4）|
-| `enable_sack` | `true` | SACK 支持（联动 [tcp_scoreboard](../../src/l4/tcp/tcp_scoreboard.zig)）；⚠️ 同时门控 SYN-ACK 的 MSS/WS/SACK 整块选项，关闭会连带失去窗口缩放 |
-| `enable_nagle` | `false` | ⚠️ **死字段**：仅定义与校验，引擎收发路径无读取点（不存在 Nagle 合流） |
+| `init_cwnd_segments` | 10 | ✅ **已接线**（2026-10-31）：经 `TcpSession.initCc(..., init_cwnd_segments)` 进入 `Bbr/Bbr2/NewReno.initWithCwnd`，作为建连时的初始 cwnd（`mss × 段数`）；`ccInit` 重置时复用同一值（见 [06](06-tcp-stack.md) §9.2）|
+| `default_mss` | 1460 | ⚠️ **只作 CC 初值**：进 `initCc()` 算 cwnd/速率；分段上限改为 `snd_mss`（= min(本端 MSS, 对端通告 MSS)），本端 MSS 由 `min(iface.mtu−40/60, tx_inline_payload_cap)` 决定（[06](06-tcp-stack.md) §9.4）|
+| `rcv_wscale` | 7 | 我方接收窗口的缩放因子（≤14）：`>0` 时 SYN/SYN-ACK 携带 WS 选项，`=0` 时不发 WS 且 `wscale_ok=false`（[06](06-tcp-stack.md) §9.4）|
+| `enable_sack` | `true` | SACK 支持（联动 [tcp_scoreboard](../../src/l4/tcp/tcp_scoreboard.zig)）；仅门控 SACK-Permitted 选项，**不再影响 MSS/WS** |
+| `enable_nagle` | `false` | ✅ **显式拒绝**（2026-10-31）：发送路径无 Nagle 合流，置 `true` 时 `validate()` 返回 `NotSupported`（不再静默无效） |
 | `max_retrans` | 5 | 最大重传次数 |
 | `default_ctrl_window` | 65535 | 控制报文（ACK 等）默认通告窗口 |
 | `max_rx_window_bytes` | 1 MiB | 通告给对端的接收窗口上限（与 `max_rx_frames_per_conn` 物理帧数解耦） |
@@ -119,7 +118,7 @@
 | `rx_gro` | `false` | RX 聚合（阶段 A 网卡 RSC/GRO，阶段 B 栈内软聚合）；默认关，经 A/B 验证后开启 |
 | `reassembly.ipv4_max_entries` | 1024 | ✅ 生效：`engine_init.zig`：169 传给 `ReassemblyBuffer.init` |
 | `reassembly.ipv4_timeout_ns` | 30s | ✅ 同上（重组条目超时清理）|
-| `reassembly.ipv6_max_entries` / `ipv6_timeout_ns` | 1024 / 30s | ⚠️ **未接线**：仅参与校验；引擎**未实例化 IPv6 重组缓冲**（`ipv6_reassembly` 仅在 lib.zig 导出，见 [08](08-udp-l2l3.md) §9）|
+| `reassembly.ipv6_max_entries` / `ipv6_timeout_ns` | 1024 / 30s | ✅ 生效（2026-10-31）：`engine_init.zig` 传给 `Engine.rx.ipv6_reassembly`，tick 调 `gc`；`ipv6_max_entries == 0` 或 > 65536 判 `Invalid`（见 [08](08-udp-l2l3.md) §9）|
 
 ## 7. validate() 校验规则汇总
 
@@ -128,9 +127,11 @@
 - 2 的幂强制：`max_events`、`max_pending_tx`、`max_rx_frames_per_conn`、
   `default_ring_capacity`、`timer_capacity`
 - 关系约束：`default_ring_capacity ≤ max_rx_frames_per_conn`、
-  `prealloc_buffers ≤ max_buffers`、`packet_headroom < buffer_size`、
+  `max_buffers = pool_size_2048 + pool_size_512 + pool_size_256`、
+  `prealloc_buffers = max_buffers`、`packet_headroom < buffer_size`、
   `icmp_rate_budget_frames ≤ icmp_rate_window_frames`、`rcv_wscale ≤ 14`、
   `64 ≤ mtu ≤ 9000`
+- 显式拒绝：`enable_nagle = true` → `Error.NotSupported`（不是 `Invalid`，因为功能本身未实现）
 - 范围上限：`max_buffers ≤ 1M`、三类会话表 ≤ 1M、重组条目 ≤ 65536
 - 非零强制：所有容量/计时/TCP 窗口类字段
 
@@ -145,11 +146,12 @@
 | 项 | 公式 |
 |----|------|
 | 缓冲池 | `2048×pool_size_2048 + 512×pool_size_512 + 256×pool_size_256` |
-| 会话 | `max_tcp_conn × 1024` |
+| 会话 | `nextPow2(max_tcp_conn) × (sizeOf(TcpSessionEntry) + sizeOf(TcpSession))` + UDP 同构（`TcpSession` 实测 2488 B）|
 | 监听器 | `max_listeners × 128` |
+| accept backlog | `max_listeners × min(max_pending_accepts, 65536) × sizeOf(PendingAccept)`（68 B，首包惰性分配）|
 | ARP / NDP | `max_arp_entries × 64`、`max_ndp_entries × 96` |
 | 事件队列 | `min(max_events, 1M) × sizeOf(Event)` |
-| RX queue | `handle_slots × max_rx_frames_per_conn × sizeOf(RxEntry)`（公式里的 handle_slots = tcp+udp+listeners+1）|
+| RX queue | `handle_slots × max_rx_frames_per_conn × sizeOf(RxEntry)`（`handle_slots = nextPow2(max_tcp_conn) + nextPow2(max_udp_sessions) + 1`）|
 | RX ring 指针/存储 | `handle_slots × (sizeOf(?*u8) + sizeOf(SpscRing))` |
 | RX ring 槽位 | `max_tcp_conn × default_ring_capacity × sizeOf(?*u8)`（保守上界：实际按 slot 懒分配）|
 | TX ring | `max_pending_tx × sizeOf(?*u8)` |
@@ -158,32 +160,33 @@
 > README 明确要求：调整上述容量项时应同步重估内存预算。默认配置下缓冲池独占约
 > 32768×(2048+512+256) ≈ 92 MB——大规模会话数场景需按需裁小 `pool_size_*`。
 >
-> 两个已知的估算偏差：① 公式的 `handle_slots` 含 `max_listeners`，而实现中
-> `totalHandleSlots() = tcp_slot_count + udp_slot_count + 1`（**不含 listener**）——此处高估；
-> ② accept backlog（≈68 B × `min(max_pending_accepts, 65536)`/监听器，默认 ≈17 KiB）与 `hot/cold` 双数组的桶链开销未计入——此处低估。
-> 另：会话/定时器/事件均按 2 的幂向上取整实际分配，预算表用的是**未取整的配置值**。
+> 口径变更（2026-10-31，fix-plan ZL-08②/ZL-09）：① `handle_slots` 已与 `totalHandleSlots()` 同源，
+> **不再**叠加 `max_listeners`（旧公式高估）；② 会话项改为真实结构体尺寸，旧的 `1024 B/连接` 是低估；
+> ③ accept backlog 已进入公式（旧版漏算）。
+> 仍存在的口径差异：预算表用**未取整的配置值**，而会话/定时器/事件实际按 2 的幂分配；
+> 另外 `RouteTable` 的 DXR 一级表（`1 << 24` 个 u32 = 64 MiB，首次 `addRoute` 才分配）不在公式内。
 
-## 9. 未接线字段总表（全量 72 字段核验）
+## 9. 未接线字段总表（全量 71 字段核验）
 
-核验方法：提取 `config.zig` 全部 72 个字段名，逐个统计 `config.zig` 之外的 `cfg.*` 读取点
-（排除注释与同名结构体干扰）。当前**共 10 个字段无任何运行时消费点**：
+核验方法：提取 `config.zig` 全部字段名，逐个统计 `config.zig` 之外的 `cfg.*` 读取点
+（排除注释与同名结构体干扰）。**2026-10-31 Phase 4 后，`config.zig` 里不再存在“完全无读取点”的字段**
+（Phase 1~3 已转正 `reassembly.ipv6_*`、`timers.*_cache_timeout_ms`、`tcp.init_cwnd_segments`；
+Phase 4 删除了 `enable_stats`，并把剩下 4 个字段接成真实语义）：
 
-| 字段 | 默认 | 声明语义 | 实际情况 |
+| 字段 | 默认 | 现在的作用 | 类型 |
 |---|---|---|---|
-| `memory.buffer_size` | 2048 | 缓冲大小 | 仅校验；池用 `BUFFER_SIZE_*` 常量 |
-| `memory.max_buffers` | 98304 | 池总容量上限 | 仅校验；估算与分配均按 `pool_size_*` |
-| `memory.prealloc_buffers` | 98304 | 预分配数量 | 无读取；惰性/固定分配 |
-| `timers.arp_cache_timeout_ms` | 60000 | ARP 老化 | ArpCache 硬编码 30s |
-| `timers.ndp_cache_timeout_ms` | 60000 | NDP 老化 | NDP 用 `NdpConstants`（30s/5s/1s）|
-| `tcp.init_cwnd_segments` | 10 | 初始 cwnd | 由 CC 实现硬编码（[06](06-tcp-stack.md) §9.2）|
-| `tcp.enable_nagle` | false | Nagle 合流 | 无读取；实现里不存在 Nagle |
-| `reassembly.ipv6_max_entries` | 1024 | IPv6 重组条目 | 引擎未实例化 IPv6 重组 |
-| `reassembly.ipv6_timeout_ns` | 30s | IPv6 重组超时 | 同上 |
-| `enable_stats` | true | 统计开关 | 无读取；统计始终收集 |
+| `memory.buffer_size` | 2048 | 约束 `packet_headroom < buffer_size`（slab 尺寸固定 2048） | 约束型（设计如此）|
+| `memory.max_buffers` | 98304 | `validate()` 强制等于三级池之和 | 约束型（已接线）|
+| `memory.prealloc_buffers` | 98304 | `validate()` 强制等于 `max_buffers` | 约束型（已接线）|
+| `tcp.enable_nagle` | false | `true` 时 `validate()` 返回 `NotSupported` | 显式拒绝 |
+| ~~`enable_stats`~~ | — | **已删除**（统计恒开，字段与 `defaultConfig()` 同步移除） | — |
 
-> 共同规律：这些字段都**参与 `validate()` 或内存估算**，所以"配置能过校验"不等于"配置生效"。
-> 集成方若需这些行为，要么改源码接线，要么走已有的硬编码路径。
-> 此外，DoS/超时阈值（`DosProtectionConfig`）根本不在此文件内，引擎固定取内置默认值（[06](06-tcp-stack.md) §9.3）。
+> 共同规律：旧版的“能过校验但不生效”已不再成立——这 4 个字段要么变成**硬约束**（不一致即启动失败），
+> 要么变成**显式失败**（`NotSupported`）。设计上它们仍是“约束型”而非“行为型”字段。
+> 此外，DoS/超时阈值（`DosProtectionConfig`）根本不在此文件内，引擎固定取内置默认值，
+> **不可经 `Config` 覆盖**（[14](14-dos-flowcontrol.md) §5）。
+>
+> 逐字段的 A/B 定论见 [fix-plan 附录 A / 附录 C](../fix-plan.md)。
 
 ---
 

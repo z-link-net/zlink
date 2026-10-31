@@ -4,8 +4,7 @@
 
 > 本章基于 [src/core/dos_protection.zig](../../src/core/dos_protection.zig)、
 > [src/core/flow_ctrl.zig](../../src/core/flow_ctrl.zig)、
-> [src/core/resource.zig](../../src/core/resource.zig) 与
-> [src/core/validation.zig](../../src/core/validation.zig) 核查编写。
+> [src/core/resource.zig](../../src/core/resource.zig) 核查编写。
 > **重点标注"已接线 / 未接线"**——这是阅读源码时最容易踩坑的地方。
 
 ## 1. 三层防线总览
@@ -15,7 +14,7 @@
 | 速率与半开控制 | `DosProtector`（dos_protection.zig） | SYN 速率、半开连接上限、超时衰减 | ✅ 仅 SYN 路径接线（§2.5） |
 | 通告窗口收缩 | `FlowCtrlState`（flow_ctrl.zig） | 按接收队列水位线性收缩 TCP 通告窗口 | ✅ 已接线（3 处 `scaleWindowBytes`） |
 | 资源上限检查 | `ResourceManager`（resource.zig） | 连接/会话/定时器/缓冲/事件/待发帧上限 | ⚠️ 未接线（仅导出 API） |
-| 报文结构校验 | `validation.zig` | 帧长、IPv4/IPv6/UDP/TCP 头、端口/地址合法性 | ⚠️ 未接线（仅导出/测试引用） |
+| 报文结构校验 | `engine_rx_frame.zig` / `engine_rx_batch.zig` 内联检查 | 帧长、IPv4/IPv6/UDP/TCP 头、端口/地址合法性 | ✅ 已接线（原 `validation.zig` 预留库已于 2026-10-31 删除，见 §6） |
 | ICMP 回复限速 | `engine.zig` 调用 `shouldRateLimitIcmp` | ICMPv4 Echo 回复按帧采样限速 | ✅ 已接线 |
 
 ## 2. DoS 防护（dos_protection.zig）
@@ -85,6 +84,7 @@
 | `max_connections_per_ip` | ⚠️ 字段存在，未被任何代码消费 |
 | `isNearExhaustion()` | ⚠️ 仅有定义与自测（dos_protection.zig:177），引擎未调用 |
 | `enable_syn_cookie`（DosProtectionConfig） | ⚠️ **死字段**：全仓仅出现在结构定义，无任何读取点；且 `DosProtectionConfig` 未暴露到 `Config`（引擎以 `.init(.{})` 取默认值），因此无法开关——好在 cookie 路径本就无条件生效 |
+| 整组阈值（`DosProtectionConfig`） | ⚠️ **不可经 `Config` 覆盖**（硬编码默认值）：`max_half_open = 1024`、`max_syn_per_sec = 200_000`、`tcp_syn_timeout_ms = 30_000 ms`。2026-10-31 定论（fix-plan ZL-12 决策 B）：无压测数据支撑某组阈值前不新增 `Config.dos.*` 运行时开关 |
 | `allowSyn` 生效前提 | ⚠️ 仅当 `last_now_ns > 1_000_000_000` 才检查。`last_now_ns` 由 `ingestBatch(frames, now_ns)`（engine_rx.zig:301）与定时器通路（engine_timer.zig:39）共同写入，因此只要调用方传入真实时间戳（如 `nanoTimestamp()`）即生效；传 `0`（常见于测试）则 SYN 完全不经过 DoS 判定（源码注释：避免测试注入帧被误杀） |
 
 > 结论：**当前只有 SYN 速率 + 半开上限在生效**（且需调用方传入真实时间戳）。若要启用
@@ -170,14 +170,18 @@ engine.setFlowCtrl(&ctrl);
 > 其数值也与 `Config` 默认值不一致，**不要把它当作引擎的真实上限来源**；
 > 真实上限由 `Config.tables` + 池容量决定（[04](04-config.md)）。
 
-## 6. 输入校验（validation.zig，未接线）
+## 6. 输入校验（已收敛到 RX 内联检查）
 
-提供 `validateFrameLen`、`validateIpv4Header`、`validateIpv6Header`、
-`validateUdpHeader`、`validateTcpHeader`、`validatePort`、`validateIpv4Addr`、
-`validateIpv6Addr`，返回 `ValidationResult`。
-
-> ⚠️ 热路径未调用这些函数（引擎在 [src/core/rx/](../../src/core/rx/) 内联做边界检查）。
-> 它们适合：① 集成方在**喂入前**自检；② 新协议模块开发时的参考实现。
+> **变更（2026-10-31，fix-plan ZL-10 / wiki/12 §1.1 F-21）**：原 `src/core/validation.zig`
+> （326 行，提供 `validateFrameLen`、`validateIpv4Header`、`validateIpv6Header`、
+> `validateUdpHeader`、`validateTcpHeader`、`validatePort`、`validateIpv4Addr`、
+> `validateIpv6Addr`）虽然实现完整，但全仓除 `lib.zig` 导出与 `engine_test` 的 `@embedFile`
+> 外没有任何调用点，已在 Phase 4 删除（连同其 4 条自带单测）。
+>
+> RX 的真实防线是 [src/core/rx/](../../src/core/rx/) 里 `engine_rx_frame.zig` /
+> `engine_rx_batch.zig` 的**内联边界检查与长度校验**（见 [19](19-dataflow-diagrams.md) §2），
+> 被丢弃的帧计入 `rx_dropped_invalid_frame`（[13](13-observability.md) §2.1）。
+> 安全评审应以这些内联检查为准，不要再把任何“预留校验库”当作已生效防护。
 
 ## 7. 调参建议与陷阱
 

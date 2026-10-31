@@ -66,9 +66,9 @@
 
 | 签名 | 说明 |
 |------|------|
-| `send(conn, data) !usize` | TCP 发送；返回实际入队字节（受 cwnd/rwnd/背压限制，未收完等 `send_ready` 重发） |
+| `send(conn, data) !usize` | TCP 发送；返回实际入队字节（受 cwnd/rwnd/背压限制，且**单次不超过 `snd_mss`**（= min(本端 MSS, 对端通告 MSS)，见 [06](06-tcp-stack.md) §9.4）；未收完等 `send_ready` 重发） |
 | `sendBuf(conn, data_buf) !void` | 零拷贝发送：直接把调用方 `PacketBuf` 挂进重传/发送队列 |
-| `sendExternal(conn, out_buf, payload) !usize` | 序列化直出：帧写入调用方缓冲，不占内部 tx_ring |
+| `sendExternal(conn, out_buf, payload) !usize` | 序列化直出：帧写入调用方缓冲，不占内部 tx_ring；单段上限同样取 `snd_mss` |
 | `sendTo(conn, dst_ip, dst_port, data) !usize` / `sendTo6` | UDP 定向发送（可覆盖会话远端四元组） |
 | `recvPacket(conn) !*PacketBuf` | 弹出队首接收缓冲（引用计数归调用方，须 `releaseRxPacket` 归还） |
 | `recvBatch(conn, out) !usize` | 批量弹出接收缓冲 |
@@ -128,6 +128,7 @@
 - 会话表质量：`session_lookup_hits/misses`、`listener_lookup_hits/misses`、
   `session_inserts/evictions`、`max_exact_collision_chain`、`avg_*_bucket_depth_x100`
 - 快速路径命中：`tcp_flow_cache_hits/misses`、`udp_flow_cache_hits/misses`、`tcp_last_flow_hits`
+- ICMP 差错：`icmp_errors_sent / icmp_errors_suppressed / icmp_errors_dropped`（[13](13-observability.md) §2.2、[08](08-udp-l2l3.md) §6）
 - 水位：`tx_ring_depth`、`event_queue_depth`、`pool_available_2048/512/256`
 - 流水线逐级诊断（Pipeline Stage Diagnostics）：`stage_rx_tcp_input`、`stage_rx_tcp_payload`、
   `stage_rx_tcp_syn`、`tcp_dropped_dos_syn_rate_limit`、`stage_deliver_ok`、

@@ -23,7 +23,10 @@ pub const ListenerHandle = struct { slot: u32, generation: u32 };
   给出总槽数——`RxRuntime.conn_rx_queues`、`rx_rings`、`partial_rx` 均按此维度定长分配。
 - ⚠️ **监听器不占独立槽位**：`createTcpListenerHandle()` 走 `self.tcp.alloc()`，
   从 TCP 池拿槽（`state = .listening`），因此实际可建连接数 = `nextPow2(max_tcp_conn)` − 监听器数；
-  `max_listeners` 仅决定 `listener_buckets`/`listener_groups` 两个**无人读取**的数组大小（[04](04-config.md) §3.1）。
+  `max_listeners` 是**真实配额**：`listen()/listen6()` 前置 `countActiveListeners() >= max_listeners`
+  直接拒绝（[04](04-config.md) §3.1）。2026-10-31（fix-plan ZL-07）删除了仅 alloc/memset/free 的
+  `listener_buckets`/`listener_groups` 两个死数组，`listenerBucketStats()` 改为复用 `bucketStats(self.tcp)`
+  ——监听器本来就在 TCP 表里，旧实现因数组从未写入而恒返回 0。
 
 ## 2. SessionTable：TCP/UDP 双表聚合
 
@@ -92,6 +95,16 @@ Shard（shard_size = size / TABLE_SHARD_COUNT；group_count = shard_size / 8）
   源码注释明确：“固定 seed 会让攻击者预先算出碰撞”——因此生产环境不应显式指定 seed，
   只在需要可复现基准时才固定（注意同机多 Engine 共用固定 seed 会互相可比）；
 - 整条路径无指针追逐（除最后回落到 `buckets` 链表），均为数组下标跳转。
+
+> ✅ **F-17 已于 2026-10-31 修复**：`ProtocolTable.bucketStatsAll()` 以前只遍历
+> `shard.buckets`，而插入优先走 `level1_groups`/`level2_groups`，导致
+> `getMaxCollisionChainLength()` / `getAverageBucketDepthX100()` **恒返回 0**。
+> 现在把两类承载结构都当作“承载槽”统一计数：主桶链的**链长**、组相联组的**占用路数**。
+> 判读规则：`max_chain == 0` 表示表空；`1 ≤ max_chain ≤ 8` 表示条目全部由组相联承载
+> （8 是路数上限，**不等于**哈希冲突）；只有 `max_chain > 8` 才说明有主桶链溢出且该链
+> 长度超过 8——那才是真正的碰撞退化。`avg_depth_x100` 是“非空承载槽的平均条目数 ×100”。
+> 代价：统计需扫全部 `buckets` 与两级 `groups`，仅走显式统计 API（`getStats()`），
+> 周期诊断 `getStatsFast()` 不取这两项。
 
 默认参数（可被 `Config.tables` 覆盖）：哈希表大小 `DEFAULT_TABLE_SIZE=262144`（别名
 `TABLE_SIZE`），最大会话 `DEFAULT_MAX_SESSIONS=131072`（别名 `MAX_SESSIONS`）。

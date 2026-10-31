@@ -219,7 +219,8 @@ cookie 验证分支 ≈2098 行、`acceptWithSynCookie` 定义 753 行）。
  后端帧 ──→ ingestBatch                容量语义
               │  组批深度 = batch.BATCH_SIZE（`-Dbatch_size` 可覆盖，默认 64）
               │    → engine_rx.zig:302 的 `valid_frames: [BATCH_SIZE]` 收齐即刷
-              │    → 而 processFrameBatch 内部另按硬编码 64 分段（递归处理尾段）
+              │    → 而 processFrameBatch 另外按 batch.BATCH_SEGMENT_LIMIT（= 64）分段
+              │      （向量化段宽固定，不受 -Dbatch_size 影响，递归处理尾段）
               ▼
             conn_rx_queues[slot]        max_rx_frames_per_conn（默认 1024，2 的幂）
               │  满 → stage_deliver_drop_queue   ↳ 通告窗口收缩：flow_ctrl.scaleWindowBytes

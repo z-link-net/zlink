@@ -90,21 +90,23 @@
   自行构造 `PacketBuf` 时 headroom 不足会错位；
 - IPv6 无校验和（仅伪头参与 L4 校验），UDPv6 校验和为 0 表示未计算，需按 RFC 谨慎处理。
 
-## 9. IPv6 报文被判 `NotSupported` 丢弃
+## 9. IPv6 报文被判 `NotSupported` 丢弃（2026-10-31 已修）
+
+> 本节保留作为排障基线：扩展头与分片已于 2026-10-31 接入 RX（[12](12-limitations-roadmap.md) §1.1 F-11）。
+> 若仍看到以下特征，说明版本早于该修复，或**最终上层协议确实不在 {TCP,UDP,ICMPv6}**（如 ESP/IPComp）。
 
 特征：IPv4 正常，IPv6 全部不通，`rx_dropped_unsupported_proto` 持续增长，事件队列里堆满
 `{ typ = .err, l3_proto = .ipv6, err = NotSupported }`。
 
-- **根因**：引擎的 IPv6 入口只解析 40 字节基本头（`ipv6_mod.parse` 的 `payload_offset` 恒为 40），
-  不做扩展头遍历。`next_header` 为 0(Hop-by-Hop)/43(Routing)/44(Fragment)/51(AH)/60(DestOpts)
-  的报文会落入 `else` 分支被丢弃。
-- **典型触发场景**：对端 MTU < 1280 或路径 MTU 发现失败导致分片；中间设备插 Hop-by-Hop；
-  某些内核在 PMTU 探测时携带 Destination Options。
-- **不要在错误的方向排查**：这与校验和、ARP/NDP 邻居、路由表都无关，也**不是**
-  `reassembly.ipv6_*` 配置能治的——IPv6 重组缓冲根本没被实例化（[08](08-udp-l2l3.md) §9）。
-- **验证方法**：抓包看 IPv6 头的 next header 字段；等于 44 或其他扩展头即命中。
-- **规避手段**：固定 `iface.mtu = 1280` 且两端不做强制分片；真正支持需在 RX 路径接入
-  `ipv6.parseExtHeaders` + 实例化 `ipv6_reassembly`（属功能缺口，见 [12](12-limitations-roadmap.md)）。
+- **旧版根因**：IPv6 入口只解析 40 字节基本头，`next_header` 为
+  0(Hop-by-Hop)/43(Routing)/44(Fragment)/51(AH)/60(DestOpts) 时落入 `else` 丢包。
+- **当前行为**：`ipv6.parseWithExtensions` 跳过扩展头链，分片交 `ipv6_reassembly` 重组；
+  重组包补回二层头后再回调 `processFrame`（[08](08-udp-l2l3.md) §5、§9）。
+- **典型触发场景**：对端 MTU < 1280 或 PMTU 发现失败导致分片；中间设备插 Hop-by-Hop；
+  某些内核在 PMTU 探测时携带 Destination Options；主动封装 ESP（仍未支持）。
+- **排查顺序**：先看 `next_header` 链尾值（不是首字节）；若为 ESP(50)/ICMP-for-unknown
+  则属预期丢弃；若 `reassembly.ipv6_max_entries=0` 导致启动 `Invalid`，属于配置问题。
+- **验证方法**：抓包看 IPv6 头 next header 链；或看 `ipv6_reassembly` 是否留下半成品条目（超时后 `gc` 回收）。
 
 ## 10. `validateConfig()` 返回 `Invalid`
 
@@ -125,8 +127,8 @@
 1. **构建模式**：Debug 构建的性能数字不可用；用 `-Doptimize=ReleaseFast` 与 direct benchmark（[10](10-build-testing.md) §2）；
 2. **批处理**：`ingestBatch` 可接受任意长度切片（内部按 `BATCH_SIZE` 收齐即刷，默认 64），
    喂入侧应攒批调用，逐帧喂会丢失批处理与预取收益；
-   想调大单轮深度光改 `-Dbatch_size` 不够——`processFrameBatch` 内部按硬编码 64 分段
-   （见 [02](02-architecture.md) §8）；
+   想调大单轮深度光改 `-Dbatch_size` 不够——`processFrameBatch` 的向量化段宽是独立符号
+   `BATCH_SEGMENT_LIMIT`（固定 64，见 [02](02-architecture.md) §8）；
 3. **看 PerfProbe 均值**：`session_lookup_ns / calls`、`tcp_dispatch_fast_path_*` 是否退化为 generic/ctrl；
 4. **流缓存命中**：`tcp_flow_cache_misses` 高而 `last_flow_hits` 低 → 流量随机性大，
    属预期；若在同一连接上不命中则可能是缓存容量问题（[05](05-session-table.md) §4）；

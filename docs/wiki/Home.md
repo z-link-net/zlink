@@ -2,7 +2,8 @@
 
 > 本 Wiki 基于源码实际核查撰写（核对分支：`dev`，HEAD `6e89845` + 当时工作区未提交改动，
 > 核对时间：2026-10-30）。文中数字为核查时 `wc -l` 实测值，随开发会小幅漂移。
-> 与 `docs/` 根目录下的编号设计文档（01~15）互为补充：设计文档偏"方案与流程"，本 Wiki 偏"实现事实与代码地图"。
+> **本 Wiki 是 zlink 唯一的文档事实来源**：旧的编号设计文档（`docs/01_guide.md` ~
+> `docs/15_flow-tcp-state-machine.md`，中英 30 篇）已于 2026-10-31 全部删除。
 
 ## 项目一句话
 
@@ -17,18 +18,18 @@
 | 01 | [项目总览](01-overview.md) | 定位、能力矩阵、在 zlstack 体系中的角色、API 稳定性分级 |
 | 02 | [架构设计](02-architecture.md) | 分层架构、Engine 门面与子系统、RX/TX 数据流、跨 shard 共享引擎 |
 | 03 | [Engine API 参考](03-engine-api.md) | 初始化、会话、收发、事件、时间推进、诊断 API 全清单 |
-| 04 | [配置参考](04-config.md) | Config 全部字段、默认值、校验规则、内存预算模型、**14 个 TableConfig 字段的实际分配核对**与 **10 个未接线字段总表**（`validate()` 已补 u16/时间轮上限；accept backlog 已按配置定容）|
-| 05 | [会话表与句柄](05-session-table.md) | 三层哈希索引、PortMap/WayCache、分片、句柄代数机制；⚠️ 监听器占用 TCP 槽位 |
-| 06 | [TCP 协议栈](06-tcp-stack.md) | 状态机、快速路径、乱序重组、重传、SACK Scoreboard、DSACK、SYN Cookie、参数默认值、死字段与 **MSS/WS 半接线陷阱** |
+| 04 | [配置参考](04-config.md) | Config 全部字段、默认值、校验规则、内存预算模型、**14 个 TableConfig 字段的实际分配核对**与 **71 字段接线状态总表**（2026-10-31 Phase 4 后无误接字段；`enable_nagle=true` 显式 `NotSupported`）|
+| 05 | [会话表与句柄](05-session-table.md) | 三层哈希索引、PortMap/WayCache、分片、句柄代数机制；⚠️ 监听器占用 TCP 槽位（死数组已删，碰撞统计已随 F-17 修复）|
+| 06 | [TCP 协议栈](06-tcp-stack.md) | 状态机、快速路径、乱序重组、重传、SACK Scoreboard、DSACK、SYN Cookie、参数默认值、死字段与 **握手选项（MSS/WS/SACK）接线现状** |
 | 07 | [拥塞控制框架](07-congestion-control.md) | vtable 接线矩阵、NewReno+PRR、BBRv1 常量全集与 `smooth_pacing` 坑、Pacer、BBRv2 |
-| 08 | [UDP 与 L2/L3 协议层](08-udp-l2l3.md) | UDP 双路径与两套校验和、ARP 五态与待发队列、IPv4/IPv6（含扩展头未接线的后果）、ICMP、NDP 状态与参数、路由表、分片重组（仅 IPv4 接线）、快/慢路径分工 |
+| 08 | [UDP 与 L2/L3 协议层](08-udp-l2l3.md) | UDP 双路径与两套校验和、ARP 五态与待发队列、IPv4/IPv6（扩展头链遍历与分片重组均已接入）、ICMP、NDP 状态与参数、路由表、快/慢路径分工 |
 | 09 | [内存与时序子系统](09-memory-timer.md) | PacketBuf、三级 Slab 内存池、SPSC 环、层级时间轮 |
 | 10 | [构建测试与基准](10-build-testing.md) | build.zig 全部 step、CI 门禁脚本、benchmark 与测试清单 |
 | 11 | [外部集成指南](11-integration.md) | zlstack/zlwebserver 如何消费 zlink、零拷贝契约、共享视图 |
-| 12 | [限制与路线图](12-limitations-roadmap.md) | 当前实现边界（12 条，含 IPv6 扩展头未接线、MSS/WS 半接线、监听器容量语义）、扩展准入条件、26 条 Wiki 事实修正 |
+| 12 | [限制与路线图](12-limitations-roadmap.md) | 当前实现边界（12 条，MSS/WS 与监听器容量均已于 2026-10-31 修复）、F-1~F-23 已修复清单（F-17 碰撞统计同日修复）、扩展准入条件、Wiki 事实修正全量清单 |
 | 13 | [可观测性与诊断](13-observability.md) | Stats 67 字段分组、`stage_*` 阶段计数器、PerfProbe、事件队列语义、丢包归因流程 |
-| 14 | [DoS 防护、流控与资源限额](14-dos-flowcontrol.md) | 四类速率限制、半开控制、窗口流控公式、未接线模块标注 |
-| 15 | [源码地图](15-code-map.md) | 76 个文件逐目录职责与行数、按任务找文件、阅读顺序 |
+| 14 | [DoS 防护、流控与资源限额](14-dos-flowcontrol.md) | 四类速率限制、半开控制（阈值不可经 Config 覆盖）、窗口流控公式、各层接线现状 |
+| 15 | [源码地图](15-code-map.md) | 75 个文件逐目录职责与行数（2026-10-31 重测）、按任务找文件、阅读顺序 |
 | 16 | [协议合规矩阵](16-protocol-compliance.md) | RFC 对应、门控开关默认值、ICMP 支持矩阵、已知注释偏差 |
 | 17 | [故障排查 FAQ](17-troubleshooting.md) | 13 类典型现象：判据 + 处理动作（含 IPv6 被判 `NotSupported` 丢弃） |
 | 18 | [术语表](18-glossary.md) | 架构/句柄/内存/TCP/CC/时序术语与源码符号对照 |

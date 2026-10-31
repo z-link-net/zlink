@@ -54,7 +54,7 @@ UDP 的接收不复用同一条代码路径，需要区分（详见 §12）：
   `isBroadcast/isMulticast/isUnicast` MAC 判定；
 - **不处理 VLAN 扩展头链**（源码注释明示，属已知边界）。
 
-## 3. ARP（[src/l2/arp.zig](../../src/l2/arp.zig)，716 行）
+## 3. ARP（[src/l2/arp.zig](../../src/l2/arp.zig)，747 行）
 
 - 28 字节 ARP 报文（`extern struct`），REQUEST/REPLY；`parse`、
   `writeRequest/writeReply`（后者需要 `iface` 提供本端 MAC）。
@@ -62,11 +62,11 @@ UDP 的接收不复用同一条代码路径，需要区分（详见 §12）：
   `incomplete → reachable → stale → delay → probe`（与 NDP 的 NUD 状态一一对应；
   注意**没有** `complete` 这个状态，旧版 Wiki 曾误写）。
   - 容量来自 `cfg.tables.max_arp_entries`（默认 1024）：
-    [engine_init.zig](../../src/core/engine_init.zig)：144 `ArpCache.init(alloc, n)`；
-  - 老化时间用**模块内硬编码** `ARP_CACHE_TIMEOUT_NS = 30s`；
+    [engine_init.zig](../../src/core/engine_init.zig) 的 `ArpCache.init(alloc, n)`；
+  - 老化时间来自 `cfg.timers.arp_cache_timeout_ms`（默认 60000 ms）：`engine_init` 调
+    `ArpCache.setTimeoutNs(ms × ns_per_ms)` 写入 `timeout_ns`，3 处 `expires_at_ns` 均按它计算（2026-10-31 接线）；
+    未注入时回退模块默认 `ARP_CACHE_TIMEOUT_NS = 30s`，传 0 也回退默认值；
     `insertPermanent` 把 `expires_at_ns` 设为 `maxInt(u64) / 2` 表示永不过期；
-  - ⚠️ `cfg.timers.arp_cache_timeout_ms`（默认 60000）目前**只参与配置校验、未传给
-    ArpCache**，改它不会改变 ARP 老化时间（已登记于 12 §3.1）。
 - 解析未完成时 `queuePacket` 把待发包挂入 `ArpEntry.pending_queue`，上限
   `MAX_PENDING_PACKETS = 64`（类型是 `u8`，逐包计数）；REPLY 到达后由
   `Engine.replayArpPending`（[engine.zig](../../src/core/engine.zig)：348）批量重放进 tx_ring。
@@ -85,30 +85,39 @@ UDP 的接收不复用同一条代码路径，需要区分（详见 §12）：
 ## 5. IPv6（[src/l3/ipv6.zig](../../src/l3/ipv6.zig)）
 
 - 40 字节基本头；next header 常量族（TCP/UDP/ICMPv6/HOPOPT/ROUTING/FRAGMENT/AH/ESP/NONE/DSTOPTS）；
-- **引擎只解析基本头**：`ipv6_mod.parse` 返回 `payload_offset` 恒为 40、`next_header` 取首字节原值，
-  不做扩展头遍历；`parseExtHeaders`（`IPV6_MAX_EXT_HOPS=8` 防恶意超长链）与 `parseFragHdr`
-  目前**仅被单测调用**，未接入 RX 路径；
-- 后果：`next_header` 为 0/43/44/51/60 的包落入 `else` 分支 → `pool.free` + 推 `.err`
-  （`Error.NotSupported`）+ `rx_dropped_unsupported_proto += 1`，**IPv6 分片包完全不交付**；
-  对端 MTU≥1280 时正常流量不受影响，但强制分片或携带 Hop-by-Hop 的场景会整包丢失；
+- **引擎走 `parseWithExtensions`**（2026-10-31 接入，见 12 §1.1 F-11）：先 `parse` 基本头，再复用
+  `parseExtHeaders`（`IPV6_MAX_EXT_HOPS=8` 防恶意超长链）逐层跳过 {0,43,51,60}，
+  输出 `final_next / payload_offset / payload_len / frag`；分片头只记录不展开，交重组层；
+- 分片：`next_header=44` 时取 `frag_offset`（**8 字节单位，调用方 ×8 转字节**）、`more`、`id`，
+  交 `ipv6_reassembly.addFragment`；重组完成得到裸 L3 包，需先补二层头再回 `processFrame`（见 §10）；
+- 扩展头链非法（`hdr_ext_len` 越界、`payload_len` 小于扩展头链）返回 `Invalid`，不会越界读；
+  仅当最终协议不在 {TCP,UDP,ICMPv6} 时才 `pool.free` + 推 `.err` + `rx_dropped_unsupported_proto += 1`；
 - 近期专项优化了 IPv6 校验和与 SIMD 加速（git `c610175`）。
 
 ## 6. ICMPv4 / ICMPv6
 
-- [src/l3/icmpv4.zig](../../src/l3/icmpv4.zig)：Echo Request(8)/Reply(0)
-  `parseEcho/writeEcho`；引擎侧 `handleIcmpv4Rx` 应答并限速。
-- [src/l3/icmpv6.zig](../../src/l3/icmpv6.zig)（1412 行）：类型常量
+- [src/l3/icmpv4.zig](../../src/l3/icmpv4.zig)（235 行）：Echo Request(8)/Reply(0)
+  `parseEcho/writeEcho`；差错侧提供 Type 3 Dest Unreachable（Code 3 Port Unreachable、Code 4
+  Frag Needed）与 Type 11 Time Exceeded 的常量、`DestUnreachMsg`、`parseDestUnreach`、
+  `buildDestUnreach`（回填上限 `ICMPV4_MAX_INVOKING = 548`，即 576 − 20 − 8，符合 RFC 1812）；
+  校验和约定为“`checksum()` 返回未取反折叠和，写入时取反”；
+- [src/l3/icmpv6.zig](../../src/l3/icmpv6.zig)（1447 行）：类型常量
   `1` Dest Unreachable、`3` Time Exceeded、`128/129` Echo、`133/134` RS/RA、`135/136` NS/NA；
   `handleMsg` 分发解析结果；组播地址常量（ALL_NODES/ALL_ROUTERS）；
   `NeighborCache` 提供 v6 邻居缓存与 `DefaultRouter` 学习（`Engine.getDefaultRouter`）；
   NDP 类型从 [src/l3/ndp.zig](../../src/l3/ndp.zig) re-export。
-- **已实现但未接线**：`buildDestUnreach` / `buildTimeExceeded` 在 L3 层是完整实现
-  （按 RFC 4443 回带触发包，`@min(len, 1232)` 截断），并有单元测试覆盖；
-  但引擎侧 `engine_icmp.zig` 只调用 `writeEcho`，**不会主动生成这两类差错报文**。
-  因此 README 的"部分支持"应理解为：**能应答 Echo、能处理 NDP，不产生差错通告**；
-  需要时只需在 `engine_icmp.zig` 接上已有的构造器，无需重写协议层。
-- ICMPv4 侧同理：`icmpv4.zig`（94 行）只提供 Echo Request(8)/Reply(0) 的
-  `parseEcho/writeEcho`，`handleIcmpv4Rx` 应答并做限速。
+- **差错报文现已接线**（2026-10-31，ZL-05）：UDP 未命中会话时由引擎回 Port Unreachable。
+  - 构造：`engine_icmp.buildUdpPortUnreachableV4/V6`（v4 上限 548 B、v6 上限 1232 B，均按
+    `pool.alloc` 的 slab 上限选块）；
+  - 调度：`Engine.sendIcmpPortUnreachable(origin, invoking_pkt)` 依次做
+    `shouldRateLimitIcmp`（复用 `cfg.tcp.icmp_rate_budget_frames/window_frames`，**未新增配置**）→
+    `allowIcmpErrorV4/V6`（RFC 1122/4443 不应答规则）→ 构造 → `tx_ring.push` → 计数；
+  - 回填：`UdpRxOrigin` 携带 `l3_hdr_len`，`invokingUdpSlice` 按 `data_off − l3_hdr_len` 取回
+    原始 IP 包（v6 含扩展头，即 `payload_offset` 减去 40 B 基本头）；批量路径直接传切片并夹到
+    `ip_total_len` 与实际帧尾，避免带入以太网填充；
+  - 计数：`Stats.icmp_errors_sent / icmp_errors_suppressed / icmp_errors_dropped`（[13](13-observability.md) §3）；
+  - **Time Exceeded 无触发点**：引擎不转发（只做本机终点），无 TTL/Hop-Limit 递减路径，
+    `buildTimeExceeded` 保留为将来接转发路径的预留（[12](12-limitations-roadmap.md) §1.1）。
 
 ## 7. NDP 邻居发现（[src/l3/ndp.zig](../../src/l3/ndp.zig)）
 
@@ -122,10 +131,14 @@ RFC 4861 完整五状态 NUD 状态机（`NdpState`，枚举值 0~4）：
 | `delay` | 等上层确认（如 TCP ACK） | 5s 内确认 → `reachable`；超时 → `probe` |
 | `probe` | 单播 NS 探测中 | 收到 NA → `reachable`；`MAX_UNICAST_SOLICIT` 次失败 → `incomplete` |
 
-时间常数（`NdpConstants`，均在 [src/l3/ndp.zig](../../src/l3/ndp.zig)：27 起，硬编码不读配置）：
-`REACHABLE_TIME_NS = 30s`、`DELAY_FIRST_PROBE_TIME_NS = 5s`、
-`RETRANS_TIMER_NS = 1s`、`MAX_MULTICAST_SOLICIT = 3`、`MAX_UNICAST_SOLICIT = 3`。
-⚠️ `cfg.timers.ndp_cache_timeout_ms`（默认 60000）**全仓无读取点**，属于死字段（同 ARP，见 12 §3.1）。
+时间常数：`DELAY_FIRST_PROBE_TIME_NS = 5s`、`RETRANS_TIMER_NS = 1s`、
+`MAX_MULTICAST_SOLICIT = 3`、`MAX_UNICAST_SOLICIT = 3` 为 RFC 4861 硬编码常数；
+`REACHABLE_TIME` 则由配置注入：`cfg.timers.ndp_cache_timeout_ms`（默认 60000 ms）→
+`NeighborCache.reachable_time_ns`（7 处 `expires_ns` 均按它计算，2026-10-31 接线） 。
+默认 60s 比 RFC 建议的 30s 更长（邻居可达期更宽松）；传 0 回退 30s；
+它同时决定 `lookup()` 的命中窗口与 NUD 从 `reachable` 迁出 `stale` 的时刻。
+⚠️ [src/l3/ndp.zig](../../src/l3/ndp.zig) 的 `NdpConstants` 是**另一套未被引擎使用**的常数（仅自测引用）；
+引擎实际使用的是 [icmpv6.zig](../../src/l3/icmpv6.zig) 内的 `NeighborCache`。
 
 - `computeSolicitedNodeIp / computeSolicitedNodeMac / computeMulticastMac`
   （RFC 4291 §2.7.1、RFC 2464 §7）；
@@ -143,8 +156,9 @@ RFC 4861 完整五状态 NUD 状态机（`NdpState`，枚举值 0~4）：
   扩展表（`dir8: ArrayList(u32)`），查找 O(1)。
 - `dir24` **懒分配**：`init` 时为 `null`，第一次插入非默认路由才 `alloc(u32, 1 << 24)`；
   分配前 `lookup` 直接回落默认路由。
-  ⚠️ 源码注释写"16MB"，但按算术 `(1 << 24) × @sizeOf(u32)`，实际是 **64 MiB**——
-  这是本模块最大的固定内存开销，嵌入式/小内存场景需先估算再启用。
+  ⚠️ 按算术 `(1 << 24) × @sizeOf(u32)`，实际是 **64 MiB**（源码注释已于 2026-10-31 从
+  误写的“16MB”改正并标注该口径，fix-plan ZL-11）；这是本模块最大的固定内存开销，
+  且 `calculateMemorySize()` **不含**该项，多实例按实例数线性放大——嵌入式/小内存场景需先估算再启用。
 - `lookup` 的编码约定：`idx24 = ip >> 8`；取出的 `u32` 最高位为 0 → 低 31 位即 `entries`
   下标；为 1 → 低 31 位是 `dir8` 基址，再以 `ip & 0xFF` 偏移取真实下标；结果为 0 表示无匹配。
 - 读路径全程 `@atomicLoad(..., .acquire)`，写路径 `@atomicStore(..., .release)`，
@@ -167,12 +181,13 @@ RFC 4861 完整五状态 NUD 状态机（`NdpState`，枚举值 0~4）：
   - 丢弃归因 `stats.reassembly_dropped` + `ReassemblyDropReason` 五分类：
     `capacity`（超条目上限）/ `conflicting_tail`（尾片冲突）/ `overlap`（重叠）/ 
     `reassemble_error` / `invalid_length`。
-- **接线的不对称**：只有 IPv4 版本被实例化——`engine_init.zig`：169
-  `out.rx.reassembly = ipv4_reassembly.ReassemblyBuffer.init(alloc, cfg.reassembly.ipv4_max_entries,
-  cfg.reassembly.ipv4_timeout_ns)`；全仓除 `lib.zig`：76 的导出外没有任何 `ipv6_reassembly` 引用，
-  `reassembly.ipv6_max_entries` / `ipv6_timeout_ns` 两个配置字段也因此无效（[04](04-config.md) §9）。
-- 结论：**IPv4 分片重组已接入主路径**（README 当前限制第 1 条）**，IPv6 分片不重组、直接丢弃**
-  （见 §5）。
+- **两个版本都已接线**（2026-10-31 补齐 IPv6，见 12 §1.1 F-10/F-11）：`engine_init.zig` 分别按
+  `cfg.reassembly.ipv4_*` / `cfg.reassembly.ipv6_*` 实例化 `out.rx.reassembly` 与 `out.rx.ipv6_reassembly`，
+  引擎 tick 同时调两边的 `gc(now_ns, &pool)`，`deinit` 一并释放；`reassembly.ipv6_*` 两字段随之生效（[04](04-config.md) §9）。
+- **交付契约（曾错一处）**：`reassemble()` 只重建裸 L3 包（`data_off = pool.packet_headroom`），
+  而 `processFrame` 入口按 L2 帧解析（`data_ptr[12..14]` 取 ether_type）→ 必须先用 `resealL2Header()`
+  在 headroom 里补回 14 B 以太网头再回调 `processFrame`，否则重组包会被当 L2 解析丢弃（F-10）。
+- 结论：IPv4 与 IPv6 分片重组均已接入主路径并有端到端用例（IPv4 两片 UDP、IPv6 两片/乱序 UDP）。
 
 ## 10. 校验和公共库（[src/l4/checksum.zig](../../src/l4/checksum.zig)）
 
@@ -181,16 +196,15 @@ RFC 4861 完整五状态 NUD 状态机（`NdpState`，枚举值 0~4）：
 - AVX2 SIMD 加速路径（运行时 CPU 特性分派）+ 标量回退；
   TCP/UDP/ICMP 层均复用此模块。
 
-## 11. 输入验证（[src/core/validation.zig](../../src/core/validation.zig)）
+## 11. 输入验证（已收敛到 RX 内联检查）
 
-`validateFrameLen`（≥60，不含 FCS）、`validateIpv4Header/Ipv6Header/UdpHeader/TcpHeader`、
-`validatePort/Ipv4Addr/Ipv6Addr`，统一返回 `ValidationResult` 便于丢弃归因。
-
-⚠️ **该模块当前未接入 RX 主路径**：全仓除 `validation.zig` 自身与
-`engine_test.zig` 的 `@embedFile` 外没有任何调用点（同 14 §6 记录）。
-RX 的真实防线是 `engine_rx_batch.zig` / `engine_rx_frame.zig` 内联的边界检查与长度校验
-（见 19 §2），`validation.zig` 属于**预留但未启用的公共校验库**——
-不要在安全评审中把它当成"已生效的防护"。
+> **变更（2026-10-31，fix-plan ZL-10 / wiki/12 §1.1 F-21）**：本章早期版本描述的
+> `src/core/validation.zig`（`validateFrameLen`、`validateIpv4Header/Ipv6Header/UdpHeader/TcpHeader`、
+> `validatePort/Ipv4Addr/Ipv6Addr`，统一返回 `ValidationResult`）是**预留但未启用**的公共校验库，
+> 已在 Phase 4 删除。
+>
+> RX 的真实防线是 `engine_rx_batch.zig` / `engine_rx_frame.zig` 内联的边界检查与长度校验
+> （见 19 §2），丢弃计入 `rx_dropped_invalid_frame`（[13](13-observability.md) §2.1）。
 
 ## 12. 快路径与慢路径的分工
 

@@ -159,7 +159,7 @@ pub fn queuePacket(self: *ArpCache, ip: core.Ipv4Addr, pkt: *mem.PacketBuf) void
 
 ARP 内存安全修复已通过以下测试验证：
 
-- `zig build test`（231 项单元测试，含 ARP 模块测试）；
+- `zig build test`（286 项单元测试，含 ARP 模块测试）；
 - `zig build test-integration`（23 项集成测试，含 ARP 交互场景）；
 - 内存泄漏检测：`leaks=0`（Debug 构建）。
 

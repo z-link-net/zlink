@@ -3,9 +3,8 @@
 [← 返回 Wiki 首页](Home.md)
 
 > 面向把 zlink 接入自有 I/O 后端（AF_XDP/TUN/TAP/DPDK/pcap）的项目。
-> 本仓库既有详细版：[docs/12_external_integration.md](../12_external_integration.md)；
 > 体系级边界约束：[docs/cross-project-alignment.md](../../../docs/cross-project-alignment.md)。
-> 本章为源码核查后的要点浓缩。
+> 本章是集成契约的唯一来源（旧的 `docs/12_external_integration.md` 已删除）。
 
 ## 1. 依赖引入
 

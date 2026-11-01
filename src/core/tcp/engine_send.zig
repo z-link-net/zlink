@@ -43,7 +43,11 @@ pub const TxSendCtx = struct {
 
 /// 构建 TCP SYN 帧元数据
 /// Build TCP SYN frame metadata
+///
+/// SYN 必须携带 MSS 选项（RFC 879），否则对端只能按 536 字节缺省值分段；
+/// Window Scale / SACK-Permitted 按配置给出，与 SYN-ACK 使用同一份布局判定。
 pub fn buildTcpSynMeta(
+    cfg: Config,
     l3_proto: EventL3Proto,
     src_port: types.Port,
     dst_port: types.Port,
@@ -55,8 +59,9 @@ pub fn buildTcpSynMeta(
         .ipv6 => ipv6_mod.IPV6_HDR_SIZE,
         .arp => 0,
     };
+    const opt = helpers.synOptionLayout(cfg, l3_proto == .ipv6);
     return .{
-        .frame_len = ethernet.ETH_HDR_SIZE + ip_header_len + tcp_mod.TCP_HDR_MIN_SIZE,
+        .frame_len = ethernet.ETH_HDR_SIZE + ip_header_len + tcp_mod.TCP_HDR_MIN_SIZE + opt.len,
         .payload_len = 0,
         .l3_proto = l3_proto,
         .l4_proto = .tcp,
@@ -66,6 +71,7 @@ pub fn buildTcpSynMeta(
         .dst_ip6 = dst_ip6,
         // RFC 3168 §6.1.1: ECN-Setup SYN 报文置 ECE 与 CWR 标志位以协商 ECN 支持
         .tcp_flags = tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR,
+        .tcp_opt_len = @intCast(opt.len),
     };
 }
 

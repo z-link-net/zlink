@@ -204,6 +204,11 @@ pub const TxFrameMeta = struct {
     tcp_flags: u8 = 0,
     tcp_seq_num: u32 = 0,
     tcp_ack_num: u32 = 0,
+    /// TCP 选项区长度（字节，必须 4 字节对齐；0 表示无选项）
+    /// 仅控制帧（SYN）使用；数据帧恒为 0。
+    /// 选项内容不随 meta 传递：SYN 选项完全由 Config 决定（engine_helpers.synOptionLayout），
+    /// 由 serializeTx 在写出时按同一份配置生成，避免热路径结构体背上 40 字节选项区。
+    tcp_opt_len: u8 = 0,
     /// RFC 3168 IP 层 ECN 字段（默认 not_ect）
     ip_ecn: core.EcnField = .not_ect,
     /// 已解析的目标 MAC：非 null 时 serializeTx 直接使用，跳过 ARP 查找
@@ -269,6 +274,10 @@ pub const Stats = struct {
     stage_tx_ring_push_ok: u64 = 0, // tx_ring.push 成功
     stage_tx_ring_push_fail: u64 = 0, // tx_ring.push 失败 (队列满)
     stage_send_wouldblock: u64 = 0, // engine.send 返回 WouldBlock (cwnd/wnd=0)
+    // === ICMP 差错生成 (ZL-05) ===
+    icmp_errors_sent: u64 = 0, // 成功入 tx_ring 的 ICMP 差错报文数
+    icmp_errors_suppressed: u64 = 0, // 被限速或 RFC 不应答规则抑制的差错数
+    icmp_errors_dropped: u64 = 0, // 生成失败（长度/内存）或 tx_ring 满丢弃的差错数
     // === 用户态 TSO（软件 GSO）统计 (P0-TASK7) ===
     tcp_tso_sends: u64 = 0, // 命中 TSO 分段路径的 send 调用次数
     tcp_tso_segments: u64 = 0, // 由此产生的 TX 分段（MSS 帧）总数

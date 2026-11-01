@@ -104,10 +104,16 @@ pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tc
     if (!tcp_ctrl.sack_permitted) mask |= FP_BIT_NO_SACK;
     if (tcp_ctrl.rtx_list == null) mask |= FP_BIT_NO_RTX;
     session.fast_path_mask = mask;
-    session.fast_path_expected = tcp_ctrl.rcv_nxt;
-    session.rcv_nxt = tcp_ctrl.rcv_nxt;
-    session.snd_una = tcp_ctrl.snd_una;
-    session.snd_nxt = tcp_ctrl.snd_nxt;
+    if (session.rcv_nxt == 0 or tcp_mod.seqLt(session.rcv_nxt, tcp_ctrl.rcv_nxt)) {
+        session.rcv_nxt = tcp_ctrl.rcv_nxt;
+    }
+    session.fast_path_expected = session.rcv_nxt;
+    if (session.snd_nxt == 0 or tcp_mod.seqLt(session.snd_nxt, tcp_ctrl.snd_nxt)) {
+        session.snd_nxt = tcp_ctrl.snd_nxt;
+    }
+    if (session.snd_una == 0 or tcp_mod.seqLt(session.snd_una, tcp_ctrl.snd_una)) {
+        session.snd_una = tcp_ctrl.snd_una;
+    }
     session.snd_wnd = tcp_ctrl.snd_wnd;
     session.snd_hiwat = tcp_ctrl.snd_hiwat;
     session.rcv_wnd = tcp_ctrl.rcv_wnd;
@@ -116,9 +122,23 @@ pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tc
     session.snd_wscale = tcp_ctrl.snd_wscale;
     session.rcv_wscale = tcp_ctrl.rcv_wscale;
     session.wscale_ok = tcp_ctrl.wscale_ok;
+    session.peer_mss = tcp_ctrl.peer_mss;
+    session.snd_mss = tcp_ctrl.snd_mss;
     session.ecn_enabled = tcp_ctrl.ecn_enabled;
     session.ecn_echo = tcp_ctrl.ecn_echo;
     session.has_ooo = (tcp_ctrl.ooo_bytes > 0 or tcp_ctrl.ooo_list != null);
+}
+
+/// Restore the peer WS encoded in the SYN cookie before interpreting the
+/// third ACK's advertised window. Cookie mode has no retained SYN state.
+fn initPassiveTcpParams(cfg: helpers.Config, v6: bool, ctrl: *session_table_mod.TcpSession, peer_window: u16, peer_wscale: ?u8) void {
+    const opt = helpers.synOptionLayout(cfg, v6);
+    ctrl.rcv_wscale = if (opt.wscale) |ws| ws else 0;
+    ctrl.wscale_ok = opt.wscale != null and peer_wscale != null;
+    ctrl.snd_wscale = if (ctrl.wscale_ok) peer_wscale.? else 0;
+    ctrl.peer_mss = 0;
+    ctrl.snd_mss = opt.mss;
+    ctrl.snd_wnd = @as(u32, peer_window) << @as(u5, @intCast(ctrl.snd_wscale));
 }
 
 inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) void {
@@ -1122,6 +1142,12 @@ fn processMatchedSession(
     var outcome = SessionRxOutcome{};
     const state_t0 = probeNow(self.platform, debug_mode);
 
+    if (tcp.hdr.src_port == 20003 or tcp.hdr.dst_port == 20003 or tcp.hdr.src_port == 20006 or tcp.hdr.dst_port == 20006) {
+        std.log.warn("[PORT_TRACK] processMatchedSession port={} state={any} flags=0x{x} seq={} ack={} payload_len={}", .{
+            tcp.hdr.src_port, session.tcp_state, tcp.flags, tcp.seq_num, tcp.ack_num, tcp.payload_len,
+        });
+    }
+
     self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
     session.last_rx_ns = self.last_now_ns;
     maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
@@ -1199,6 +1225,7 @@ fn processMatchedSession(
 
     if (isAckOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack)) {
         updateScaledSendWindow(session, tcp, self.cfg.tcp.enable_rfc5961);
+        self.sessions.getTcpCtrl(session).snd_wnd = session.snd_wnd;
         // keep-alive 下纯 ACK 通常确认上一响应：必须推进 snd_una、释放 rtx 并
         // 收缩 RTO 定时器，否则 rtx_list 永不清理、重复 ACK 慢路径计数堆积。
         if (tcp.ack_num != session.snd_una or (session.ecn_enabled and (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0)) {
@@ -1228,6 +1255,7 @@ fn processMatchedSession(
     const is_data_hot = isDataOnlyEstablishedHotPath(self, session, tcp, has_payload, has_ack);
     if (is_data_hot) {
         updateScaledSendWindow(session, tcp, self.cfg.tcp.enable_rfc5961);
+        self.sessions.getTcpCtrl(session).snd_wnd = session.snd_wnd;
 
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
@@ -1247,6 +1275,7 @@ fn processMatchedSession(
             };
             session.rcv_nxt += tcp.payload_len;
             session.fast_path_expected = session.rcv_nxt;
+            self.sessions.getTcpCtrl(session).rcv_nxt = session.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = false;
         } else {
@@ -1273,6 +1302,7 @@ fn processMatchedSession(
             };
             session.rcv_nxt += tcp.payload_len;
             session.fast_path_expected = session.rcv_nxt;
+            self.sessions.getTcpCtrl(session).rcv_nxt = session.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
         }
@@ -1356,6 +1386,7 @@ fn processMatchedSession(
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     if (isTimestampDataHotPath(session, tcp_ctrl, tcp, has_payload, has_ack)) {
         updateScaledSendWindow(tcp_ctrl, tcp, self.cfg.tcp.enable_rfc5961);
+        session.snd_wnd = tcp_ctrl.snd_wnd;
         const ring_t0 = probeNow(self.platform, debug_mode);
         buf.data_off += tcp.payload_offset;
         buf.data_len = tcp.payload_len;
@@ -1372,6 +1403,7 @@ fn processMatchedSession(
                 return outcome;
             };
             tcp_ctrl.rcv_nxt += tcp.payload_len;
+            session.rcv_nxt = tcp_ctrl.rcv_nxt;
             session.fast_path_expected = tcp_ctrl.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = false;
@@ -1396,6 +1428,7 @@ fn processMatchedSession(
                 return outcome;
             };
             tcp_ctrl.rcv_nxt += tcp.payload_len;
+            session.rcv_nxt = tcp_ctrl.rcv_nxt;
             session.fast_path_expected = tcp_ctrl.rcv_nxt;
             outcome.delivered = tcp.payload_len;
             outcome.free_buf = true;
@@ -1448,12 +1481,34 @@ fn processMatchedSession(
             if ((tcp.flags & tcp_mod.TCP_FLAG_ECE) != 0 and (tcp.flags & tcp_mod.TCP_FLAG_CWR) == 0) {
                 ctrl.ecn_enabled = true;
             }
+            // ZL-03 / ZL-04: 主动打开的握手参数一次性收敛（WS / 初始发送窗口 / MSS）。
+            // 状态全部来自 helpers.synOptionLayout，与 SYN 中实际写出的选项同源。
+            {
+                const opt = helpers.synOptionLayout(self.cfg, l3_proto == .ipv6);
+                // RFC 7323 §2.2: 只有本端 SYN 真的携带了 WS，对端 SYN-ACK 的 WS 才有效
+                if (opt.wscale) |local_ws| {
+                    ctrl.rcv_wscale = local_ws;
+                    if (tcp.wscale) |peer_ws| {
+                        ctrl.snd_wscale = peer_ws;
+                        ctrl.wscale_ok = true;
+                    }
+                }
+                // 对端 MSS 决定本端单段上限；未通告时按本端 MSS
+                ctrl.peer_mss = tcp.mss orelse 0;
+                ctrl.snd_mss = if (ctrl.peer_mss > 0) @min(opt.mss, ctrl.peer_mss) else opt.mss;
+                // SYN-ACK 的窗口是连接的初始发送窗口
+                const synack_window = if (ctrl.wscale_ok)
+                    @as(u32, tcp.window) << @as(u5, @intCast(ctrl.snd_wscale))
+                else
+                    @as(u32, tcp.window);
+                ctrl.snd_wnd = if (tcp.window > 0) synack_window else self.cfg.tcp.default_ctrl_window;
+            }
             if (transition.send_ack) {
                 enqueueTcpControlPacket(self, l3_proto, session.key.local_port, session.key.remote_port, session.key.local_ip, session.key.remote_ip, peer_mac, ctrl.snd_nxt, tcp.seq_num +% 1, tcp_mod.TCP_FLAG_ACK);
             }
             if (transition.notify_established) {
                 outcome.event_type = .connected;
-                ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+                ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
             }
             // 状态迁移到 established，立即刷新快速路径 mask 和构建 ACK 模板
             updateFastPathMask(session, ctrl);
@@ -1467,15 +1522,12 @@ fn processMatchedSession(
         if (self.sessions.getTcpCtrl(session).rcv_nxt == 0) {
             self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
         }
-        if (tcp.wscale) |ws| {
-            self.sessions.getTcpCtrl(session).snd_wscale = ws;
-            // P1-3: Use configured rcv_wscale instead of hardcoded 7
-            self.sessions.getTcpCtrl(session).rcv_wscale = self.cfg.tcp.rcv_wscale;
-            self.sessions.getTcpCtrl(session).wscale_ok = true;
-        }
+        // ZL-03 / ZL-04: 被动打开握手完成时的窗口缩放与 MSS 收敛。
+        // ACK 中不会重发 WS/MSS，因此对端参数按未知处理（保守：不缩放对端窗口）。
+        initPassiveTcpParams(self.cfg, l3_proto == .ipv6, self.sessions.getTcpCtrl(session), tcp.window, null);
         if (transition.notify_established) {
             self.sessions.promotePendingTcpConnTuple(session);
-            self.sessions.getTcpCtrl(session).initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+            self.sessions.getTcpCtrl(session).initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
             self.sessions.getTcpCtrl(session).rcv_wnd = self.cfg.tcp.max_rx_window_bytes;
         }
         if (!has_payload and transition.notify_established) outcome.event_type = .connected;
@@ -1641,6 +1693,9 @@ pub const TcpParsedMeta = struct {
     sack_blocks_len: u8 = 0,
     tsval: ?u32 = null,
     tsecr: ?u32 = null,
+    /// 对端 MSS / 窗口缩放（仅握手包带选项有意义）
+    mss: ?u16 = null,
+    wscale: ?u8 = null,
 };
 
 /// 处理 TCP 接收路径的主入口
@@ -1747,6 +1802,8 @@ pub fn handleTcpRx(
             .sack_blocks_len = m.sack_blocks_len,
             .tsval = m.tsval,
             .tsecr = m.tsecr,
+            .mss = m.mss,
+            .wscale = m.wscale,
         };
     } else {
         const parse_t0 = probeNow(self.platform, debug_mode);
@@ -1947,9 +2004,9 @@ pub fn handleTcpRx(
             if (debug_mode) std.log.debug("SYN received: local_port={}, remote_ip=0x{x}:{}, event_type={any}", .{ tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, result.event_type });
             const ecn_requested = (tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) == (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR);
             const syn_ack = if (family == .ipv4)
-                generateSynAckFast(tcp_ctx, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested)
+                generateSynAckFast(tcp_ctx, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested, tcp.wscale)
             else
-                generateSynAckV6Fast(tcp_ctx, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested);
+                generateSynAckV6Fast(tcp_ctx, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, peer_mac, tcp.seq_num + 1, packet_headroom, ecn_requested, tcp.wscale);
             if (syn_ack) |syn_ack_buf| {
                 if (debug_mode) std.log.debug("SYN-ACK generated successfully. Pushing to tx_ring...", .{});
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_synack_build_ns, synack_build_t0);
@@ -2097,16 +2154,18 @@ pub fn handleTcpRx(
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_listener_syn_cookie_branch_total_ns, listener_syn_cookie_branch_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_listener_syn_cookie_branch_total_calls += 1;
             }
-            var syn_cookie_ok = false;
+            var cookie_options: ?@import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.VerifiedOptions = null;
             if (has_ack) {
                 const syn_cookie_t0 = probeNow(self.platform, debug_mode);
-                syn_cookie_ok = if (family == .ipv4)
-                    verifySynCookieAck(tcp, src_ip, dst_ip, self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots, self.last_now_ns)
+                const cookie = @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots);
+                cookie_options = if (family == .ipv4)
+                    cookie.verifyWithOptions(tcp.ack_num, src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns)
                 else
-                    @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(self.syn_cookie_key, self.cfg.tcp.syn_cookie_slot_seconds, self.cfg.tcp.syn_cookie_accepted_slots).verifyV6(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
+                    cookie.verifyV6WithOptions(tcp.ack_num, src_ip6.?, dst_ip6.?, tcp.hdr.src_port, tcp.hdr.dst_port, self.last_now_ns);
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_cookie_verify_ns, syn_cookie_t0);
                 if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_cookie_verify_calls += 1;
             }
+            const syn_cookie_ok = cookie_options != null;
             // SYN_COOKIE_DIAG：Debug 模式下采样日志（前 16 次）
             if (builtin.mode == .Debug) {
                 const cookie = @import("../../l4/tcp/tcp_syn_cookie.zig").SynCookie.init(
@@ -2181,16 +2240,8 @@ pub fn handleTcpRx(
                             tcp_ctrl.ecn_enabled = true;
                         }
                         tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        if (self.cfg.tcp.rcv_wscale > 0) {
-                            tcp_ctrl.rcv_wscale = self.cfg.tcp.rcv_wscale;
-                            tcp_ctrl.snd_wscale = self.cfg.tcp.rcv_wscale;
-                            tcp_ctrl.wscale_ok = true;
-                        } else {
-                            tcp_ctrl.snd_wscale = 0;
-                            tcp_ctrl.rcv_wscale = 0;
-                            tcp_ctrl.wscale_ok = false;
-                        }
-                        tcp_ctrl.snd_wnd = if (tcp.hdr.window > 0) tcp.hdr.window else self.cfg.tcp.default_ctrl_window;
+                        initPassiveTcpParams(self.cfg, l3_proto == .ipv6, tcp_ctrl, tcp.hdr.window, cookie_options.?.peer_wscale);
+                        accepted_session.snd_wnd = tcp_ctrl.snd_wnd;
                         self.sessions.removeIfWildcard(accepted_session);
                         accepted_session.key.remote_ip = src_ip;
                         accepted_session.key.remote_port = tcp.hdr.src_port;
@@ -2205,7 +2256,7 @@ pub fn handleTcpRx(
                             std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
                         }
                         accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
-                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
                         buildAckTemplate(self, accepted_session, l3_proto);
@@ -2316,16 +2367,8 @@ pub fn handleTcpRx(
                         }
                         conn_ecn = tcp_ctrl.ecn_enabled;
                         tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        if (self.cfg.tcp.rcv_wscale > 0) {
-                            tcp_ctrl.rcv_wscale = self.cfg.tcp.rcv_wscale;
-                            tcp_ctrl.snd_wscale = self.cfg.tcp.rcv_wscale;
-                            tcp_ctrl.wscale_ok = true;
-                        } else {
-                            tcp_ctrl.snd_wscale = 0;
-                            tcp_ctrl.rcv_wscale = 0;
-                            tcp_ctrl.wscale_ok = false;
-                        }
-                        tcp_ctrl.snd_wnd = if (tcp.hdr.window > 0) tcp.hdr.window else self.cfg.tcp.default_ctrl_window;
+                        initPassiveTcpParams(self.cfg, l3_proto == .ipv6, tcp_ctrl, tcp.hdr.window, cookie_options.?.peer_wscale);
+                        accepted_session.snd_wnd = tcp_ctrl.snd_wnd;
                         self.sessions.removeIfWildcard(accepted_session);
                         accepted_session.key.remote_ip = src_ip;
                         accepted_session.key.remote_port = tcp.hdr.src_port;
@@ -2339,7 +2382,7 @@ pub fn handleTcpRx(
                             std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
                         }
                         accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
-                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
                         self.sessions.promotePendingTcpConnTuple(accepted_session);
                         updateFastPathMask(accepted_session, tcp_ctrl);
                         buildAckTemplate(self, accepted_session, l3_proto);

@@ -3,7 +3,7 @@
 ///
 /// 功能说明：
 /// - 基于 DXR 算法的 24-8 LPM（最长前缀匹配）路由表
-/// - Level 1: 前 24 位直接查找表（16MB）
+/// - Level 1: 前 24 位直接查找表（2^24 × 4 B = 64 MiB，首次 addRoute 时懒分配）
 /// - Level 2: 后 8 位查找表（当掩码 > 24）
 /// - 支持增量热更新（RCU 风格）
 /// - O(1) 最长前缀匹配
@@ -25,8 +25,11 @@ pub const RouteEntry = struct {
 };
 
 /// 简单的 DXR 启发的 24-8 LPM 路由表
-/// Level 1: 前 24 位直查表 (16MB memory)
+/// Level 1: 前 24 位直查表（`1 << 24` 个 u32 = 64 MiB，懒分配；不是 16 MB）
 /// Level 2: 后 8 位查找表 (如果掩码 > 24)
+///
+/// 内存说明：64 MiB 是**单实例**成本，`calculateMemorySize()` 不包含它（路由表按需创建）。
+/// 多核多实例部署时按实例数线性放大，若只做静态路由可考虑改成二级表或直接哈希匹配。
 pub const RouteTable = struct {
     allocator: std.mem.Allocator,
 

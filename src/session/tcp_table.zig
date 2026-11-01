@@ -76,6 +76,10 @@ pub const TcpSessionEntry = struct {
     rcv_wscale: u8 = 0,
     /// 是否启用窗口缩放
     wscale_ok: bool = false,
+    /// 对端通告的 MSS（0 = 未协商，按本端 MSS 处理）
+    peer_mss: u16 = 0,
+    /// 实际发送分段上限（= min(本端 MSS, peer_mss)）
+    snd_mss: u16 = 0,
     /// 未确认报文计数（延时 ACK 判定）
     unacked_pkts: u8 = 0,
     /// 是否存在乱序数据（快速路径检查避免读取冷结构 ooo_bytes）
@@ -218,12 +222,18 @@ pub const TcpSession = struct {
     snd_wscale: u8 = 0,
     /// 接收窗口缩放因子
     rcv_wscale: u8 = 0,
+    /// 对端通告的 MSS（0 = 未协商，按本端 MSS 处理）
+    peer_mss: u16 = 0,
+    /// 实际发送分段上限（= min(本端 MSS, peer_mss)）
+    snd_mss: u16 = 0,
     /// 对端 MAC 地址（用于二层转发）
     dst_mac: [6]u8 = [_]u8{0} ** 6,
     /// 对端 IPv6 地址
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
     /// 监听器专属 Backlog 缓冲切片 (仅作为监听器且有入向连接时按需惰性分配)
     backlog: ?[]TablePendingAccept = null,
+    /// Backlog 环容量（首次入队时按 max_pending_accepts 定容；0 表示尚未分配）
+    backlog_capacity: u32 = 0,
     /// 等待接受连接环头指针
     pending_accept_head: u32 = 0,
     /// 等待接受连接环长度
@@ -267,26 +277,34 @@ pub const TcpSession = struct {
         return self.backlog;
     }
 
-    fn ensureBacklogSlice(self: *TcpSession) ?[]TablePendingAccept {
+    fn ensureBacklogSlice(self: *TcpSession, max_limit: u32) ?[]TablePendingAccept {
         if (self.backlog == null) {
-            self.backlog = std.heap.page_allocator.alloc(TablePendingAccept, GLOBAL_MAX_PENDING_ACCEPTS) catch return null;
+            const capacity = std.math.clamp(max_limit, 1, GLOBAL_MAX_PENDING_ACCEPTS);
+            self.backlog = std.heap.page_allocator.alloc(TablePendingAccept, capacity) catch return null;
             @memset(self.backlog.?, TablePendingAccept{});
+            self.backlog_capacity = capacity;
         }
         return self.backlog;
     }
 
+    /// 环取模基数（与 ensureBacklogSlice 分配的容量保持一致）
+    fn backlogRingCapacity(self: *const TcpSession) u32 {
+        return if (self.backlog_capacity == 0) GLOBAL_MAX_PENDING_ACCEPTS else self.backlog_capacity;
+    }
+
     /// 初始化连接级专属拥塞控制算法实例
-    pub fn initCc(self: *TcpSession, algo: traits_mod.AlgorithmId, mss: u32, now_ns: u64) void {
+    /// 参数 init_cwnd_segments: 来自 `cfg.tcp.init_cwnd_segments`，作为 CC 初始拥塞窗口（传 0 时用算法内置默认值）
+    pub fn initCc(self: *TcpSession, algo: traits_mod.AlgorithmId, mss: u32, now_ns: u64, init_cwnd_segments: u32) void {
         self.cc_algo = algo;
         switch (algo) {
             .bbr => {
-                self.bbr = bbr_mod.Bbr.init(mss, now_ns);
+                self.bbr = bbr_mod.Bbr.initWithCwnd(mss, init_cwnd_segments, now_ns);
             },
             .newreno => {
-                self.newreno = newreno_mod.NewReno.init(mss);
+                self.newreno = newreno_mod.NewReno.initWithCwnd(mss, init_cwnd_segments);
             },
             .bbr2 => {
-                self.bbr2 = bbr2_mod.Bbr2.init(mss, now_ns);
+                self.bbr2 = bbr2_mod.Bbr2.initWithCwnd(mss, init_cwnd_segments, now_ns);
             },
             // .bbr2 的真实实例化在 M4 接入（cc/bbr2.zig）；现阶段回退到引擎级 fallback
             .noop, .custom => {},
@@ -341,6 +359,9 @@ pub const TcpSession = struct {
         self.sack_permitted = false;
         self.ts_enabled = false;
         self.wscale_ok = false;
+        // MSS 协商结果随握手刷新，新连接不得复用上一代的 snd_mss。
+        self.peer_mss = 0;
+        self.snd_mss = 0;
         self.dup_ack_cnt = 0;
         self.retrans_count = 0;
         self.keepalive_probe_count = 0;
@@ -360,7 +381,7 @@ pub const TcpSession = struct {
         const pool = self.getBacklogSlice() orelse return false;
         var i: u32 = 0;
         while (i < self.pending_accept_len) : (i += 1) {
-            const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+            const idx = (self.pending_accept_head + i) % self.backlogRingCapacity();
             const p = pool[idx];
             if (p.remote_port == pending.remote_port and p.local_ip == pending.local_ip and p.remote_ip == pending.remote_ip and
                 std.mem.eql(u8, &p.remote_ip6, &pending.remote_ip6)) return true;
@@ -380,12 +401,12 @@ pub const TcpSession = struct {
     pub fn enqueuePendingAccept(self: *TcpSession, pending: TablePendingAccept, max_limit: u32) bool {
         self.lockPendingAccept();
         defer self.unlockPendingAccept();
-        const pool = self.ensureBacklogSlice() orelse return false;
+        const pool = self.ensureBacklogSlice(max_limit) orelse return false;
 
-        const limit = @min(max_limit, GLOBAL_MAX_PENDING_ACCEPTS);
+        const limit = @min(max_limit, self.backlogRingCapacity());
         if (self.pending_accept_len >= limit) return false;
 
-        const idx = (self.pending_accept_head + self.pending_accept_len) % GLOBAL_MAX_PENDING_ACCEPTS;
+        const idx = (self.pending_accept_head + self.pending_accept_len) % self.backlogRingCapacity();
         pool[idx] = pending;
         self.pending_accept_len += 1;
         return true;
@@ -399,7 +420,7 @@ pub const TcpSession = struct {
         const pool = self.getBacklogSlice() orelse return null;
         const idx = self.pending_accept_head;
         const pending = pool[idx];
-        self.pending_accept_head = (self.pending_accept_head + 1) % GLOBAL_MAX_PENDING_ACCEPTS;
+        self.pending_accept_head = (self.pending_accept_head + 1) % self.backlogRingCapacity();
         self.pending_accept_len -= 1;
         if (self.pending_accept_len == 0) self.pending_accept_head = 0;
         return pending;
@@ -421,7 +442,7 @@ pub const TcpSession = struct {
         var back: u32 = 0;
         while (back < scan_count) : (back += 1) {
             const i = self.pending_accept_len - 1 - back;
-            const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+            const idx = (self.pending_accept_head + i) % self.backlogRingCapacity();
             const p = pool[idx];
             if (p.remote_port == remote_port) {
                 var match = false;
@@ -440,7 +461,7 @@ pub const TcpSession = struct {
         // Fallback: rare case where the stale entry is older than the window.
         var i: u32 = 0;
         while (i < self.pending_accept_len - scan_count) : (i += 1) {
-            const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+            const idx = (self.pending_accept_head + i) % self.backlogRingCapacity();
             const p = pool[idx];
             if (p.remote_port == remote_port) {
                 var match = false;
@@ -470,8 +491,8 @@ pub const TcpSession = struct {
     }
 
     fn removePendingAcceptAt(self: *TcpSession, pool: []TablePendingAccept, i: u32) bool {
-        const last_idx = (self.pending_accept_head + self.pending_accept_len - 1) % GLOBAL_MAX_PENDING_ACCEPTS;
-        const idx = (self.pending_accept_head + i) % GLOBAL_MAX_PENDING_ACCEPTS;
+        const last_idx = (self.pending_accept_head + self.pending_accept_len - 1) % self.backlogRingCapacity();
+        const idx = (self.pending_accept_head + i) % self.backlogRingCapacity();
         if (i != self.pending_accept_len - 1) {
             pool[idx] = pool[last_idx];
         }
@@ -731,4 +752,33 @@ pub fn getByPcb(pcb_index: []const u32, tcp_hot: []const TcpSessionEntry, pcb_id
         pos = (pos + 1) & mask;
     }
     return null;
+}
+
+test "PendingAccept backlog 按 max_pending_accepts 定容" {
+    const testing = std.testing;
+    const p = TablePendingAccept{ .remote_port = 1234 };
+
+    // 默认配置 256 → 256×68B ≈ 17 KiB（此前固定 65536 项 ≈ 4.25 MiB）
+    var small = TcpSession{};
+    defer small.deinit();
+    try testing.expect(small.enqueuePendingAccept(p, 4));
+    try testing.expectEqual(@as(u32, 4), small.backlog_capacity);
+    try testing.expectEqual(@as(usize, 4), small.backlog.?.len);
+    try testing.expect(small.enqueuePendingAccept(p, 4));
+    try testing.expect(small.enqueuePendingAccept(p, 4));
+    try testing.expect(small.enqueuePendingAccept(p, 4));
+    // 达到配置上限后拒绝，而不是越界写入
+    try testing.expect(!small.enqueuePendingAccept(p, 4));
+    try testing.expectEqual(@as(u32, 4), small.pending_accept_len);
+
+    // max_limit 大于已分配容量时按实际容量截断，不会越界写入
+    var large = TcpSession{};
+    defer large.deinit();
+    try testing.expect(large.enqueuePendingAccept(p, 8));
+    try testing.expectEqual(@as(u32, 8), large.backlog_capacity);
+    var i: u32 = 1;
+    while (i < 8) : (i += 1) try testing.expect(large.enqueuePendingAccept(p, 8));
+    try testing.expect(!large.enqueuePendingAccept(p, 1024));
+    try testing.expectEqual(@as(u32, 8), large.pending_accept_len);
+    try testing.expectEqual(@as(usize, 8), large.backlog.?.len);
 }

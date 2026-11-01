@@ -135,6 +135,27 @@ pub fn moreFragments(hdr: *const Ipv4Hdr) bool {
     return (flags & 0x2000) != 0;
 }
 
+/// 检查是否为未指定地址（0.0.0.0）
+/// 地址字段与 `parse()` 一致：按大端从线路读出后的本地整数
+pub fn isUnspecified(addr: core.Ipv4Addr) bool {
+    return addr == 0;
+}
+
+/// 检查是否为回环地址（127.0.0.0/8）
+pub fn isLoopback(addr: core.Ipv4Addr) bool {
+    return (addr >> 24) == 127;
+}
+
+/// 检查是否为多播地址（224.0.0.0/4）
+pub fn isMulticast(addr: core.Ipv4Addr) bool {
+    return (addr >> 28) == 0xE;
+}
+
+/// 检查是否为受限广播地址（255.255.255.255）
+pub fn isLimitedBroadcast(addr: core.Ipv4Addr) bool {
+    return addr == 0xFFFF_FFFF;
+}
+
 /// 解析IPv4头
 /// Parse IPv4 header from buffer
 ///
@@ -232,7 +253,6 @@ pub fn writeRaw(out: *[IPV4_HDR_MIN_SIZE]u8, hdr: Ipv4Hdr, use_offload: bool) vo
     }
 }
 
-
 /// 计算IP头校验和（从网络字节序字节切片）
 /// Compute IP header checksum from a raw network-byte-order byte slice
 /// 传入时校验和字段应已置零
@@ -245,10 +265,10 @@ pub fn computeChecksumBytes(bytes: []const u8) u16 {
         const w3 = std.mem.readInt(u32, bytes[12..16], .big);
         const w4 = std.mem.readInt(u32, bytes[16..20], .big);
         var sum: u64 = @as(u64, (w0 >> 16) + (w0 & 0xFFFF)) +
-                       @as(u64, (w1 >> 16) + (w1 & 0xFFFF)) +
-                       @as(u64, (w2 >> 16) + (w2 & 0xFFFF)) +
-                       @as(u64, (w3 >> 16) + (w3 & 0xFFFF)) +
-                       @as(u64, (w4 >> 16) + (w4 & 0xFFFF));
+            @as(u64, (w1 >> 16) + (w1 & 0xFFFF)) +
+            @as(u64, (w2 >> 16) + (w2 & 0xFFFF)) +
+            @as(u64, (w3 >> 16) + (w3 & 0xFFFF)) +
+            @as(u64, (w4 >> 16) + (w4 & 0xFFFF));
         while (sum >> 16 != 0) {
             sum = (sum & 0xFFFF) + (sum >> 16);
         }
@@ -327,6 +347,23 @@ pub fn buildHeaderWithDscpEcn(
     var hdr = buildHeader(src, dst, proto, payload_len);
     hdr.dscp_ecn = dscp_ecn;
     return hdr;
+}
+
+test "ipv4 address classification" {
+    const testing = std.testing;
+
+    try testing.expect(isUnspecified(0));
+    try testing.expect(!isUnspecified(0x01000000));
+
+    try testing.expect(isLoopback(0x7F000001)); // 127.0.0.1
+    try testing.expect(!isLoopback(0x80000001));
+
+    try testing.expect(isMulticast(0xE0000001)); // 224.0.0.1
+    try testing.expect(isMulticast(0xEFFFFFFE)); // 239.255.255.254
+    try testing.expect(!isMulticast(0xDFFFFFFF));
+
+    try testing.expect(isLimitedBroadcast(0xFFFFFFFF));
+    try testing.expect(!isLimitedBroadcast(0xC0A801FF));
 }
 
 test "ipv4 header length" {

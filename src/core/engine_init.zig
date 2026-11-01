@@ -16,6 +16,7 @@ const traits_mod = @import("traits.zig");
 const timer_mod = @import("../timer/timer.zig");
 const event_mod = @import("event.zig");
 const ipv4_reassembly = @import("../l3/ipv4_reassembly.zig");
+const ipv6_reassembly = @import("../l3/ipv6_reassembly.zig");
 const flow_ctrl_mod = @import("flow_ctrl.zig");
 const helpers = @import("engine_helpers.zig");
 const flow_cache = @import("engine_flow_cache.zig");
@@ -143,8 +144,10 @@ pub fn initWithFullInto(
     errdefer routes.deinit();
     var arp_cache = try arp_mod.ArpCache.init(allocator, cfg.tables.max_arp_entries);
     errdefer arp_cache.deinit();
+    arp_cache.setTimeoutNs(@as(u64, cfg.timers.arp_cache_timeout_ms) * std.time.ns_per_ms);
     var ndp_cache = try icmpv6_mod.NeighborCache.init(allocator, cfg.tables.max_ndp_entries);
     errdefer ndp_cache.deinit();
+    ndp_cache.setReachableTimeNs(@as(u64, cfg.timers.ndp_cache_timeout_ms) * std.time.ns_per_ms);
     var syn_cookie_key: [16]u8 = undefined;
     if (builtin.is_test) {
         @memcpy(&syn_cookie_key, "ZLinkSecretKey12");
@@ -167,6 +170,7 @@ pub fn initWithFullInto(
         .tcp_rx_flow_cache = runtime_state.tcp_rx_flow_cache,
         .udp_rx_flow_cache = runtime_state.udp_rx_flow_cache,
         .reassembly = ipv4_reassembly.ReassemblyBuffer.init(allocator, cfg.reassembly.ipv4_max_entries, cfg.reassembly.ipv4_timeout_ns),
+        .ipv6_reassembly = ipv6_reassembly.ReassemblyBuffer.init(allocator, cfg.reassembly.ipv6_max_entries, cfg.reassembly.ipv6_timeout_ns),
         .rx_ring_storage = runtime_state.rx_ring_storage,
     };
     out.stats = .{};

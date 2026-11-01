@@ -122,6 +122,8 @@ pub const ExtHdrResult = struct {
     final_next: u8,
     /// 负载偏移量（跳过所有扩展头后的位置）
     payload_offset: u16,
+    /// 链上第一个分片头的偏移（无分片头时为 null）
+    frag_pos: ?u16 = null,
 };
 
 /// 扩展头最大遍历深度（防止恶意深度嵌套）
@@ -210,16 +212,9 @@ pub fn parseExtHeaders(data: []const u8, base_offset: u16, first_next: u8) core.
     var next_hdr = first_next;
     var offset: u16 = base_offset;
     var hops: u8 = 0;
+    var frag_pos: ?u16 = null;
 
-    while (switch (next_hdr) {
-        IPV6_NEXT_HOPBYHOP,
-        IPV6_NEXT_ROUTING,
-        IPV6_NEXT_DSTOPTS,
-        IPV6_NEXT_FRAGMENT,
-        IPV6_NEXT_AUTH,
-        => true,
-        else => false,
-    }) {
+    while (isExtensionHeader(next_hdr)) {
         if (hops >= IPV6_MAX_EXT_HOPS) return core.Error.Invalid;
         hops += 1;
 
@@ -230,8 +225,9 @@ pub fn parseExtHeaders(data: []const u8, base_offset: u16, first_next: u8) core.
 
         switch (next_hdr) {
             IPV6_NEXT_FRAGMENT => {
-                if (offset + 8 > data.len) return core.Error.Invalid;
-                offset += 8;
+                if (offset + IPV6_FRAG_HDR_SIZE > data.len) return core.Error.Invalid;
+                if (frag_pos == null) frag_pos = offset;
+                offset += IPV6_FRAG_HDR_SIZE;
             },
             IPV6_NEXT_AUTH => {
                 const total_len = (@as(u16, hdr_len_raw) + 2) * 4;
@@ -251,6 +247,51 @@ pub fn parseExtHeaders(data: []const u8, base_offset: u16, first_next: u8) core.
     return ExtHdrResult{
         .final_next = next_hdr,
         .payload_offset = offset,
+        .frag_pos = frag_pos,
+    };
+}
+
+/// 判断是否为需要逐层跳过的扩展头
+pub fn isExtensionHeader(next_header: u8) bool {
+    return switch (next_header) {
+        IPV6_NEXT_HOPBYHOP, IPV6_NEXT_ROUTING, IPV6_NEXT_DSTOPTS, IPV6_NEXT_FRAGMENT, IPV6_NEXT_AUTH => true,
+        else => false,
+    };
+}
+
+/// 带扩展头链的解析结果
+pub const Ipv6ExtView = struct {
+    /// 基本头视图
+    view: Ipv6View,
+    /// 跳过扩展头后的上层协议号
+    final_next: u8,
+    /// 上层负载偏移（从 IPv6 头起点计，已跳过扩展头）
+    payload_offset: u16,
+    /// 上层负载长度（本片）
+    payload_len: u16,
+    /// 链上第一个分片头（若存在）
+    frag: ?Ipv6FragHdr,
+};
+
+/// 解析 IPv6 头并逐层跳过扩展头
+/// 无扩展头时行为与 parse() 一致；分片头只记录不展开，由重组层处理
+pub fn parseWithExtensions(buf: *mem.Buffer) core.Error!Ipv6ExtView {
+    const view = try parse(buf);
+    const data = mem.slice(buf);
+
+    // 复用 parseExtHeaders 的唯一一份扩展头遍历逻辑，避免两处实现各自漂移。
+    const ext = try parseExtHeaders(data, IPV6_HDR_SIZE, view.hdr.next_header);
+    const ext_len = ext.payload_offset - IPV6_HDR_SIZE;
+    if (view.payload_len < ext_len) return core.Error.Invalid;
+
+    const frag: ?Ipv6FragHdr = if (ext.frag_pos) |pos| try parseFragHdr(data, pos) else null;
+
+    return Ipv6ExtView{
+        .view = view,
+        .final_next = ext.final_next,
+        .payload_offset = ext.payload_offset,
+        .payload_len = view.payload_len - ext_len,
+        .frag = frag,
     };
 }
 
@@ -281,7 +322,6 @@ pub fn writeRaw(out: *[IPV6_HDR_SIZE]u8, hdr: Ipv6Hdr) void {
     @memcpy(out[8..24], &hdr.src);
     @memcpy(out[24..40], &hdr.dst);
 }
-
 
 /// 构建基本IPv6头（返回本地字节序）
 /// Build basic IPv6 header (returns native byte order)
@@ -597,6 +637,7 @@ test "ipv6 parseExtHeaders handles fragment header" {
     const result = try parseExtHeaders(&pkt, base, IPV6_NEXT_FRAGMENT);
     try testing.expectEqual(IPV6_NEXT_ICMPV6, result.final_next);
     try testing.expectEqual(@as(u16, 48), result.payload_offset);
+    try testing.expectEqual(@as(?u16, base), result.frag_pos);
 }
 
 test "ipv6 parseExtHeaders rejects too many hops" {
@@ -637,4 +678,103 @@ test "ipv6 parseExtHeaders no extension headers" {
     const result = try parseExtHeaders(&pkt, 40, IPV6_NEXT_TCP);
     try testing.expectEqual(IPV6_NEXT_TCP, result.final_next);
     try testing.expectEqual(@as(u16, 40), result.payload_offset);
+    try testing.expectEqual(@as(?u16, null), result.frag_pos);
+}
+
+/// 构造一个以 IPv6 基本头开头的测试包（src=2001::1, dst=2001::2），返回可直接解析的 Buffer
+fn testIpv6Buffer(raw: []u8, payload_len: u16, first_next: u8) mem.Buffer {
+    @memset(raw, 0);
+    raw[0] = 0x60;
+    std.mem.writeInt(u16, raw[4..6], payload_len, .big);
+    raw[6] = first_next;
+    raw[7] = 64;
+    raw[8] = 0x20;
+    raw[9] = 0x01;
+    raw[23] = 0x01;
+    raw[24] = 0x20;
+    raw[25] = 0x01;
+    raw[39] = 0x02;
+
+    var buf = mem.Buffer.init(raw.ptr);
+    buf.data_off = 0;
+    buf.data_len = @intCast(raw.len);
+    buf.buf_len = @intCast(raw.len);
+    return buf;
+}
+
+test "ipv6 parseWithExtensions skips hop-by-hop to udp" {
+    const testing = std.testing;
+
+    var raw: [40 + 8 + 8]u8 = undefined;
+    var buf = testIpv6Buffer(&raw, 8 + 8, IPV6_NEXT_HOPBYHOP);
+    raw[40] = IPV6_NEXT_UDP; // HBH 的 next
+    raw[41] = 0; // hdr_ext_len=0 → 8 字节
+
+    const ip6 = try parseWithExtensions(&buf);
+    try testing.expectEqual(IPV6_NEXT_UDP, ip6.final_next);
+    try testing.expectEqual(@as(u16, 48), ip6.payload_offset);
+    try testing.expectEqual(@as(u16, 8), ip6.payload_len);
+    try testing.expectEqual(@as(?Ipv6FragHdr, null), ip6.frag);
+}
+
+test "ipv6 parseWithExtensions skips dest-opts then auth header" {
+    const testing = std.testing;
+
+    const auth_len: u16 = 12; // (hdr_ext_len=1 + 2) * 4
+    var raw: [40 + 8 + 12 + 20]u8 = undefined;
+    var buf = testIpv6Buffer(&raw, 8 + auth_len + 20, IPV6_NEXT_DSTOPTS);
+    raw[40] = IPV6_NEXT_AUTH;
+    raw[41] = 0; // Dest-Opts 8 字节
+    raw[48] = IPV6_NEXT_TCP;
+    raw[49] = 1; // AH = (1 + 2) * 4 = 12 字节
+
+    const ip6 = try parseWithExtensions(&buf);
+    try testing.expectEqual(IPV6_NEXT_TCP, ip6.final_next);
+    try testing.expectEqual(@as(u16, 60), ip6.payload_offset);
+    try testing.expectEqual(@as(u16, 20), ip6.payload_len);
+}
+
+test "ipv6 parseWithExtensions rejects extension header beyond buffer" {
+    const testing = std.testing;
+
+    var raw: [40 + 8 + 8]u8 = undefined;
+    var buf = testIpv6Buffer(&raw, 8, IPV6_NEXT_HOPBYHOP);
+    raw[40] = IPV6_NEXT_UDP;
+    raw[41] = 255; // hdr_ext_len=255 → 2048 字节，远超缓冲
+
+    try testing.expectError(core.Error.Invalid, parseWithExtensions(&buf));
+}
+
+test "ipv6 parseWithExtensions rejects extension chain longer than payload_len" {
+    const testing = std.testing;
+
+    var raw: [40 + 8 + 8]u8 = undefined;
+    var buf = testIpv6Buffer(&raw, 8, IPV6_NEXT_HOPBYHOP); // payload_len 只声明 8 字节
+    raw[40] = IPV6_NEXT_HOPBYHOP; // 第二层仍是扩展头 → 总计 16 字节
+    raw[41] = 0;
+    raw[48] = IPV6_NEXT_UDP;
+    raw[49] = 0;
+
+    try testing.expectError(core.Error.Invalid, parseWithExtensions(&buf));
+}
+
+test "ipv6 parseWithExtensions exposes fragment header and excludes it from payload" {
+    const testing = std.testing;
+
+    var raw: [40 + 8 + 16]u8 = undefined;
+    var buf = testIpv6Buffer(&raw, 8 + 16, IPV6_NEXT_FRAGMENT);
+    raw[40] = IPV6_NEXT_UDP;
+    raw[41] = 0;
+    // offset/M：raw = (2 << 3) | 1 → offset=2 单位(16B)、M=1
+    std.mem.writeInt(u16, raw[42..44], (2 << 3) | 1, .big);
+    std.mem.writeInt(u32, raw[44..48], 0xAABBCCDD, .big);
+
+    const ip6 = try parseWithExtensions(&buf);
+    try testing.expectEqual(IPV6_NEXT_UDP, ip6.final_next);
+    try testing.expectEqual(@as(u16, 48), ip6.payload_offset);
+    try testing.expectEqual(@as(u16, 16), ip6.payload_len);
+    const frag = ip6.frag orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 2), frag.frag_offset);
+    try testing.expect(frag.more);
+    try testing.expectEqual(@as(u32, 0xAABBCCDD), frag.id);
 }

@@ -27,7 +27,7 @@
 | 层级 | 协议 |
 |------|------|
 | L2 | Ethernet, ARP |
-| L3 | IPv4, IPv6, ICMPv4, ICMPv6（部分支持） |
+| L3 | IPv4, IPv6, ICMPv4, ICMPv6（Echo/NDP/端口不可达） |
 | L4 | TCP, UDP |
 
 ## 快速开始与验证
@@ -37,7 +37,7 @@
 ./script/ci_gate.sh
 
 # 自动化测试
-zig build test               # 单元测试 (231 项用例)
+zig build test               # 单元测试 (286 项用例)
 zig build test-integration   # 协议端到端集成测试 (23 项用例)
 zig build test-fuzz-smoke    # Fuzz 模糊测试冒烟
 zig build test-perf          # 14 项性能与压力测试
@@ -106,13 +106,13 @@ if (engine.peekTx()) |_| {
 
 | 文档 | 说明 |
 |------|------|
-| [docs/INDEX.md](docs/INDEX.md) | **全部文档统一导航**（Wiki 19 章 + 既有设计文档） |
+| [docs/INDEX.md](docs/INDEX.md) | **文档统一导航**（Repo Wiki 22 章 + 修复台账） |
 | [docs/wiki/Home.md](docs/wiki/Home.md) | Repo Wiki 首页（基于源码核查的实现事实、代码地图与故障排查） |
-| [01_guide.md](docs/01_guide.md) | 使用指南 |
-| [02_architecture.md](docs/02_architecture.md) | 架构设计 |
-| [03_api.md](docs/03_api.md) | API 参考 |
-| [12_external_integration.md](docs/12_external_integration.md) | 外部接入指南 |
-| [08_state-machines.md](docs/08_state-machines.md) | 状态机 |
+| [01-overview.md](docs/wiki/01-overview.md) | 项目总览与使用入口 |
+| [02-architecture.md](docs/wiki/02-architecture.md) | 架构设计 |
+| [03-engine-api.md](docs/wiki/03-engine-api.md) | Engine API 参考 |
+| [11-integration.md](docs/wiki/11-integration.md) | 外部接入指南 |
+| [06-tcp-stack.md](docs/wiki/06-tcp-stack.md) | TCP 状态机与握手/重传细节 |
 
 ## 项目结构
 
@@ -145,7 +145,7 @@ src/
 
 ## 当前限制
 
-- IPv4 分片重组已接入主路径；ICMPv6 当前仍为部分支持。
+- IPv4 / IPv6 分片重组均已接入主路径（IPv6 含扩展头链遍历）；ICMP 差错生成已接入（UDP 端口不可达回 Port Unreachable，v4/v6 双栈）；Time Exceeded 因不实现转发而无触发点。
 - `writeNextTx()` 是兼容性序列化接口，适合测试和简单集成；复杂发送路径应优先直接消费引擎待发送缓冲。
 - TCP ACK 发送策略仍在持续收敛，Delayed ACK 与拥塞控制联动尚未完全定型。
 - IPv6 会话查找当前仍以本地端口回退路径为主，双栈索引语义尚未完全收敛。
@@ -174,7 +174,7 @@ src/
 1. `Engine` 继续保持主边界聚合器角色，新增运行时状态优先收进内部子系统，不再回到顶层平铺字段。
 2. TCP 状态迁移继续统一走 `src/l4/tcp/tcp_state.zig` 的 `transition(...)`。
 3. direct benchmark 输出必须能解释热路径结果，至少覆盖 queue/ring/event/pool/reassembly 等真实统计。
-4. `README.md`、`docs/02_architecture.md`、`docs/05_limits.md` 对当前实现边界保持一致。
+4. `README.md`、`docs/wiki/12-limitations-roadmap.md` 对当前实现边界保持一致。
 
 ## API 稳定性
 

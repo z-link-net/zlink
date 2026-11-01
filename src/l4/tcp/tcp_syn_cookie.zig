@@ -56,6 +56,46 @@ pub const SynCookie = struct {
         return std.mem.readInt(u32, hash_result[0..4], .little);
     }
 
+    /// Stateless passive open: reserve four ISN bits for the peer's WS option.
+    /// The remaining 28 keyed bits still authenticate tuple and time slot.
+    /// 15 means the peer sent no WS (0 is a valid negotiated scale).
+    pub const VerifiedOptions = struct { peer_wscale: ?u8 };
+
+    fn encodeOptions(self: *const SynCookie, hash: u32, peer_wscale: ?u8) u32 {
+        const code: u8 = if (peer_wscale) |ws| @min(ws, 14) else 15;
+        // Bind the visible option code to the keyed authenticator. Otherwise
+        // an ACK could change the scale by changing only the low four bits.
+        var hasher = SipHash.init(&self.secret_key);
+        var input: [5]u8 = undefined;
+        std.mem.writeInt(u32, input[0..4], hash, .little);
+        input[4] = code;
+        hasher.update(&input);
+        var digest: [16]u8 = undefined;
+        hasher.final(&digest);
+        return (std.mem.readInt(u32, digest[0..4], .little) & 0xfffffff0) | code;
+    }
+
+    fn decodeOptions(isn: u32) VerifiedOptions {
+        const code: u8 = @intCast(isn & 15);
+        return .{ .peer_wscale = if (code == 15) null else code };
+    }
+
+    pub fn generateWithOptions(self: *const SynCookie, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, slot: u32, peer_wscale: ?u8) u32 {
+        return self.encodeOptions(self.generate(src_ip, dst_ip, src_port, dst_port, slot), peer_wscale);
+    }
+
+    pub fn verifyWithOptions(self: *const SynCookie, ack_num: u32, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, now_ns: u64) ?VerifiedOptions {
+        const isn = ack_num -% 1;
+        const current_slot = self.getTimestampSlot(now_ns);
+        var offset: u32 = 0;
+        while (offset < self.accepted_slots) : (offset += 1) {
+            if (current_slot >= offset and self.generateWithOptions(src_ip, dst_ip, src_port, dst_port, current_slot - offset, decodeOptions(isn).peer_wscale) == isn) {
+                return decodeOptions(isn);
+            }
+        }
+        return null;
+    }
+
     pub fn generateV6(self: *const SynCookie, src_ip: [16]u8, dst_ip: [16]u8, src_port: u16, dst_port: u16, slot: u32) u32 {
         var hasher = SipHash.init(&self.secret_key);
         hasher.update(&src_ip);
@@ -67,6 +107,22 @@ pub const SynCookie = struct {
         var hash_result: [16]u8 = undefined;
         hasher.final(&hash_result);
         return std.mem.readInt(u32, hash_result[0..4], .little);
+    }
+
+    pub fn generateV6WithOptions(self: *const SynCookie, src_ip: [16]u8, dst_ip: [16]u8, src_port: u16, dst_port: u16, slot: u32, peer_wscale: ?u8) u32 {
+        return self.encodeOptions(self.generateV6(src_ip, dst_ip, src_port, dst_port, slot), peer_wscale);
+    }
+
+    pub fn verifyV6WithOptions(self: *const SynCookie, ack_num: u32, src_ip: [16]u8, dst_ip: [16]u8, src_port: u16, dst_port: u16, now_ns: u64) ?VerifiedOptions {
+        const isn = ack_num -% 1;
+        const current_slot = self.getTimestampSlot(now_ns);
+        var offset: u32 = 0;
+        while (offset < self.accepted_slots) : (offset += 1) {
+            if (current_slot >= offset and self.generateV6WithOptions(src_ip, dst_ip, src_port, dst_port, current_slot - offset, decodeOptions(isn).peer_wscale) == isn) {
+                return decodeOptions(isn);
+            }
+        }
+        return null;
     }
 
     /// 验证 ACK_NUM - 1 是否是合法的 SYN Cookie
@@ -123,4 +179,22 @@ test "syn cookie generate and verify" {
     // 验证伪造的 ACK
     try testing.expect(!cookie.verify(isn + 2, src_ip, dst_ip, src_port, dst_port, now_ns));
     try testing.expect(!cookie.verify(isn + 1, 0xC0A80103, dst_ip, src_port, dst_port, now_ns));
+}
+
+test "syn cookie preserves peer scale without retaining SYN state" {
+    const testing = std.testing;
+    const cookie = SynCookie.init([_]u8{0x42} ** 16, 64, 2);
+    const slot = cookie.getTimestampSlot(100 * std.time.ns_per_s);
+    for ([_]?u8{ null, 0, 10, 14 }) |scale| {
+        const isn = cookie.generateWithOptions(0x01020304, 0x05060708, 1234, 8080, slot, scale);
+        const found = cookie.verifyWithOptions(isn +% 1, 0x01020304, 0x05060708, 1234, 8080, 100 * std.time.ns_per_s) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(scale, found.peer_wscale);
+        try testing.expect(cookie.verifyWithOptions(isn +% 1, 0x01020305, 0x05060708, 1234, 8080, 100 * std.time.ns_per_s) == null);
+        try testing.expect(cookie.verifyWithOptions((isn ^ 1) +% 1, 0x01020304, 0x05060708, 1234, 8080, 100 * std.time.ns_per_s) == null);
+    }
+    const src_v6 = [_]u8{1} ** 16;
+    const dst_v6 = [_]u8{2} ** 16;
+    const isn_v6 = cookie.generateV6WithOptions(src_v6, dst_v6, 1234, 8080, slot, 10);
+    const found_v6 = cookie.verifyV6WithOptions(isn_v6 +% 1, src_v6, dst_v6, 1234, 8080, 100 * std.time.ns_per_s) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u8, 10), found_v6.peer_wscale);
 }

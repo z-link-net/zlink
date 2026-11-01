@@ -71,12 +71,22 @@ pub const Bbr = struct {
     /// 是否启用平滑 Pacing Gain 轮换模式 (方案 07C: 第一相位 1.15，第二相位 0.85，抗过冲抗抖动)
     smooth_pacing: bool = true,
 
-    /// 初始化 BBR 实例
+    /// 初始拥塞窗口段数，由 `cfg.tcp.init_cwnd_segments` 注入（`init`/`initWithCwnd` 写入，`ccInit` 重置时复用）
+    init_cwnd_segments: u32 = BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS,
+
+    /// 初始化 BBR 实例（初始 cwnd 用算法内置默认段数）
     pub fn init(mss: u32, now_ns: u64) Bbr {
-        const initial_cwnd = mss * BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS;
-        const initial_rate = @as(u64, initial_cwnd) * 1000; // 假定初始 1ms 交付一窗口
+        return initWithCwnd(mss, BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS, now_ns);
+    }
+
+    /// 初始化 BBR 实例并指定初始 cwnd 段数；传 0 时回退到默认段数
+    pub fn initWithCwnd(mss: u32, cwnd_segments: u32, now_ns: u64) Bbr {
+        const segments = if (cwnd_segments == 0) BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS else cwnd_segments;
+        const initial_cwnd = mss * segments;
+        const initial_rate = @as(u64, initial_cwnd) * 1000; // 假定初始 1ms  交付一窗口
         const b = Bbr{
             .mss = mss,
+            .init_cwnd_segments = segments,
             .mode = .startup,
             .pacing_gain = BbrConstants.HIGH_GAIN,
             .cwnd_gain = BbrConstants.HIGH_GAIN,
@@ -132,7 +142,7 @@ pub const Bbr = struct {
         self.mode = .startup;
         self.pacing_gain = BbrConstants.HIGH_GAIN;
         self.cwnd_gain = BbrConstants.HIGH_GAIN;
-        self.cwnd_val = self.mss * BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS;
+        self.cwnd_val = self.mss * self.init_cwnd_segments;
         self.round_count = 0;
         self.round_ack_count = 0;
         self.probe_bw_phase = 0;

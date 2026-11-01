@@ -396,7 +396,7 @@ pub fn queuePendingAcceptAndNotify(self: anytype, listener: ListenerHandle, pend
 fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.TcpSession.PendingAccept, family: session_types.AddressFamily) void {
     self.sessions.finalizeAcceptedTcpConn(accepted, pending, self.last_now_ns);
     const tcp_ctrl = self.sessions.getTcpCtrl(accepted);
-    tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns);
+    tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
     if (family == .ipv4) {
         tcp_impl.updateFastPathMask(accepted, tcp_ctrl);
         tcp_impl.buildAckTemplate(self, accepted, .ipv4);
@@ -465,6 +465,7 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
     self.sessions.bindTcpConnTuple(session, self.cfg.iface.ip, remote_ip, remote_port);
 
     setPendingTx(self, send_impl.buildTcpSynMeta(
+        self.cfg,
         .ipv4,
         session.key.local_port,
         remote_port,
@@ -489,6 +490,7 @@ pub fn connect6(self: anytype, remote_ip: types.Ipv6Addr, remote_port: types.Por
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
     setPendingTx(self, send_impl.buildTcpSynMeta(
+        self.cfg,
         .ipv6,
         session.key.local_port,
         remote_port,
@@ -691,6 +693,8 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
 
         const t1 = probeNow(self);
         var chunk_size = @min(data.len, tcp_ctrl.snd_wnd);
+        // ZL-04: 单段不超过协商后的 MSS（本端/对端取小）
+        if (tcp_ctrl.snd_mss > 0) chunk_size = @min(chunk_size, tcp_ctrl.snd_mss);
 
         const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
         const conn_cc = tcp_ctrl.getCc(self.cc);
@@ -720,8 +724,12 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         // 破除了 exceedsInlineCap=1500 对 >1 MSS 逻辑发送的硬拒绝。
         // AF_XDP xdp_desc 无 gso_size/option 元数据通道（ixgbe 无 XDP TX TSO），
         // 故硬件直通路径不可用，软件分段是本数据平面的唯一 TSO 形态。
-        if (self.cfg.offload.tx_tso and payload_len > helpers.tsoSegmentPayload(self.cfg)) {
-            const seg_cap = helpers.tsoSegmentPayload(self.cfg);
+        // ZL-04: 软件分段同样受协商 MSS 约束
+        const seg_cap: u16 = if (tcp_ctrl.snd_mss > 0)
+            @min(helpers.tsoSegmentPayload(self.cfg), tcp_ctrl.snd_mss)
+        else
+            helpers.tsoSegmentPayload(self.cfg);
+        if (self.cfg.offload.tx_tso and payload_len > seg_cap) {
             var sent: usize = 0;
             var base_seq = tcp_ctrl.snd_nxt;
             while (sent < chunk_size) : (sent += seg_cap) {
@@ -733,7 +741,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
                     tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH
                 else
                     tcp_mod.TCP_FLAG_ACK;
-                try queueTxFrameWithSession(self, .{
+                queueTxFrameWithSession(self, .{
                     .frame_len = seg_frame_len,
                     .payload_len = seg_payload,
                     .tx_ol_flags = buffer_mod.OL_TX_TSO,
@@ -747,7 +755,15 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
                     .tcp_seq_num = base_seq,
                     .tcp_ack_num = tcp_ctrl.rcv_nxt,
                     .dst_mac = tcp_ctrl.dst_mac,
-                }, conn, session, data[sent .. sent + seg_len]);
+                }, conn, session, data[sent .. sent + seg_len]) catch |err| {
+                    if (sent == 0) return err;
+                    // Earlier frames have already advanced snd_nxt. Return
+                    // their committed prefix so only the suffix is retried.
+                    self.stats.tcp_tso_sends += 1;
+                    self.stats.tcp_tso_segments += @intCast((sent + seg_cap - 1) / seg_cap);
+                    conn_cc.onPacketSent(@intCast(sent), self.last_now_ns);
+                    return sent;
+                };
                 base_seq +%= seg_payload;
             }
             self.stats.tcp_tso_sends += 1;
@@ -846,6 +862,8 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
     if (self.sessions.getByConnHandle(conn)) |session| {
         const tcp_ctrl = self.sessions.getTcpCtrl(session);
         var chunk_size = @min(payload.len, tcp_ctrl.snd_wnd);
+        // ZL-04: 单段不超过协商后的 MSS（本端/对端取小）
+        if (tcp_ctrl.snd_mss > 0) chunk_size = @min(chunk_size, tcp_ctrl.snd_mss);
         const inflight = tcp_ctrl.snd_nxt -% tcp_ctrl.snd_una;
         const conn_cc = tcp_ctrl.getCc(self.cc);
         const cwnd_val = conn_cc.cwnd(conn_cc.ctx);
@@ -855,6 +873,10 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
             self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
         }
+        // A lent descriptor owns one chunk. Returning a shorter frame as
+        // success would discard its unsent suffix when the chunk is returned.
+        // Let the caller use the ordinary copy path for split sends instead.
+        if (chunk_size < payload.len) return types.Error.NotSupported;
         if (!conn_cc.canSend(self.last_now_ns)) {
             self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
@@ -864,7 +886,12 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
         const l3_proto = sessionL3Proto(session);
         // TSO needs frame segmentation; the external lend path only supports
         // one contiguous frame, so fall back to the copy path.
-        if (self.cfg.offload.tx_tso and payload_len > helpers.tsoSegmentPayload(self.cfg))
+        // ZL-04: 外部缓冲路径同样受协商 MSS 约束
+        const ext_seg_cap: u16 = if (tcp_ctrl.snd_mss > 0)
+            @min(helpers.tsoSegmentPayload(self.cfg), tcp_ctrl.snd_mss)
+        else
+            helpers.tsoSegmentPayload(self.cfg);
+        if (self.cfg.offload.tx_tso and payload_len > ext_seg_cap)
             return types.Error.NoMem;
         if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
@@ -886,15 +913,18 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
             .tcp_ack_num = tcp_ctrl.rcv_nxt,
             .dst_mac = tcp_ctrl.dst_mac,
         };
-        _ = try tx_impl.serializeTx(out_buf[0..frame_len], meta, payload[0..payload_len], self.cfg, &self.arp_cache);
-
-        // Pool mirror for retransmission. The external frame is already built,
-        // but TCP state must not advance without an rtx mirror: on completion
+        // Reserve the pool mirror for retransmission before building the
+        // external frame. TCP state must not advance without it: on completion
         // the chunk is returned to the lend pool and may be overwritten.
         const mirror = self.allocPacket(frame_len) catch {
             self.stats.pool_alloc_failures += 1;
             return types.Error.NoMem;
         };
+        var mirror_owned = true;
+        errdefer if (mirror_owned) self.getPool().free(mirror);
+        // Allocation must precede serialization: the source can overlap this
+        // output chunk, so a later allocation failure cannot safely retry it.
+        _ = try tx_impl.serializeTx(out_buf[0..frame_len], meta, payload[0..payload_len], self.cfg, &self.arp_cache);
         mirror.data_off = 0;
         mirror.data_len = frame_len;
         mirror.l2_len = 14;
@@ -907,6 +937,7 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
 
         const is_first = tcp_ctrl.rtx_list == null;
         tcp_rtx.enqueueRtx(tcp_ctrl, mirror, meta.tcp_seq_num, self.getPool(), self.last_now_ns);
+        mirror_owned = false;
         tcp_ctrl.snd_nxt +%= payload_len;
         tcp_ctrl.unacked_pkts = 0;
         session.snd_nxt = tcp_ctrl.snd_nxt;
@@ -919,13 +950,16 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
 
         self.stats.tx_frames += 1;
         self.tx.pending_tx = meta;
-        try pushEvent(self, .{
+        pushEvent(self, .{
             .typ = .send_ready,
             .conn = conn,
             .l3_proto = meta.l3_proto,
             .l4_proto = meta.l4_proto,
             .writable_bytes = payload_len,
-        });
+        }) catch {
+            // The external frame and RTX mirror are already committed. The
+            // event queue accounts the drop; retrying would duplicate data.
+        };
         conn_cc.onPacketSent(@intCast(chunk_size), self.last_now_ns);
         return frame_len;
     } else if (self.sessions.getByUdpConnHandle(conn)) |session| {
@@ -1045,6 +1079,14 @@ pub fn sendTo6(self: anytype, conn: ConnHandle, dst_ip: types.Ipv6Addr, dst_port
 pub fn recvPacket(self: anytype, conn: ConnHandle) types.Error!*buffer_mod.PacketBuf {
     const is_valid = (self.sessions.getByConnHandle(conn) != null) or (self.sessions.getByUdpConnHandle(conn) != null);
     if (!is_valid) return types.Error.NotFound;
+
+    const session_opt = self.sessions.getByConnHandle(conn);
+    const port = if (session_opt) |s| s.key.remote_port else 0;
+    if (port == 20003 or port == 20006) {
+        std.log.warn("[PORT_TRACK] recvPacket port={} qlen={}", .{
+            port, deliver_mod.queueLenConn(self.rx.conn_rx_queues, conn),
+        });
+    }
 
     const entry = deliver_mod.recvFromConn(self.rx.conn_rx_queues, conn) orelse return types.Error.WouldBlock;
     return entry.pkt;
@@ -1481,7 +1523,8 @@ pub fn pushEvent(self: anytype, ev: event_mod.Event) types.Error!void {
 fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle, session_opt: ?*tcp_table.TcpSessionEntry) types.Error!void {
     const t0 = probeNow(self);
     if (!self.tx.tx_ring.push(buf)) {
-        self.getPool().free(buf);
+        // The queueTxFrameWithSession caller still owns this buffer until
+        // push succeeds; its errdefer performs the single release.
         self.stats.tx_dropped_queue_full += 1;
         self.stats.stage_tx_ring_push_fail += 1;
         probeRecord(self, &self.stats.send_finalize_tx_ns, probeNow(self) - t0);
@@ -1541,13 +1584,17 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
 
     if (conn) |conn_handle| {
         const t2 = probeNow(self);
-        try pushEvent(self, .{
+        pushEvent(self, .{
             .typ = .send_ready,
             .conn = conn_handle,
             .l3_proto = meta.l3_proto,
             .l4_proto = meta.l4_proto,
             .writable_bytes = meta.payload_len,
-        });
+        }) catch {
+            // TX ring and RTX already own the frame. A notification overflow
+            // cannot turn the committed send into an error: the caller would
+            // otherwise free and retry the same buffer and TCP sequence.
+        };
         probeRecord(self, &self.stats.send_push_event_ns, probeNow(self) - t2);
     }
 }

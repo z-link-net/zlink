@@ -117,11 +117,22 @@ pub const Bbr2 = struct {
     now_ns: u64 = 0,
     last_ecn_stamp_ns: u64 = 0,
 
+    /// 初始拥塞窗口段数，由 `cfg.tcp.init_cwnd_segments` 注入（`init`/`initWithCwnd` 写入，`ccInit` 重置时复用）
+    init_cwnd_segments: u32 = Bbr2Constants.INITIAL_CWND_SEGMENTS,
+
+    /// 初始化 BBRv2 实例（初始 cwnd 用算法内置默认段数）
     pub fn init(mss: u32, now_ns: u64) Bbr2 {
-        const initial_cwnd = mss * Bbr2Constants.INITIAL_CWND_SEGMENTS;
+        return initWithCwnd(mss, Bbr2Constants.INITIAL_CWND_SEGMENTS, now_ns);
+    }
+
+    /// 初始化 BBRv2 实例并指定初始 cwnd 段数；传 0 时回退到默认段数
+    pub fn initWithCwnd(mss: u32, cwnd_segments: u32, now_ns: u64) Bbr2 {
+        const segments = if (cwnd_segments == 0) Bbr2Constants.INITIAL_CWND_SEGMENTS else cwnd_segments;
+        const initial_cwnd = mss * segments;
         const initial_rate = @as(u64, initial_cwnd) * 1000;
         return .{
             .mss = mss,
+            .init_cwnd_segments = segments,
             .mode = .startup,
             .pacing_gain = Bbr2Constants.HIGH_GAIN,
             .cwnd_gain = Bbr2Constants.HIGH_GAIN,
@@ -179,7 +190,7 @@ pub const Bbr2 = struct {
         self.mode = .startup;
         self.pacing_gain = Bbr2Constants.HIGH_GAIN;
         self.cwnd_gain = Bbr2Constants.HIGH_GAIN;
-        self.cwnd_val = self.mss * Bbr2Constants.INITIAL_CWND_SEGMENTS;
+        self.cwnd_val = self.mss * self.init_cwnd_segments;
         self.round_count = 0;
         self.round_ack_count = 0;
         self.probe_bw_phase = 0;
@@ -560,4 +571,16 @@ test "bbr2 ecn during probe-up enters recover" {
     b.now_ns = 1_000_000_000;
     Bbr2.ccOnEcn(@ptrCast(&b), 1_000_000_000);
     try testing.expectEqual(Bbr2Mode.recover, b.mode);
+}
+
+test "bbr2 initWithCwnd honors configured initial cwnd" {
+    var b = Bbr2.initWithCwnd(1200, 4, 0);
+    const cc = b.interface();
+    try testing.expectEqual(@as(u32, 1200 * 4), cc.cwnd(cc.ctx));
+
+    cc.init(cc.ctx);
+    try testing.expectEqual(@as(u32, 1200 * 4), cc.cwnd(cc.ctx));
+
+    const fallback = Bbr2.initWithCwnd(1200, 0, 0);
+    try testing.expectEqual(Bbr2Constants.INITIAL_CWND_SEGMENTS, fallback.init_cwnd_segments);
 }

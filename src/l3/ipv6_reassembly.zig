@@ -123,6 +123,55 @@ test "ipv6 reassembly handles out-of-order fragments" {
     try testing.expectEqualSlices(u8, "ABCDEFGHIJKL", full_data[payload_start .. payload_start + 12]);
 }
 
+test "ipv6 reassembly gc drops expired entries" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    const timeout_ns: u64 = 1_000;
+    var reassembly = ReassemblyBuffer.init(testing.allocator, 8, timeout_ns);
+    defer reassembly.deinit(&pool);
+
+    const src: core.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const dst: core.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+
+    // 只送首片（M=1），条目不会完成，应一直留在表里直到 gc。
+    const frag1 = try makeIpv6Fragment(&pool, src, dst, 0x4321, ipv6.IPV6_NEXT_UDP, 0, true, "ABCDEFGH");
+    try testing.expect((try reassembly.addFragment(frag1, 0, true, 0x4321, ipv6.IPV6_NEXT_UDP, src, dst, ipv6.IPV6_HDR_SIZE + ipv6.IPV6_FRAG_HDR_SIZE, 8, 1, &pool)) == null);
+    try testing.expectEqual(@as(usize, 1), reassembly.entries.count());
+
+    // 未过期：gc 不动
+    reassembly.gc(1 + timeout_ns, &pool);
+    try testing.expectEqual(@as(usize, 1), reassembly.entries.count());
+
+    // 过期：条目与分片包一起释放（泄漏由 testing.allocator 兜底检出）
+    reassembly.gc(1 + timeout_ns + 1, &pool);
+    try testing.expectEqual(@as(usize, 0), reassembly.entries.count());
+}
+
+test "ipv6 reassembly evicts oldest entry when max_entries reached" {
+    const testing = std.testing;
+    var pool = try pool_mod.Pool.init(testing.allocator, 0);
+    defer pool.deinit();
+
+    var reassembly = ReassemblyBuffer.init(testing.allocator, 1, 30 * std.time.ns_per_s);
+    defer reassembly.deinit(&pool);
+
+    const src: core.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const dst: core.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const payload_off = ipv6.IPV6_HDR_SIZE + ipv6.IPV6_FRAG_HDR_SIZE;
+
+    const first = try makeIpv6Fragment(&pool, src, dst, 0x1111, ipv6.IPV6_NEXT_UDP, 0, true, "ABCDEFGH");
+    _ = try reassembly.addFragment(first, 0, true, 0x1111, ipv6.IPV6_NEXT_UDP, src, dst, payload_off, 8, 1, &pool);
+    const second = try makeIpv6Fragment(&pool, src, dst, 0x2222, ipv6.IPV6_NEXT_UDP, 0, true, "IJKLMNOP");
+    _ = try reassembly.addFragment(second, 0, true, 0x2222, ipv6.IPV6_NEXT_UDP, src, dst, payload_off, 8, 2, &pool);
+
+    // 第二个流到达时已到上限，最旧（0x1111）被淘汰，只留一条。
+    try testing.expectEqual(@as(usize, 1), reassembly.entries.count());
+    try testing.expect(!reassembly.entries.contains(.{ .src = src, .dst = dst, .id = 0x1111 }));
+    try testing.expect(reassembly.entries.contains(.{ .src = src, .dst = dst, .id = 0x2222 }));
+}
+
 fn ipv6AddrsEqual(a: core.Ipv6Addr, b: core.Ipv6Addr) bool {
     for (a, b) |byte_a, byte_b| {
         if (byte_a != byte_b) return false;

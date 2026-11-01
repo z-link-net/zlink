@@ -23,10 +23,22 @@ const udp_mod = @import("../../l4/udp/udp.zig");
 const tcp_mod = @import("../../l4/tcp/tcp.zig");
 const config_mod = @import("../config.zig");
 const arp_mod = @import("../../l2/arp.zig");
+const helpers = @import("../engine_helpers.zig");
 
 pub const TxFrameMeta = event_mod.TxFrameMeta;
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
+
+// Lent TX places the source payload in the headroom of the same UMEM chunk
+// used for the frame. Moving it behind the headers can overlap the source.
+fn copyPayload(dst: []u8, src: []const u8) void {
+    if (dst.ptr == src.ptr) return;
+    if (@intFromPtr(dst.ptr) < @intFromPtr(src.ptr)) {
+        std.mem.copyForwards(u8, dst, src);
+    } else {
+        std.mem.copyBackwards(u8, dst, src);
+    }
+}
 
 /// 将 TxFrameMeta 描述的帧序列化写入 `out[0..frame_len]`。
 ///
@@ -69,7 +81,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
     const l4_proto = meta.l4_proto orelse return types.Error.NotSupported;
     const l4_hdr_len: u16 = switch (l4_proto) {
         .udp => udp_mod.UDP_HDR_SIZE,
-        .tcp => tcp_mod.TCP_HDR_MIN_SIZE,
+        // TCP 控制帧（SYN）可携带选项区，数据帧 meta.tcp_opt_len 恒为 0
+        .tcp => tcp_mod.TCP_HDR_MIN_SIZE + @as(u16, meta.tcp_opt_len),
         .icmpv6 => return types.Error.NotSupported,
     };
 
@@ -77,14 +90,14 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
     const ether_type: u16 = switch (meta.l3_proto) {
         .ipv4 => ethernet.ETHER_TYPE_IPV4,
         .ipv6 => ethernet.ETHER_TYPE_IPV6,
-        .arp  => return types.Error.NotSupported,
+        .arp => return types.Error.NotSupported,
     };
 
     // ── 前向写入：L2(14) + L3(20/40) + L4(8/20) + payload ─────────────────
     var off: usize = 0;
 
     // L2: 以太网头 (14B)
-    @memcpy(out[off..off + 6], &dst_mac);
+    @memcpy(out[off .. off + 6], &dst_mac);
     @memcpy(out[off + 6 .. off + 12], &cfg.iface.mac);
     std.mem.writeInt(u16, out[off + 12 .. off + 14][0..2], ether_type, .big);
     off += ethernet.ETH_HDR_SIZE;
@@ -93,8 +106,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
     switch (meta.l3_proto) {
         .ipv4 => {
             const proto: u8 = switch (l4_proto) {
-                .udp   => @intFromEnum(types.Proto.udp),
-                .tcp   => @intFromEnum(types.Proto.tcp),
+                .udp => @intFromEnum(types.Proto.udp),
+                .tcp => @intFromEnum(types.Proto.tcp),
                 .icmpv6 => return types.Error.NotSupported,
             };
             var ip_hdr = ipv4_mod.buildHeader(
@@ -107,7 +120,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
                 ip_hdr.dscp_ecn = (ip_hdr.dscp_ecn & 0xFC) | @intFromEnum(meta.ip_ecn);
             }
             const use_ip_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_IP_CSUM) != 0 or
-                                   cfg.offload.tx_ip_checksum;
+                cfg.offload.tx_ip_checksum;
             var ip_bytes: [ipv4_mod.IPV4_HDR_MIN_SIZE]u8 = undefined;
             ipv4_mod.writeRaw(&ip_bytes, ip_hdr, use_ip_offload);
             @memcpy(out[off .. off + ipv4_mod.IPV4_HDR_MIN_SIZE], &ip_bytes);
@@ -115,8 +128,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
         },
         .ipv6 => {
             const next_header: u8 = switch (l4_proto) {
-                .udp    => ipv6_mod.IPV6_NEXT_UDP,
-                .tcp    => ipv6_mod.IPV6_NEXT_TCP,
+                .udp => ipv6_mod.IPV6_NEXT_UDP,
+                .tcp => ipv6_mod.IPV6_NEXT_TCP,
                 .icmpv6 => ipv6_mod.IPV6_NEXT_ICMPV6,
             };
             const src6 = cfg.ipv6_addr orelse [_]u8{0} ** 16;
@@ -138,8 +151,8 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
         .udp => {
             const udp_len: u16 = udp_mod.UDP_HDR_SIZE + meta.payload_len;
             const use_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_UDP_CSUM) != 0 or
-                                (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
-                                cfg.offload.tx_udp_checksum;
+                (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
+                cfg.offload.tx_udp_checksum;
 
             std.mem.writeInt(u16, out[off .. off + 2][0..2], meta.src_port, .big);
             std.mem.writeInt(u16, out[off + 2 .. off + 4][0..2], meta.dst_port, .big);
@@ -148,9 +161,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
 
             if (meta.payload_len > 0) {
                 if (payload_data) |p| {
-                    if (p.ptr != out[off + udp_mod.UDP_HDR_SIZE ..].ptr) {
-                        @memcpy(out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len], p[0..meta.payload_len]);
-                    }
+                    copyPayload(out[off + udp_mod.UDP_HDR_SIZE .. off + udp_mod.UDP_HDR_SIZE + meta.payload_len], p[0..meta.payload_len]);
                 }
             }
 
@@ -177,25 +188,38 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
         },
         .tcp => {
             const use_tcp_offload = (meta.tx_ol_flags & buffer_mod.OL_TX_TCP_CSUM) != 0 or
-                                (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
-                                cfg.offload.tx_tcp_checksum;
-            const tcp_len: u16 = tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len;
+                (meta.tx_ol_flags & buffer_mod.OL_TX_CSUM) != 0 or
+                cfg.offload.tx_tcp_checksum;
+            const tcp_len: u16 = l4_hdr_len + meta.payload_len;
 
             std.mem.writeInt(u16, out[off .. off + 2][0..2], meta.src_port, .big);
             std.mem.writeInt(u16, out[off + 2 .. off + 4][0..2], meta.dst_port, .big);
             std.mem.writeInt(u32, out[off + 4 .. off + 8][0..4], meta.tcp_seq_num, .big);
             std.mem.writeInt(u32, out[off + 8 .. off + 12][0..4], meta.tcp_ack_num, .big);
-            const offset_flags: u16 = (5 << 12) | @as(u16, meta.tcp_flags);
+            const offset_words: u4 = @intCast(l4_hdr_len / 4);
+            const offset_flags: u16 = (@as(u16, offset_words) << 12) | @as(u16, meta.tcp_flags);
             std.mem.writeInt(u16, out[off + 12 .. off + 14][0..2], offset_flags, .big);
             std.mem.writeInt(u16, out[off + 14 .. off + 16][0..2], 65535, .big);
             std.mem.writeInt(u16, out[off + 16 .. off + 18][0..2], 0, .big);
             std.mem.writeInt(u16, out[off + 18 .. off + 20][0..2], 0, .big);
 
+            if (meta.tcp_opt_len > 0) {
+                // SYN 选项完全由 Config 决定，写线上字节时按同一份配置重新生成，
+                // 与 engine_send.buildTcpSynMeta 计算 frame_len 时的布局同源。
+                const layout = helpers.synOptionLayout(cfg, meta.l3_proto == .ipv6);
+                const dst = out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + @as(usize, meta.tcp_opt_len)];
+                if (layout.len == @as(u16, meta.tcp_opt_len)) {
+                    helpers.writeSynOptions(dst, layout);
+                } else {
+                    // 布局与 meta 记录长度不一致时退化为纯 NOP 填充，避免越界写
+                    @memset(dst, 0x01);
+                }
+            }
+
             if (meta.payload_len > 0) {
                 if (payload_data) |p| {
-                    if (p.ptr != out[off + tcp_mod.TCP_HDR_MIN_SIZE ..].ptr) {
-                        @memcpy(out[off + tcp_mod.TCP_HDR_MIN_SIZE .. off + tcp_mod.TCP_HDR_MIN_SIZE + meta.payload_len], p[0..meta.payload_len]);
-                    }
+                    const payload_off = off + l4_hdr_len;
+                    copyPayload(out[payload_off .. payload_off + meta.payload_len], p[0..meta.payload_len]);
                 }
             }
 
@@ -220,6 +244,32 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
     return off;
 }
 
+test "serializeTx preserves overlapping lent TCP payload" {
+    const testing = std.testing;
+    var chunk: [1024]u8 = [_]u8{0} ** 1024;
+    var expected: [500]u8 = undefined;
+    for (&expected, 0..) |*byte, i| byte.* = @truncate(i);
+    @memcpy(chunk[256 .. 256 + expected.len], &expected);
+
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0a000001;
+    cfg.iface.mac = [_]u8{ 0, 1, 2, 3, 4, 5 };
+    var arp_cache = try arp_mod.ArpCache.init(testing.allocator, 1024);
+    defer arp_cache.deinit();
+    const meta = TxFrameMeta{
+        .frame_len = 14 + 20 + 20 + expected.len,
+        .payload_len = expected.len,
+        .l3_proto = .ipv4,
+        .l4_proto = .tcp,
+        .src_port = 1000,
+        .dst_port = 2000,
+        .dst_ip = 0x0a000002,
+        .dst_mac = .{ 6, 7, 8, 9, 10, 11 },
+    };
+    const written = try serializeTx(chunk[0..], meta, chunk[256 .. 256 + expected.len], cfg, &arp_cache);
+    try testing.expectEqual(meta.frame_len, written);
+    try testing.expectEqualSlices(u8, &expected, chunk[54 .. 54 + expected.len]);
+}
 
 test "serializeTx udp computes software checksum without TX_CSUM flag" {
     const testing = std.testing;

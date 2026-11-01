@@ -63,10 +63,6 @@ pub const SessionTable = struct {
     /// UDP 会话表（热/冷数据分离）
     udp: ProtocolTable(.udp, UdpSessionEntry, UdpSession),
 
-    /// 监听器哈希桶数组
-    listener_buckets: []u32,
-    /// 监听器组相联缓存
-    listener_groups: []SessionGroup,
     /// 等待连接的 TCP 连接哈希桶（SYN_RCVD 尚未完成三次握手）
     pending_tcp_buckets: []u32,
     /// Socket ID → 槽位索引数组（开放寻址）
@@ -236,30 +232,11 @@ pub const SessionTable = struct {
     }
 
     fn listenerBucketStats(self: *const SessionTable) struct { max_chain: u32, avg_depth_x100: u32 } {
-        var total_depth: u64 = 0;
-        var non_empty: u64 = 0;
-        var max_chain: u32 = 0;
-
-        for (self.listener_groups) |group| {
-            var depth: u32 = 0;
-            for (group.control, 0..) |ctrl, i| {
-                if (ctrl == 0x80) continue;
-                const slot_idx = group.slots[i];
-                if (slot_idx < self.tcp.hot.len and self.tcp.hot[slot_idx].in_use) depth += 1;
-            }
-            if (depth > 0) {
-                total_depth += depth;
-                non_empty += 1;
-                if (depth > max_chain) max_chain = depth;
-            }
-        }
-
-        const avg_depth_x100: u32 = if (non_empty == 0)
-            0
-        else
-            @intCast((total_depth * 100) / non_empty);
-
-        return .{ .max_chain = max_chain, .avg_depth_x100 = avg_depth_x100 };
+        // 监听器与普通 TCP 会话共用 `tcp` 张 hash 表（listener 从同一槽位池分配）。
+        // 2026-10-31（fix-plan ZL-07）：删除了从未被写入的 `listener_buckets`/`listener_groups`，
+        // 该统计以前恒为 0；现在直接复用 TCP 表的真实桶深（含监听器条目）。
+        const s = bucketStats(self.tcp);
+        return .{ .max_chain = s.max_chain, .avg_depth_x100 = s.avg_depth_x100 };
     }
 
     fn makeTcpKeyV6(proto: core.Proto, local_ip: core.Ipv6Addr, local_port: core.Port, remote_ip: core.Ipv6Addr, remote_port: core.Port) types.PcbKeyV6 {
@@ -367,8 +344,6 @@ pub const SessionTable = struct {
             .udp_slot_count = undefined,
             .tcp = undefined,
             .udp = undefined,
-            .listener_buckets = undefined,
-            .listener_groups = undefined,
             .pending_tcp_buckets = undefined,
             .socket_index = undefined,
             .pcb_index = undefined,
@@ -394,9 +369,6 @@ pub const SessionTable = struct {
         self.tcp = ProtocolTable(.tcp, TcpSessionEntry, TcpSession).init(allocator, table_size, tcp_slots) catch return core.Error.NoMem;
         self.udp = ProtocolTable(.udp, UdpSessionEntry, UdpSession).init(allocator, table_size, udp_slots) catch return core.Error.NoMem;
 
-        self.listener_buckets = allocator.alloc(u32, listener_table_size) catch return core.Error.NoMem;
-        @memset(self.listener_buckets, INVALID_IDX);
-
         self.pending_tcp_buckets = allocator.alloc(u32, table_size) catch return core.Error.NoMem;
         @memset(self.pending_tcp_buckets, INVALID_IDX);
 
@@ -420,12 +392,6 @@ pub const SessionTable = struct {
         self.sock_opts = allocator.alloc(types.SockOpt, tcp_slots + udp_slots) catch return core.Error.NoMem;
         @memset(std.mem.sliceAsBytes(self.sock_opts), 0);
 
-        self.listener_groups = allocator.alloc(SessionGroup, listener_table_size / 16) catch return core.Error.NoMem;
-        for (self.listener_groups) |*g| {
-            @memset(&g.control, 0x80);
-            @memset(&g.slots, 0);
-        }
-
         return self;
     }
 
@@ -448,12 +414,10 @@ pub const SessionTable = struct {
         self.udp_v6_wildcard.deinit();
         self.ipv4_wildcard_port_index.deinit();
         self.allocator.free(self.ipv4_wildcard_slots);
-        self.allocator.free(self.listener_buckets);
         self.allocator.free(self.pending_tcp_buckets);
         self.allocator.free(self.socket_index);
         self.allocator.free(self.pcb_index);
         self.allocator.free(self.sock_opts);
-        self.allocator.free(self.listener_groups);
     }
 
     /// 获取 TCP 会话控制块（冷数据）
@@ -938,12 +902,18 @@ pub const SessionTable = struct {
             session.fast_path_expected = pending.rcv_nxt;
             session.last_ack = pending.rcv_nxt;
             tcp_ctrl.rcv_nxt = pending.rcv_nxt;
+        } else {
+            tcp_ctrl.rcv_nxt = session.rcv_nxt;
+            session.fast_path_expected = session.rcv_nxt;
         }
         if (pending.conn_id.slot == 0 or session.snd_nxt == 0) {
             session.snd_nxt = pending.snd_nxt;
             session.snd_una = pending.snd_nxt;
             tcp_ctrl.snd_nxt = pending.snd_nxt;
             tcp_ctrl.snd_una = pending.snd_nxt;
+        } else {
+            tcp_ctrl.snd_nxt = session.snd_nxt;
+            tcp_ctrl.snd_una = session.snd_una;
         }
         tcp_ctrl.dst_mac = pending.peer_mac;
         tcp_ctrl.ecn_enabled = tcp_ctrl.ecn_enabled or pending.ecn_enabled;
@@ -954,6 +924,8 @@ pub const SessionTable = struct {
         session.snd_wscale = tcp_ctrl.snd_wscale;
         session.rcv_wscale = tcp_ctrl.rcv_wscale;
         session.wscale_ok = tcp_ctrl.wscale_ok;
+        session.peer_mss = tcp_ctrl.peer_mss;
+        session.snd_mss = tcp_ctrl.snd_mss;
         if (session.addr_family == .ipv4) {
             session.key.remote_ip = pending.remote_ip;
             self.bindPendingTcpConnTuple(session, pending.local_ip, pending.remote_ip, pending.remote_port);

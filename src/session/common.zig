@@ -487,7 +487,15 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             session.next = INVALID_IDX;
         }
 
-        /// 获取分片级所有 bucket 的统计信息
+        /// 获取哈希承载结构的占用统计
+        ///
+        /// 口径（2026-10-31，fix-plan 附录 B F-17）：`bind()` 优先把条目放进
+        /// Level-1/Level-2 组相联，只有两级组都满时才落到主桶链。历史实现只遍历
+        /// `shard.buckets`，常态负载下（组未满）统计因此恒为 0。本表不知道哈希
+        /// 种子，无法按 h1 反推条目归属，只能把两类承载结构都当作“承载槽”统一计数：
+        /// - 主桶链深度 = 链上条目数；
+        /// - 组深度 = 该组已占用的路数（≤ 8）。
+        /// `max_chain` 是单槽最大条目数，`avg_depth_x100` 是非空槽平均条目数 ×100。
         pub fn bucketStatsAll(self: *const Self) struct { max_chain: u32, avg_depth_x100: u32 } {
             var total_depth: u64 = 0;
             var non_empty: u64 = 0;
@@ -495,15 +503,16 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
             for (self.shards) |*shard| {
                 for (shard.buckets) |head_idx| {
-                    var depth: u32 = 0;
-                    var idx = head_idx;
-                    var guard: usize = 0;
-                    while (idx != INVALID_IDX and guard < self.hot.len) : (guard += 1) {
-                        if (idx >= self.hot.len) break;
-                        depth += 1;
-                        idx = self.hot[idx].next;
-                    }
-                    if (depth > 0) {
+                    const depth = self.chainDepth(head_idx);
+                    if (depth == 0) continue;
+                    total_depth += depth;
+                    non_empty += 1;
+                    if (depth > max_chain) max_chain = depth;
+                }
+                inline for (.{ shard.level1_groups, shard.level2_groups }) |groups| {
+                    for (groups) |*group| {
+                        const depth = groupOccupancy(group);
+                        if (depth == 0) continue;
                         total_depth += depth;
                         non_empty += 1;
                         if (depth > max_chain) max_chain = depth;
@@ -517,6 +526,29 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
                 @intCast((total_depth * 100) / non_empty);
 
             return .{ .max_chain = max_chain, .avg_depth_x100 = avg_depth_x100 };
+        }
+
+        /// 统计单条主哈希桶链上的条目数（带环路保护）
+        fn chainDepth(self: *const Self, head_idx: u32) u32 {
+            var depth: u32 = 0;
+            var idx = head_idx;
+            var guard: usize = 0;
+            while (idx != INVALID_IDX and guard < self.hot.len) : (guard += 1) {
+                if (idx >= self.hot.len) break;
+                depth += 1;
+                idx = self.hot[idx].next;
+            }
+            return depth;
+        }
+
+        /// 统计单个组相联组的已占用路数
+        /// 空位哨兵为 0x80（与 `insertIntoGroup` / `removeFromGroup` 一致），
+        /// 因为写入的 control 值是 `full_hash & 0x7F`，不会与哨兵相撞
+        fn groupOccupancy(group: *const SessionGroup) u32 {
+            const control_vec: @Vector(8, u8) = group.control;
+            const empty: @Vector(8, u8) = @splat(0x80);
+            const occupied = @as(u8, @bitCast(control_vec != empty));
+            return @as(u32, @popCount(occupied));
         }
 
         /// 获取指定分片的 Level-1 或 Level-2 Group

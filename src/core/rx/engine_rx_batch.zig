@@ -1,7 +1,8 @@
-/// Engine 批量帧处理流水线（64 报文批处理向量化路径）
-/// Engine batched frame processing pipeline (64-packet vectorized path)
+/// Engine 批量帧处理流水线（`BATCH_SEGMENT_LIMIT` 报文批处理向量化路径）
+/// Engine batched frame processing pipeline (vectorized batch path)
 const std = @import("std");
 const types = @import("../types.zig");
+const batch_mod = @import("../batch.zig");
 const buffer_mod = @import("../../mem/buffer.zig");
 const pool_mod = @import("../../mem/pool.zig");
 const session_table_mod = @import("../../session/table.zig");
@@ -83,24 +84,24 @@ fn groDetectRunLen(
     return run;
 }
 
-/// 批量处理帧（向量化处理语义 - 64 报文流水线）
+/// 批量处理帧（向量化处理语义 - `BATCH_SEGMENT_LIMIT` 报文流水线）
 pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, processed_count: *usize) types.Error!void {
     processed_count.* = 0;
     const debug_mode = self.cfg.debug_mode;
     const batch_t0 = self.probeNow(debug_mode);
-    const count = @min(frames.len, 64);
+    const count = @min(frames.len, batch_mod.BATCH_SEGMENT_LIMIT);
 
     // 1. 数据预取阶段 (Stage 1: Data Prefetch)
     for (frames[0..count]) |pkt| {
         @prefetch(pkt.buf_addr + pkt.data_off, .{ .cache = .data, .rw = .read, .locality = 3 });
     }
 
-    var metas: [64]FastParser.TcpParseResult = undefined;
+    var metas: [batch_mod.BATCH_SEGMENT_LIMIT]FastParser.TcpParseResult = undefined;
     var valid_mask: u64 = 0;
-    var tcp_ptrs: [64]?*session_table_mod.TcpSessionEntry = undefined;
-    var udp_ptrs: [64]?*session_table_mod.UdpSessionEntry = undefined;
-    var is_udp: [64]bool = undefined;
-    var l3_offs: [64]u8 = undefined;
+    var tcp_ptrs: [batch_mod.BATCH_SEGMENT_LIMIT]?*session_table_mod.TcpSessionEntry = undefined;
+    var udp_ptrs: [batch_mod.BATCH_SEGMENT_LIMIT]?*session_table_mod.UdpSessionEntry = undefined;
+    var is_udp: [batch_mod.BATCH_SEGMENT_LIMIT]bool = undefined;
+    var l3_offs: [batch_mod.BATCH_SEGMENT_LIMIT]u8 = undefined;
 
     // 2a. 批量解析阶段 (Stage 2a: Batch Parse)
     for (frames[0..count], 0..) |pkt, i| {
@@ -523,6 +524,22 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                     };
                 } else {
                     std.log.debug("[RX_BATCH_UDP] engine=0x{x} shard={} MISS dst_port={} ip_len={} udp_sessions={d} listeners={d}", .{ @intFromPtr(self), self.shard_idx, metas[j].meta.dst_port, ip_total_len, engine_stats.countActiveUdpSessions(&self.sessions), engine_stats.countActiveListeners(&self.sessions) });
+                    // 无监听会话 → 回 ICMP Port Unreachable（ZL-05）。
+                    // 此处缓冲区尚未被改写：原始 IP 包从 data_off + l3_off 开始，
+                    // 长度取 IP 头总长（不能含以太网填充/尾显），再夹到实际帧尾。
+                    const inv_start = @as(usize, pkt.data_off) + @as(usize, l3_offs[j]);
+                    const inv_end = @min(inv_start + ip_total_len, @as(usize, pkt.data_off) + pkt.data_len);
+                    if (ip_total_len >= 28 and inv_end > inv_start) {
+                        self.sendIcmpPortUnreachable(.{
+                            .ipv4 = .{
+                                .src = metas[j].src_ip,
+                                .dst = metas[j].dst_ip,
+                                .peer_mac = metas[j].peer_mac,
+                                // 该字段只供 handleUdpRx 定位原始包；此处已直接给出切片
+                                .l3_hdr_len = 0,
+                            },
+                        }, pkt.buf_addr[inv_start..inv_end]);
+                    }
                     self.pool.free(pkt);
                 }
             } else {

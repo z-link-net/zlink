@@ -61,6 +61,7 @@ pub fn advanceWithTimeBudget(engine: anytype, now_ns: u64, timer_budget: usize, 
 
     engine.deadline = result.new_deadline;
     engine.rx.reassembly.gc(now_ns, &engine.pool);
+    engine.rx.ipv6_reassembly.gc(now_ns, &engine.pool);
     engine.arp_cache.gc(now_ns);
 
     // UDP Session GC (Incremental scan)

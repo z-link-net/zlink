@@ -128,6 +128,8 @@ pub const ArpCache = struct {
     free_next: []?u32,
     /// 条目数量
     count: u32,
+    /// 条目老化时间（纳秒），由 `cfg.timers.arp_cache_timeout_ms` 注入；默认 RFC 建议的 30s
+    timeout_ns: u64 = ARP_CACHE_TIMEOUT_NS,
     /// pending_queue 释放回调，由 Engine 注入（pool.free）。
     /// 为 null 时（测试场景）pending 包直接丢弃不释放。
     pending_free_fn: ?PendingFreeFn = null,
@@ -172,9 +174,15 @@ pub const ArpCache = struct {
             .free_head = 0,
             .free_next = free_next,
             .count = 0,
+            .timeout_ns = ARP_CACHE_TIMEOUT_NS,
             .pending_free_fn = null,
             .pending_free_ctx = null,
         };
+    }
+
+    /// 设置条目老化时间（纳秒）；传 0 时回退到默认 30s
+    pub fn setTimeoutNs(self: *ArpCache, timeout_ns: u64) void {
+        self.timeout_ns = if (timeout_ns == 0) ARP_CACHE_TIMEOUT_NS else timeout_ns;
     }
 
     /// 注入 pending_queue 释放回调（由 Engine 在初始化后调用）
@@ -303,7 +311,6 @@ pub const ArpCache = struct {
         return null;
     }
 
-
     /// 收到 ARP Reply 时的回放处理
     /// 更新 ARP 条目并将挂起的待发送数据包发往发送队列
     /// 参数 ip: 目标 IP 地址
@@ -370,7 +377,7 @@ pub const ArpCache = struct {
         const entry = &self.entries[idx];
         entry.ip = ip;
         entry.mac = [_]u8{0} ** 6;
-        entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+        entry.expires_at_ns = now_ns + self.timeout_ns;
         entry.valid = true;
         entry.state = .incomplete;
         entry.updated_at = now_ns;
@@ -437,7 +444,7 @@ pub const ArpCache = struct {
         if (self.findSlot(ip)) |res| {
             const entry = &self.entries[res.idx];
             entry.mac = mac;
-            entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+            entry.expires_at_ns = now_ns + self.timeout_ns;
             entry.state = .reachable;
             entry.updated_at = now_ns;
             self.updateLru(res.idx);
@@ -448,7 +455,7 @@ pub const ArpCache = struct {
         const entry = &self.entries[idx];
         entry.ip = ip;
         entry.mac = mac;
-        entry.expires_at_ns = now_ns + ARP_CACHE_TIMEOUT_NS;
+        entry.expires_at_ns = now_ns + self.timeout_ns;
         entry.valid = true;
         entry.state = .reachable;
         entry.updated_at = now_ns;
@@ -660,7 +667,6 @@ pub fn writeReply(buf: *mem.Buffer, iface: iface_mod.Iface, target_mac: core.Mac
 }
 
 test "arp header parse" {
-
     const testing = std.testing;
 
     var data: [64]u8 = undefined;
@@ -698,19 +704,42 @@ test "arp header parse" {
 
 test "arp cache operations" {
     const testing = std.testing;
- 
+
     var cache = try ArpCache.init(testing.allocator, 1024);
     defer cache.deinit();
     const mac = core.MacAddr{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
     const ip: core.Ipv4Addr = 0xC0A80101;
- 
+
     cache.insert(ip, mac, 0);
- 
+
     const result = cache.lookup(ip, 1000);
     try testing.expect(result != null);
     try testing.expectEqualSlices(u8, &mac, &result.?);
- 
+
     cache.remove(ip);
     const result2 = cache.lookup(ip, 1000);
     try testing.expect(result2 == null);
+}
+
+test "arp cache honors configured aging timeout" {
+    const testing = std.testing;
+
+    var cache = try ArpCache.init(testing.allocator, 16);
+    defer cache.deinit();
+
+    // 未配置时沿用模块默认 30s
+    try testing.expectEqual(ARP_CACHE_TIMEOUT_NS, cache.timeout_ns);
+
+    // cfg.timers.arp_cache_timeout_ms 注入后，条目按新老化时间过期
+    cache.setTimeoutNs(2 * std.time.ns_per_s);
+    const ip: core.Ipv4Addr = 0x0A000002;
+    const mac = core.MacAddr{ 0x02, 0, 0, 0, 0, 0x02 };
+    cache.insert(ip, mac, 0);
+
+    try testing.expect(cache.lookup(ip, std.time.ns_per_s) != null);
+    try testing.expect(cache.lookup(ip, 2 * std.time.ns_per_s + 1) == null);
+
+    // 传 0 回退到默认值，避免配置异常把缓存变成永久有效
+    cache.setTimeoutNs(0);
+    try testing.expectEqual(ARP_CACHE_TIMEOUT_NS, cache.timeout_ns);
 }

@@ -47,6 +47,10 @@ pub const ICMPV6_CODE_PORT_UNREACH: u8 = 4;
 pub const ICMPV6_CODE_HOP_LIMIT_EXCEEDED: u8 = 0;
 pub const ICMPV6_CODE_FRAG_REASSEMBLY_TIME_EXCEEDED: u8 = 1;
 
+/// 差错报文回填原始包的字节上限（不含 IPv6 与 ICMPv6 头）
+/// RFC 4443 §2.4：尽量多回填，但差错报文总长不得超过最小 IPv6 MTU，即 40 + 8 + 1232 = 1280
+pub const ICMPV6_MAX_INVOKING: u16 = 1232;
+
 /// RFC 4861 组播地址与常数
 pub const ALL_ROUTERS_MULTICAST_IP: core.Ipv6Addr = [_]u8{
     0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
@@ -141,7 +145,7 @@ pub fn buildDestUnreach(
     invoking_pkt: []const u8,
     buf: *mem.Buffer,
 ) core.Error!void {
-    const copy_len = @min(invoking_pkt.len, 1232);
+    const copy_len = @min(invoking_pkt.len, @as(usize, ICMPV6_MAX_INVOKING));
     try mem.copyFrom(buf, invoking_pkt[0..copy_len]);
 
     const hdr_space = try mem.prepend(buf, 8);
@@ -176,7 +180,7 @@ pub fn buildTimeExceeded(
     invoking_pkt: []const u8,
     buf: *mem.Buffer,
 ) core.Error!void {
-    const copy_len = @min(invoking_pkt.len, 1232);
+    const copy_len = @min(invoking_pkt.len, @as(usize, ICMPV6_MAX_INVOKING));
     try mem.copyFrom(buf, invoking_pkt[0..copy_len]);
 
     const hdr_space = try mem.prepend(buf, 8);
@@ -318,6 +322,8 @@ pub const NeighborCache = struct {
     count: u32,
     /// 学习到的默认网关
     default_router: ?DefaultRouter = null,
+    /// REACHABLE 状态的保持时长（纳秒），由 `cfg.timers.ndp_cache_timeout_ms` 注入
+    reachable_time_ns: u64 = DEFAULT_REACHABLE_TIME_NS,
 
     /// 默认可达期 (30秒)
     pub const DEFAULT_REACHABLE_TIME_NS: u64 = 30_000_000_000;
@@ -338,7 +344,13 @@ pub const NeighborCache = struct {
             .entries = entries,
             .count = 0,
             .default_router = null,
+            .reachable_time_ns = DEFAULT_REACHABLE_TIME_NS,
         };
+    }
+
+    /// 设置 REACHABLE 保持时长（纳秒）；传 0 时回退到 RFC 4861 默认 30s
+    pub fn setReachableTimeNs(self: *NeighborCache, reachable_time_ns: u64) void {
+        self.reachable_time_ns = if (reachable_time_ns == 0) DEFAULT_REACHABLE_TIME_NS else reachable_time_ns;
     }
 
     /// 释放 ICMPv6 模块占用的所有资源
@@ -397,7 +409,7 @@ pub const NeighborCache = struct {
                 entry.is_router = is_router;
                 entry.state = .reachable;
                 entry.is_reachable = true;
-                entry.expires_ns = now_ns + DEFAULT_REACHABLE_TIME_NS;
+                entry.expires_ns = now_ns + self.reachable_time_ns;
                 entry.probes_sent = 0;
                 return;
             }
@@ -411,7 +423,7 @@ pub const NeighborCache = struct {
                 .is_router = is_router,
                 .is_reachable = true,
                 .created_ns = now_ns,
-                .expires_ns = now_ns + DEFAULT_REACHABLE_TIME_NS,
+                .expires_ns = now_ns + self.reachable_time_ns,
                 .probes_sent = 0,
             };
             self.count += 1;
@@ -438,7 +450,7 @@ pub const NeighborCache = struct {
                         if (solicited) {
                             entry.state = .reachable;
                             entry.is_reachable = true;
-                            entry.expires_ns = now_ns + DEFAULT_REACHABLE_TIME_NS;
+                            entry.expires_ns = now_ns + self.reachable_time_ns;
                         } else {
                             entry.state = .stale;
                             entry.is_reachable = true;
@@ -453,7 +465,7 @@ pub const NeighborCache = struct {
                             if (solicited) {
                                 entry.state = .reachable;
                                 entry.is_reachable = true;
-                                entry.expires_ns = now_ns + DEFAULT_REACHABLE_TIME_NS;
+                                entry.expires_ns = now_ns + self.reachable_time_ns;
                             } else if (!mac_same) {
                                 entry.state = .stale;
                                 entry.is_reachable = true;
@@ -461,7 +473,7 @@ pub const NeighborCache = struct {
                         } else if (solicited and mac_same) {
                             entry.state = .reachable;
                             entry.is_reachable = true;
-                            entry.expires_ns = now_ns + DEFAULT_REACHABLE_TIME_NS;
+                            entry.expires_ns = now_ns + self.reachable_time_ns;
                         }
                         return true;
                     },
@@ -477,7 +489,7 @@ pub const NeighborCache = struct {
                 .is_router = is_router,
                 .is_reachable = true,
                 .created_ns = now_ns,
-                .expires_ns = if (solicited) now_ns + DEFAULT_REACHABLE_TIME_NS else 0,
+                .expires_ns = if (solicited) now_ns + self.reachable_time_ns else 0,
                 .probes_sent = 0,
             };
             self.count += 1;
@@ -494,7 +506,7 @@ pub const NeighborCache = struct {
                 if (entry.state == .delay or entry.state == .probe or entry.state == .stale) {
                     entry.state = .reachable;
                     entry.is_reachable = true;
-                    entry.expires_ns = now_ns + DEFAULT_REACHABLE_TIME_NS;
+                    entry.expires_ns = now_ns + self.reachable_time_ns;
                     entry.probes_sent = 0;
                 }
                 return;
@@ -583,9 +595,9 @@ pub const NeighborCache = struct {
                         entry.expires_ns = now_ns + RETRANS_TIMER_NS;
                         if (action_idx < actions_buf.len) {
                             actions_buf[action_idx] = NdpAction{
-                                    .action_type = .send_unicast_ns,
-                                    .target_ip = entry.ip,
-                                    .dst_mac = entry.mac,
+                                .action_type = .send_unicast_ns,
+                                .target_ip = entry.ip,
+                                .dst_mac = entry.mac,
                             };
                             action_idx += 1;
                         }
@@ -1123,7 +1135,7 @@ pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr,
 
 test "icmpv6 neighbor cache" {
     const testing = std.testing;
- 
+
     var cache = try NeighborCache.init(testing.allocator, 256);
     defer cache.deinit();
     try testing.expectEqual(@as(u32, 0), cache.count);
@@ -1140,6 +1152,29 @@ test "icmpv6 neighbor cache" {
 
     const not_found = cache.lookup([_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 }, 0);
     try testing.expect(not_found == null);
+}
+
+test "icmpv6 neighbor cache honors configured reachable time" {
+    const testing = std.testing;
+
+    var cache = try NeighborCache.init(testing.allocator, 16);
+    defer cache.deinit();
+
+    // 未配置时沿用 RFC 4861 默认 30s
+    try testing.expectEqual(NeighborCache.DEFAULT_REACHABLE_TIME_NS, cache.reachable_time_ns);
+
+    // cfg.timers.ndp_cache_timeout_ms 注入后，REACHABLE 期按新值结束
+    cache.setReachableTimeNs(2 * std.time.ns_per_s);
+    const ip = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09 };
+    const mac = [_]u8{ 0x02, 0, 0, 0, 0, 0x09 };
+    cache.insert(ip, mac, false, 0);
+
+    try testing.expect(cache.lookup(ip, std.time.ns_per_s) != null);
+    try testing.expect(cache.lookup(ip, 2 * std.time.ns_per_s + 1) == null);
+
+    // 传 0 回退到 RFC 默认值
+    cache.setReachableTimeNs(0);
+    try testing.expectEqual(NeighborCache.DEFAULT_REACHABLE_TIME_NS, cache.reachable_time_ns);
 }
 
 test "icmpv6 echo request" {
@@ -1247,7 +1282,7 @@ test "icmpv6 router advert build and parse" {
 
 test "icmpv6 handleMsg processes router advert" {
     const testing = std.testing;
- 
+
     var cache = try NeighborCache.init(testing.allocator, 256);
     defer cache.deinit();
 

@@ -25,6 +25,7 @@ const flow_ctrl_mod = @import("flow_ctrl.zig");
 const dos_protection = @import("dos_protection.zig");
 const session_types = @import("../session/types.zig");
 const ipv4_reassembly = @import("../l3/ipv4_reassembly.zig");
+const ipv6_reassembly = @import("../l3/ipv6_reassembly.zig");
 
 const helpers = @import("engine_helpers.zig");
 const engine_stats = @import("engine_stats.zig");
@@ -85,6 +86,37 @@ pub const PacketView = struct {
     data: []const u8,
 };
 
+/// UDP RX 的来源信息
+/// 原本的 `handleUdpRx(l3_proto, buf)` 只能送去投递；生成 ICMP 差错（Port Unreachable）
+/// 还需要原始包的地址与 MAC，故把来源作为参数传入。
+pub const UdpRxOrigin = union(enum) {
+    ipv4: struct {
+        src: types.Ipv4Addr,
+        dst: types.Ipv4Addr,
+        peer_mac: types.MacAddr,
+        /// 原始 L3 头长度（含 IPv4 选项）：原始包起点 = data_off - l3_hdr_len
+        l3_hdr_len: u16,
+    },
+    ipv6: struct {
+        src: types.Ipv6Addr,
+        dst: types.Ipv6Addr,
+        peer_mac: types.MacAddr,
+        /// 原始 L3 头长度（40 + 扩展头链）：原始包起点 = data_off - l3_hdr_len
+        l3_hdr_len: u16,
+    },
+};
+
+/// 取触发 ICMP 差错的原始 IP 包切片
+/// 调用 `handleUdpRx` 时 data_off 指向 UDP 头，往前退 l3_hdr_len 即 IP 头起点；
+/// 返回从 IP 头到 IP 负载末尾的只读切片。
+fn invokingUdpSlice(buf: *const buffer_mod.PacketBuf, l3_hdr_len: u16) []const u8 {
+    if (l3_hdr_len == 0 or buf.data_off < l3_hdr_len) return &.{};
+    const start: usize = buf.data_off - l3_hdr_len;
+    const end: usize = @min(@as(usize, buf.data_off) + @as(usize, buf.data_len), @as(usize, buf.buf_len));
+    if (end <= start) return &.{};
+    return buf.buf_addr[start..end];
+}
+
 pub const Engine = struct {
     pub const PartialRxState = struct {
         pkt: ?*buffer_mod.PacketBuf = null,
@@ -114,6 +146,7 @@ pub const Engine = struct {
         tcp_rx_flow_cache: TcpRxFlowCache,
         udp_rx_flow_cache: UdpRxFlowCache,
         reassembly: ipv4_reassembly.ReassemblyBuffer,
+        ipv6_reassembly: ipv6_reassembly.ReassemblyBuffer,
         rx_ring_storage: []spsc_ring_mod.SpscRing,
 
         last_flow_src_ip: u32 = 0,
@@ -183,9 +216,17 @@ pub const Engine = struct {
         return self.sessions.getTcpCtrlConst(s).rx_queue_id;
     }
 
+    /// 用默认配置初始化引擎。
+    ///
+    /// 拥塞控制：这里注入的是 `traits_mod.noop()`（`AlgorithmId.noop`，不做拥塞控制）。
+    /// 生产部署应通过 `initWithCc(...)` 显式注入算法（`src/cc/bbr.zig`、`src/cc/bbr2.zig`、
+    /// `src/l4/tcp/cc_newreno.zig` 导出的 `CongestionControl`）。
+    /// 保持 `noop` 默认值的理由（fix-plan ZL-13 决策 B）：改成 `newreno` 会改变所有连接
+    /// 的 cwnd/丢包行为，需要基准数据支撑，本轮不做无数据的默认值变更。
     pub fn init(allocator: std.mem.Allocator, cfg: Config) types.Error!Engine {
         return initWithFull(allocator, cfg, traits_mod.noop(), traits_mod.defaultPlatform());
     }
+    /// 初始化引擎，并显式注入拥塞控制算法（推荐的生产入口）。
     pub fn initWithCc(allocator: std.mem.Allocator, cfg: Config, cc: traits_mod.CongestionControl) types.Error!Engine {
         return initWithFull(allocator, cfg, cc, traits_mod.defaultPlatform());
     }
@@ -235,6 +276,7 @@ pub const Engine = struct {
     }
     pub fn deinit(self: *Engine) void {
         self.rx.reassembly.deinit(&self.pool);
+        self.rx.ipv6_reassembly.deinit(&self.pool);
         self.arp_cache.deinit();
         self.ndp_cache.deinit();
         session_api.deinitEngine(self);
@@ -275,7 +317,11 @@ pub const Engine = struct {
     pub fn validateIcmpv6Checksum(self: *Engine, l4_buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr) types.Error!void {
         return rx_impl.engine_rx_frame.validateIcmpv6Checksum(self, l4_buf, src_ip, dst_ip);
     }
-    pub fn handleUdpRx(self: *Engine, l3_proto: EventL3Proto, buf: *buffer_mod.PacketBuf) types.Error!void {
+    pub fn handleUdpRx(self: *Engine, buf: *buffer_mod.PacketBuf, origin: UdpRxOrigin) types.Error!void {
+        const l3_proto: EventL3Proto = switch (origin) {
+            .ipv4 => .ipv4,
+            .ipv6 => .ipv6,
+        };
         var free_buf = true;
         errdefer if (free_buf) self.pool.free(buf);
         const rx_ctx = rx_impl.RxCtx{ .sessions = &self.sessions, .tx_meta = &self.tx.pending_tx };
@@ -305,9 +351,54 @@ pub const Engine = struct {
                     self.stats.rx_dropped_udp_deliver += 1;
                 }
             }
+        } else {
+            // 无监听会话 → 按 RFC 792 / RFC 4443 回 Port Unreachable（ZL-05）
+            const l3_hdr_len = switch (origin) {
+                .ipv4 => |o| o.l3_hdr_len,
+                .ipv6 => |o| o.l3_hdr_len,
+            };
+            self.sendIcmpPortUnreachable(origin, invokingUdpSlice(buf, l3_hdr_len));
         }
         try self.pushEvent(.{ .typ = .recv_ready, .conn = result.matched_conn, .l3_proto = l3_proto, .l4_proto = .udp, .readable_bytes = result.payload_len });
         if (free_buf) self.pool.free(buf);
+    }
+
+    /// UDP 无监听会话时回送 ICMP Port Unreachable
+    /// 限速（复用 cfg.tcp.icmp_rate_*）与 RFC 不应答规则在此统一把关。
+    /// 参数 invoking_pkt: 触发差错的原始 IP 包（以 IP 头开始）
+    pub fn sendIcmpPortUnreachable(self: *Engine, origin: UdpRxOrigin, invoking_pkt: []const u8) void {
+        if (icmp_impl.shouldRateLimitIcmp(self.stats.rx_frames, self.cfg.tcp.icmp_rate_budget_frames, self.cfg.tcp.icmp_rate_window_frames)) {
+            self.stats.icmp_errors_suppressed += 1;
+            return;
+        }
+        const ctx = icmp_impl.IcmpCtx{ .pool = &self.pool, .tx_ring = &self.tx.tx_ring, .cfg = self.cfg, .stats = &self.stats, .packet_headroom = helpers.packetHeadroom(self.cfg) };
+        const reply = switch (origin) {
+            .ipv4 => |o| blk: {
+                if (!icmp_impl.allowIcmpErrorV4(o.src, o.dst, o.peer_mac)) {
+                    self.stats.icmp_errors_suppressed += 1;
+                    return;
+                }
+                break :blk icmp_impl.buildUdpPortUnreachableV4(ctx, invoking_pkt, o.peer_mac, o.src, o.dst);
+            },
+            .ipv6 => |o| blk: {
+                if (!icmp_impl.allowIcmpErrorV6(o.src, o.dst, o.peer_mac)) {
+                    self.stats.icmp_errors_suppressed += 1;
+                    return;
+                }
+                break :blk icmp_impl.buildUdpPortUnreachableV6(ctx, invoking_pkt, o.peer_mac, o.src, o.dst);
+            },
+        };
+        const pkt = reply orelse {
+            self.stats.icmp_errors_dropped += 1;
+            return;
+        };
+        if (!self.tx.tx_ring.push(pkt)) {
+            self.pool.free(pkt);
+            self.stats.icmp_errors_dropped += 1;
+            self.stats.tx_dropped_queue_full += 1;
+            return;
+        }
+        self.stats.icmp_errors_sent += 1;
     }
     pub fn handleIcmpv4Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr, peer_mac: types.MacAddr) types.Error!void {
         defer self.pool.free(buf);

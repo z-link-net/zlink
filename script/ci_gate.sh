@@ -103,7 +103,7 @@ step "1. 静态差异检查 (git diff --check)"
 run_stage "diff_check" git diff --check HEAD
 
 # 2. 核心模块单元测试
-step "2. 全量单元测试 (231 tests)"
+step "2. 全量单元测试 (286 tests)"
 run_stage "unit_tests" zig build test --summary all
 
 # 2b. ReleaseSafe 单元回归：保留边界/溢出检查，同时对齐生产优化级别

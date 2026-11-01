@@ -122,8 +122,9 @@ fn getStatsImpl(engine: anytype, comptime include_bucket_stats: bool) @TypeOf(en
 }
 
 /// Fast periodic-diagnostics variant. Collision-chain and bucket-depth
-/// metrics are omitted because they scan every session hash bucket. Explicit
-/// management/statistics queries continue to use getStats().
+/// metrics are omitted because they scan every session hash bucket plus both
+/// levels of the group-associative sets. Explicit management/statistics
+/// queries continue to use getStats().
 pub fn getStatsFast(engine: anytype) @TypeOf(engine.stats) {
     return getStatsImpl(engine, false);
 }

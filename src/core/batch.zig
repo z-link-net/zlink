@@ -15,9 +15,17 @@ const build_options = @import("build_options");
 const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 
-/// 批处理大小
+/// 批处理大小（`ingestBatch` 的组批深度，可用 `-Dbatch_size` 覆盖）
 /// Batch size
 pub const BATCH_SIZE: usize = if (@hasDecl(build_options, "batch_size")) build_options.batch_size else 64;
+
+/// 批量 RX 单次交付的段宽上限（`processFrameBatch` 的向量化批宽）
+/// Batch RX segment width
+///
+/// 与 `BATCH_SIZE` 是两件事：`BATCH_SIZE` 只影响 `ingestBatch` 一次能组多深的批，
+/// 而 `processFrameBatch` 每次只处理最多这么多帧，且其栈上分阶段数组
+/// （`metas`/`tcp_ptrs`/`udp_ptrs`/`is_udp`/`l3_offs`）尺寸必须与它一致。
+pub const BATCH_SEGMENT_LIMIT: usize = 64;
 
 /// 批处理描述符
 /// Batch descriptor
@@ -399,4 +407,12 @@ test "slice view zero copy" {
 
     const sub = view.subView(10, 20);
     try testing.expectEqual(@as(usize, 10), sub.len);
+}
+
+// ZL-15：段宽必须是显式符号，文档与栈上分阶段数组都引用它
+test "BATCH_SEGMENT_LIMIT is the vectorized batch width" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(usize, 64), BATCH_SEGMENT_LIMIT);
+    // 批深与段宽是两个概念：-Dbatch_size 只改 BATCH_SIZE
+    try testing.expect(BATCH_SIZE >= 1);
 }

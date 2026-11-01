@@ -101,11 +101,13 @@ if (engine.peekTx()) |_| {
 
 | Document | Description |
 |----------|-------------|
-| [01_guide.md](docs/01_guide.md) | User guide |
-| [02_architecture.md](docs/02_architecture.md) | Architecture design |
-| [03_api.md](docs/03_api.md) | API reference |
-| [12_external_integration.md](docs/12_external_integration.md) | External integration guide |
-| [08_state-machines.md](docs/08_state-machines.md) | State machines |
+| [docs/INDEX.md](docs/INDEX.md) | **Unified documentation index** (22-chapter repo wiki + fix plan) |
+| [docs/wiki/Home.md](docs/wiki/Home.md) | Repo wiki home (source-verified facts, code map, troubleshooting) |
+| [01-overview.md](docs/wiki/01-overview.md) | Project overview and quick start |
+| [02-architecture.md](docs/wiki/02-architecture.md) | Architecture design |
+| [03-engine-api.md](docs/wiki/03-engine-api.md) | Engine API reference |
+| [11-integration.md](docs/wiki/11-integration.md) | External integration guide |
+| [06-tcp-stack.md](docs/wiki/06-tcp-stack.md) | TCP state machine, handshake and retransmission |
 
 ## Project Structure
 

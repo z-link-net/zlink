@@ -117,6 +117,23 @@ fn rxWarn(self: anytype, comptime fmt: []const u8, args: anytype) void {
     std.log.warn(fmt, args);
 }
 
+/// 重组器只重建 L3 头（见 l3/ipv4_reassembly.zig、l3/ipv6_reassembly.zig 的 reassemble），
+/// 而 processFrame 入口按 L2 帧解析：这里把二层头写回 headroom，让重组包能走常规分发。
+fn resealL2Header(pkt: *buffer_mod.PacketBuf, eth: ethernet.EthHdr, ether_type: u16) bool {
+    if (pkt.data_off < 14) return false;
+    const new_off = pkt.data_off - 14;
+    if (new_off + pkt.data_len + 14 > pkt.buf_len) return false;
+
+    pkt.data_off = new_off;
+    pkt.data_len += 14;
+
+    const dst = pkt.buf_addr[new_off..];
+    @memcpy(dst[0..6], &eth.dst);
+    @memcpy(dst[6..12], &eth.src);
+    std.mem.writeInt(u16, dst[12..14], ether_type, .big);
+    return true;
+}
+
 /// 处理单帧（内部）
 pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!void {
     const debug_mode = self.cfg.debug_mode;
@@ -301,11 +318,22 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 if (14 + ip_total_len <= l2_buf.data_len) {
                     const udp_off = 14 + 20;
 
+                    // ICMP 差错需要原始包地址与对端 MAC（data_ptr 仍指向 L2 头）
+                    var peer_mac: types.MacAddr = undefined;
+                    @memcpy(&peer_mac, data_ptr[6..12]);
+                    const udp_src_ip = std.mem.readInt(u32, data_ptr[26..30], .big);
+                    const udp_dst_ip = std.mem.readInt(u32, data_ptr[30..34], .big);
+
                     const l3_t0 = self.probeNow(debug_mode);
                     l2_buf.data_off += udp_off;
                     l2_buf.data_len = ip_total_len - 20;
 
-                    self.handleUdpRx(.ipv4, l2_buf) catch |err| {
+                    self.handleUdpRx(l2_buf, .{ .ipv4 = .{
+                        .src = udp_src_ip,
+                        .dst = udp_dst_ip,
+                        .peer_mac = peer_mac,
+                        .l3_hdr_len = 20,
+                    } }) catch |err| {
                         rxWarn(self, "processFrame: handleUdpRx (ipv4 fast) failed, err={s}", .{@errorName(err)});
                         return err;
                     };
@@ -339,6 +367,11 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
             if (ipv4_mod.isFragmented(&ip4.hdr)) {
                 if (self.rx.reassembly.addFragment(l2_buf, self.last_now_ns, &self.pool)) |reassembled| {
                     if (reassembled) |full_pkt| {
+                        if (!resealL2Header(full_pkt, eth_view.hdr, ethernet.ETHER_TYPE_IPV4)) {
+                            self.pool.free(full_pkt);
+                            self.stats.rx_dropped_invalid_frame += 1;
+                            return types.Error.Invalid;
+                        }
                         return processFrame(self, full_pkt);
                     } else {
                         return;
@@ -374,7 +407,12 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                         return err;
                     };
                     self.arp_cache.insert(ip4.hdr.src, eth_view.hdr.src, self.last_now_ns);
-                    return self.handleUdpRx(.ipv4, l2_buf);
+                    return self.handleUdpRx(l2_buf, .{ .ipv4 = .{
+                        .src = ip4.hdr.src,
+                        .dst = ip4.hdr.dst,
+                        .peer_mac = eth_view.hdr.src,
+                        .l3_hdr_len = ip4.payload_offset,
+                    } });
                 },
                 1 => {
                     @branchHint(.unlikely);
@@ -395,22 +433,53 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
         },
         ethernet.ETHER_TYPE_IPV6 => {
             const t_start = self.probeNow(self.cfg.debug_mode);
-            const ip6 = ipv6_mod.parse(l2_buf) catch |err| {
-                rxWarn(self, "processFrame: ipv6_mod.parse failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
+            const ip6 = ipv6_mod.parseWithExtensions(l2_buf) catch |err| {
+                rxWarn(self, "processFrame: ipv6_mod.parseWithExtensions failed, err={s}, data_len={d}", .{ @errorName(err), l2_buf.data_len });
                 self.pool.free(l2_buf);
                 return err;
             };
             self.probeAdd(self.cfg.debug_mode, &self.perf_probe.l3_parse_ns, t_start);
+
+            if (ip6.frag) |frag| {
+                const reassembled = self.rx.ipv6_reassembly.addFragment(
+                    l2_buf,
+                    @as(u16, frag.frag_offset) * 8,
+                    frag.more,
+                    frag.id,
+                    ip6.final_next,
+                    ip6.view.hdr.src,
+                    ip6.view.hdr.dst,
+                    ip6.payload_offset,
+                    ip6.payload_len,
+                    self.last_now_ns,
+                    &self.pool,
+                ) catch |err| {
+                    rxWarn(self, "processFrame: ipv6_reassembly.addFragment failed, err={s}", .{@errorName(err)});
+                    self.pool.free(l2_buf);
+                    self.stats.rx_dropped_invalid_frame += 1;
+                    return err;
+                };
+                if (reassembled) |full_pkt| {
+                    if (!resealL2Header(full_pkt, eth_view.hdr, ethernet.ETHER_TYPE_IPV6)) {
+                        self.pool.free(full_pkt);
+                        self.stats.rx_dropped_invalid_frame += 1;
+                        return types.Error.Invalid;
+                    }
+                    return processFrame(self, full_pkt);
+                }
+                return;
+            }
+
             l2_buf.data_off += ip6.payload_offset;
             l2_buf.data_len = ip6.payload_len;
-            switch (ip6.hdr.next_header) {
+            switch (ip6.final_next) {
                 ipv6_mod.IPV6_NEXT_TCP => {
                     @branchHint(.likely);
                     const tcp_dispatch_t0 = self.probeNow(debug_mode);
                     defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ns, tcp_dispatch_t0);
                     defer self.probeAdd(debug_mode, &self.perf_probe.tcp_dispatch_ctrl_path_ns, tcp_dispatch_t0);
                     if (tcp_impl.probeEnabled() and debug_mode) self.perf_probe.tcp_dispatch_ctrl_path_calls += 1;
-                    tcp_impl.handleTcpRx(self, .ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                    tcp_impl.handleTcpRx(self, .ipv6, 0, 0, eth_view.hdr.src, l2_buf, null, null, ip6.view.hdr.src, ip6.view.hdr.dst) catch |err| {
                         rxWarn(self, "processFrame: handleTcpRx (ipv6) failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
@@ -419,21 +488,26 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 },
                 ipv6_mod.IPV6_NEXT_UDP => {
                     @branchHint(.likely);
-                    validateUdpChecksumIpv6(self, l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                    validateUdpChecksumIpv6(self, l2_buf, ip6.view.hdr.src, ip6.view.hdr.dst) catch |err| {
                         rxWarn(self, "processFrame: validateUdpChecksumIpv6 failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };
-                    return self.handleUdpRx(.ipv6, l2_buf);
+                    return self.handleUdpRx(l2_buf, .{ .ipv6 = .{
+                        .src = ip6.view.hdr.src,
+                        .dst = ip6.view.hdr.dst,
+                        .peer_mac = eth_view.hdr.src,
+                        .l3_hdr_len = ip6.payload_offset,
+                    } });
                 },
                 ipv6_mod.IPV6_NEXT_ICMPV6 => {
                     @branchHint(.unlikely);
-                    validateIcmpv6Checksum(self, l2_buf, ip6.hdr.src, ip6.hdr.dst) catch |err| {
+                    validateIcmpv6Checksum(self, l2_buf, ip6.view.hdr.src, ip6.view.hdr.dst) catch |err| {
                         rxWarn(self, "processFrame: validateIcmpv6Checksum failed, err={s}", .{@errorName(err)});
                         self.pool.free(l2_buf);
                         return err;
                     };
-                    return self.handleIcmpv6Rx(l2_buf, ip6.hdr.src, ip6.hdr.dst, eth_view.hdr.src);
+                    return self.handleIcmpv6Rx(l2_buf, ip6.view.hdr.src, ip6.view.hdr.dst, eth_view.hdr.src);
                 },
                 else => {
                     @branchHint(.unlikely);

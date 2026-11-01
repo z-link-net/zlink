@@ -185,3 +185,104 @@ pub fn shouldRateLimitIcmp(
     if (rate_budget == 0) return false;
     return (rx_frames % rate_window) > rate_budget;
 }
+
+/// RFC 1122 §3.2.2 / RFC 1812 §4.3.2.7：这些情况下不应发送 ICMP 差错
+/// - 原始包的源地址为未指定/回环/多播/受限广播：无法回包或会引发差错风暴；
+/// - 原始包的目的地址为多播/受限广播：差错报文不得发往多播地址；
+/// - 二层源地址为广播/多播（`isMulticast` 包含广播位）：无法单播回到发起者。
+pub fn allowIcmpErrorV4(orig_src: types.Ipv4Addr, orig_dst: types.Ipv4Addr, peer_mac: types.MacAddr) bool {
+    if (ipv4_mod.isUnspecified(orig_src) or ipv4_mod.isLoopback(orig_src) or
+        ipv4_mod.isMulticast(orig_src) or ipv4_mod.isLimitedBroadcast(orig_src)) return false;
+    if (ipv4_mod.isMulticast(orig_dst) or ipv4_mod.isLimitedBroadcast(orig_dst)) return false;
+    if (ethernet.isMulticast(peer_mac)) return false;
+    return true;
+}
+
+/// RFC 4443 §2.4：这些情况下不应发送 ICMPv6 差错
+/// - 原始包的源地址为未指定/回环/多播地址；
+/// - 原始包的目的地址为多播地址；
+/// - 二层目标为组播/广播（无法单播回到发起者）。
+pub fn allowIcmpErrorV6(orig_src: types.Ipv6Addr, orig_dst: types.Ipv6Addr, peer_mac: types.MacAddr) bool {
+    if (ipv6_mod.isUnspecified(orig_src) or ipv6_mod.isLoopback(orig_src) or
+        ipv6_mod.isMulticast(orig_src)) return false;
+    if (ipv6_mod.isMulticast(orig_dst)) return false;
+    if (ethernet.isMulticast(peer_mac)) return false;
+    return true;
+}
+
+/// 构建 ICMPv4 Port Unreachable（源 = 原始包的目的地址，目的 = 原始包的源地址）
+/// 参数 invoking_pkt: 触发差错的原始 IP 包（以 IP 头开始）
+/// 返回: 已带 L2/IP/ICMP 头的待发送包；长度不足或内存不足时返回 null
+pub fn buildUdpPortUnreachableV4(
+    ctx: IcmpCtx,
+    invoking_pkt: []const u8,
+    peer_mac: types.MacAddr,
+    orig_src: types.Ipv4Addr,
+    orig_dst: types.Ipv4Addr,
+) ?*buffer_mod.PacketBuf {
+    const icmp_mod = @import("../l3/icmpv4.zig");
+    // RFC 792：至少要带回触发包的首部与 8 字节数据
+    if (invoking_pkt.len < ipv4_mod.IPV4_HDR_MIN_SIZE + 8) return null;
+
+    const copy_len = @min(invoking_pkt.len, @as(usize, icmp_mod.ICMPV4_MAX_INVOKING));
+    const needed: u16 = @intCast(copy_len + 8 + ipv4_mod.IPV4_HDR_MIN_SIZE + ethernet.ETH_HDR_SIZE);
+
+    var pkt = ctx.pool.alloc(0, needed) catch return null;
+    pkt.data_off = ctx.packet_headroom;
+    pkt.data_len = 0;
+
+    icmp_mod.buildDestUnreach(icmp_mod.ICMPV4_CODE_PORT_UNREACH, invoking_pkt[0..copy_len], pkt) catch {
+        ctx.pool.free(pkt);
+        return null;
+    };
+
+    ipv4_mod.write(pkt, ipv4_mod.buildHeader(orig_dst, orig_src, @intFromEnum(types.Proto.icmp), @intCast(pkt.data_len))) catch {
+        ctx.pool.free(pkt);
+        return null;
+    };
+
+    ethernet.buildFrame(pkt, peer_mac, ctx.cfg.iface.mac, ethernet.ETHER_TYPE_IPV4) catch {
+        ctx.pool.free(pkt);
+        return null;
+    };
+
+    return pkt;
+}
+
+/// 构建 ICMPv6 Port Unreachable（源 = 原始包的目的地址，目的 = 原始包的源地址）
+/// 参数 invoking_pkt: 触发差错的原始 IPv6 包（以 IPv6 头开始，含扩展头）
+pub fn buildUdpPortUnreachableV6(
+    ctx: IcmpCtx,
+    invoking_pkt: []const u8,
+    peer_mac: types.MacAddr,
+    orig_src: types.Ipv6Addr,
+    orig_dst: types.Ipv6Addr,
+) ?*buffer_mod.PacketBuf {
+    const icmp_mod = @import("../l3/icmpv6.zig");
+    // RFC 4443 §2.4：至少带回触发包的 IPv6 头与 8 字节数据
+    if (invoking_pkt.len < ipv6_mod.IPV6_HDR_SIZE + 8) return null;
+
+    const copy_len = @min(invoking_pkt.len, @as(usize, icmp_mod.ICMPV6_MAX_INVOKING));
+    const needed: u16 = @intCast(copy_len + 8 + ipv6_mod.IPV6_HDR_SIZE + ethernet.ETH_HDR_SIZE);
+
+    var pkt = ctx.pool.alloc(0, needed) catch return null;
+    pkt.data_off = ctx.packet_headroom;
+    pkt.data_len = 0;
+
+    icmp_mod.buildDestUnreach(orig_dst, orig_src, icmp_mod.ICMPV6_CODE_PORT_UNREACH, invoking_pkt[0..copy_len], pkt) catch {
+        ctx.pool.free(pkt);
+        return null;
+    };
+
+    ipv6_mod.write(pkt, ipv6_mod.buildHeader(orig_dst, orig_src, ipv6_mod.IPV6_NEXT_ICMPV6, @intCast(pkt.data_len))) catch {
+        ctx.pool.free(pkt);
+        return null;
+    };
+
+    ethernet.buildFrame(pkt, peer_mac, ctx.cfg.iface.mac, ethernet.ETHER_TYPE_IPV6) catch {
+        ctx.pool.free(pkt);
+        return null;
+    };
+
+    return pkt;
+}

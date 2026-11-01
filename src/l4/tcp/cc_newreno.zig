@@ -15,6 +15,9 @@
 const std = @import("std");
 const traits = @import("../../core/traits.zig");
 
+/// RFC 6928 建议的初始拥塞窗口段数（当 `cfg.tcp.init_cwnd_segments` 未注入时使用）
+pub const DEFAULT_INIT_CWND_SEGMENTS: u32 = 10;
+
 /// NewReno 拥塞控制状态
 pub const NewReno = struct {
     /// 拥塞窗口大小 (bytes)
@@ -34,13 +37,23 @@ pub const NewReno = struct {
     /// PRR：进入恢复时的 Packet In Flight (RecoverFS)
     recover_fs: u32 = 0,
 
+    /// 初始拥塞窗口段数，由 `cfg.tcp.init_cwnd_segments` 注入（`init`/`initWithCwnd` 写入，`ccInit` 重置时复用）
+    init_cwnd_segments: u32 = DEFAULT_INIT_CWND_SEGMENTS,
+
     /// 初始化拥塞控制状态
     /// cwnd 初始为 10 * MSS (RFC 6928)，ssthresh 初始为 65535
     pub fn init(mss: u32) NewReno {
+        return initWithCwnd(mss, DEFAULT_INIT_CWND_SEGMENTS);
+    }
+
+    /// 初始化拥塞控制状态并指定初始 cwnd 段数；传 0 时回退到默认段数
+    pub fn initWithCwnd(mss: u32, cwnd_segments: u32) NewReno {
+        const segments = if (cwnd_segments == 0) DEFAULT_INIT_CWND_SEGMENTS else cwnd_segments;
         return .{
-            .cwnd = mss * 10,
+            .cwnd = mss * segments,
             .ssthresh = 65535,
             .mss = mss,
+            .init_cwnd_segments = segments,
             .in_recovery = false,
             .recover_seq = 0,
         };
@@ -63,7 +76,7 @@ pub const NewReno = struct {
     /// 重新初始化拥塞控制状态
     fn ccInit(ctx: *anyopaque) void {
         const self: *NewReno = @ptrCast(@alignCast(ctx));
-        self.cwnd = self.mss * 10;
+        self.cwnd = self.mss * self.init_cwnd_segments;
         self.ssthresh = 65535;
         self.in_recovery = false;
         self.recover_seq = 0;
@@ -263,4 +276,20 @@ test "NewReno PRR SSRB caps cwnd at ssthresh and never collapses below mss" {
     const info2 = traits.AckInfo{ .bytes_acked = 500, .bytes_in_flight = 0 };
     iface.on_ack_info.?(iface.ctx, &info2);
     try testing.expect(cc.cwnd >= cc.mss);
+}
+
+test "NewReno initWithCwnd honors configured initial cwnd" {
+    const testing = std.testing;
+
+    var cc = NewReno.initWithCwnd(1460, 3);
+    var iface = cc.interface();
+    try testing.expectEqual(@as(u32, 1460 * 3), iface.cwnd(iface.ctx));
+
+    // ccInit 重置复用注入值，不退回 10 段
+    iface.init(iface.ctx);
+    try testing.expectEqual(@as(u32, 1460 * 3), iface.cwnd(iface.ctx));
+
+    const fallback = NewReno.initWithCwnd(1460, 0);
+    try testing.expectEqual(DEFAULT_INIT_CWND_SEGMENTS, fallback.init_cwnd_segments);
+    try testing.expectEqual(@as(u32, 1460 * 10), fallback.cwnd);
 }

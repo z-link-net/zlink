@@ -20,6 +20,10 @@ pub const FastParser = struct {
         sack_blocks_len: u8 = 0,
         tsval: ?u32 = null,
         tsecr: ?u32 = null,
+        /// MSS（Kind=2）：握手包携带，决定本端发送分段上限
+        mss: ?u16 = null,
+        /// Window Scale（Kind=3）：只在 SYN/SYN-ACK 中生效
+        wscale: ?u8 = null,
     };
 
     inline fn readU32(data: [*]const u8, offset: usize) u32 {
@@ -47,6 +51,12 @@ pub const FastParser = struct {
             if (len < 2 or i + @as(usize, len) > end) break;
 
             switch (kind) {
+                tcp_mod.OPT_MSS => {
+                    if (len == 4) parsed.mss = std.mem.readInt(u16, data[i + 2 ..][0..2], .big);
+                },
+                tcp_mod.OPT_WSCALE => {
+                    if (len == 3) parsed.wscale = @min(data[i + 2], 14);
+                },
                 tcp_mod.OPT_SACK_PERM => {
                     if (len == 2) parsed.sack_permitted = true;
                 },
@@ -117,6 +127,8 @@ pub const FastParser = struct {
                 .sack_blocks_len = options.sack_blocks_len,
                 .tsval = options.tsval,
                 .tsecr = options.tsecr,
+                .mss = options.mss,
+                .wscale = options.wscale,
             },
         };
     }
@@ -181,6 +193,8 @@ pub const FastParser = struct {
                 .sack_blocks_len = options.sack_blocks_len,
                 .tsval = options.tsval,
                 .tsecr = options.tsecr,
+                .mss = options.mss,
+                .wscale = options.wscale,
             },
         };
     }

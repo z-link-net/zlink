@@ -402,3 +402,18 @@ test "Bbr: low BDP no derate for RTT < 100ms (局域网无降级)" {
     try testing.expect(bbr.pacing_rate_bps >= expected_rate -| tolerance);
     try testing.expect(bbr.pacing_rate_bps <= expected_rate +| tolerance);
 }
+
+test "Bbr: initWithCwnd 按配置注入初始拥塞窗口并在 ccInit 重置时复用" {
+    var bbr = Bbr.initWithCwnd(1460, 3, 0);
+    var cc = bbr.interface();
+    try testing.expectEqual(@as(u32, 1460 * 3), cc.cwnd(cc.ctx));
+
+    // 重置走 ccInit，不能退回算法内置的 10 段
+    cc.init(cc.ctx);
+    try testing.expectEqual(@as(u32, 1460 * 3), cc.cwnd(cc.ctx));
+
+    // 传 0 回退到默认 10 段
+    const fallback = Bbr.initWithCwnd(1460, 0, 0);
+    try testing.expectEqual(BbrConstants.DEFAULT_INITIAL_CWND_SEGMENTS, fallback.init_cwnd_segments);
+    try testing.expectEqual(@as(u32, 1460 * 10), fallback.cwnd_val);
+}

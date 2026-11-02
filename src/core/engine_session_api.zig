@@ -937,7 +937,11 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
 
         const is_first = tcp_ctrl.rtx_list == null;
         tcp_rtx.enqueueRtx(tcp_ctrl, mirror, meta.tcp_seq_num, self.getPool(), self.last_now_ns);
+        // enqueueRtx retains its own reference. The external frame does not
+        // enter the normal TX ring, so no completion will release the
+        // allocator's original reference on our behalf.
         mirror_owned = false;
+        self.getPool().free(mirror);
         tcp_ctrl.snd_nxt +%= payload_len;
         tcp_ctrl.unacked_pkts = 0;
         session.snd_nxt = tcp_ctrl.snd_nxt;

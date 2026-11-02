@@ -1296,12 +1296,21 @@ test "engine sendExternal builds tcp frame into external buffer without tx ring 
     const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
     const ctrl = engine.sessions.getTcpCtrl(session);
     try testing.expect(ctrl.rtx_list != null);
+    const first_mirror = ctrl.rtx_tail.?;
+    try testing.expectEqual(@as(u16, 1), first_mirror.refcnt);
     // 再次 sendExternal 推进 seq（snd_nxt 前进 7）
     const frame_len2 = try engine.sendExternal(conn, chunk[0..], "hello!");
     try testing.expectEqual(@as(usize, 60), frame_len2);
     try testing.expect(std.mem.eql(u8, chunk[54..59], "hello"));
     // 不 push TX ring，帧由外部提交
     try testing.expectEqual(@as(usize, 0), engine.tx.tx_ring.depth());
+    const second_mirror = ctrl.rtx_tail.?;
+    try testing.expect(first_mirror != second_mirror);
+    try testing.expectEqual(@as(u16, 1), second_mirror.refcnt);
+    const pool = engine.getPool();
+    const available_before_ack = pool.available256() + pool.available512() + pool.available2048();
+    _ = @import("../l4/tcp/tcp_rtx.zig").ackRtx(ctrl, ctrl.snd_nxt, engine.getPool(), engine.last_now_ns);
+    try testing.expectEqual(available_before_ack + 2, pool.available256() + pool.available512() + pool.available2048());
 
     // A borrowed descriptor must never be reported as fully sent when its
     // payload exceeds the current TCP window. The caller can copy/retry it.

@@ -21,6 +21,8 @@ pub const AlgorithmId = enum(u8) {
     bbr,
     /// BBRv2：在 BBRv1 的 BtlBw/MinRTT 模型上叠加丢包率/ECN/RTT 三类拥塞信号
     bbr2,
+    /// CUBIC：RFC 8312 高性能三次函数拥塞控制算法
+    cubic,
     custom,
 };
 

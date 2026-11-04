@@ -16,6 +16,7 @@ const scoreboard_mod = @import("../l4/tcp/tcp_scoreboard.zig");
 const bbr_mod = @import("../cc/bbr.zig");
 const bbr2_mod = @import("../cc/bbr2.zig");
 const newreno_mod = @import("../l4/tcp/cc_newreno.zig");
+const cubic_mod = @import("../l4/tcp/cc_cubic.zig");
 const traits_mod = @import("../core/traits.zig");
 
 /// TCP 会话热数据（每次数据包处理都需要访问）
@@ -178,6 +179,8 @@ pub const TcpSession = struct {
     bbr: bbr_mod.Bbr = undefined,
     /// BBRv2 算法实例（per-connection，M4）
     bbr2: bbr2_mod.Bbr2 = undefined,
+    /// CUBIC 算法实例（per-connection）
+    cubic: cubic_mod.Cubic = undefined,
     /// NewReno 算法实例（per-connection）
     newreno: newreno_mod.NewReno = undefined,
     /// RFC 6675 SACK 记分板
@@ -303,6 +306,9 @@ pub const TcpSession = struct {
             .newreno => {
                 self.newreno = newreno_mod.NewReno.initWithCwnd(mss, init_cwnd_segments);
             },
+            .cubic => {
+                self.cubic = cubic_mod.Cubic.initWithCwnd(mss, init_cwnd_segments);
+            },
             .bbr2 => {
                 self.bbr2 = bbr2_mod.Bbr2.initWithCwnd(mss, init_cwnd_segments, now_ns);
             },
@@ -315,6 +321,7 @@ pub const TcpSession = struct {
     pub fn getCc(self: *TcpSession, fallback: traits_mod.CongestionControl) traits_mod.CongestionControl {
         return switch (self.cc_algo) {
             .bbr => self.bbr.interface(),
+            .cubic => self.cubic.interface(),
             .newreno => self.newreno.interface(),
             .bbr2 => self.bbr2.interface(),
             // .bbr2 在 M4 接入前回退到引擎级 fallback

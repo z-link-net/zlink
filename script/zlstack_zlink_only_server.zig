@@ -398,10 +398,10 @@ pub fn main() !void {
         {
             idle_loops += 1;
             const backoff_ms = switch (idle_loops) {
-                1..10 => 0,
-                11..50 => 1,
-                51..200 => 5,
-                201..1000 => 10,
+                1...10 => 0,
+                11...50 => 1,
+                51...200 => 5,
+                201...1000 => 10,
                 else => 20,
             };
             if (backoff_ms > 0) {

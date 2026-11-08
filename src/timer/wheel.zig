@@ -207,7 +207,7 @@ pub const TimerWheel = struct {
     }
 };
 
-test "timer wheel" {
+test "wheel: timer wheel" {
     const testing = std.testing;
 
     var wheel = TimerWheel.init(0);

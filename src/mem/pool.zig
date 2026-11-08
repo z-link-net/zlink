@@ -13,6 +13,7 @@
 const std = @import("std");
 const core = @import("../core/types.zig");
 const buffer = @import("buffer.zig");
+const swallowed = @import("../utils/swallowed.zig");
 const linux = std.os.linux;
 
 /// 默认内存池配置常量（缺省回退值，可在配置中覆盖）
@@ -137,7 +138,9 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
                 if (spins < 64) {
                     std.atomic.spinLoopHint();
                 } else {
-                    std.Thread.yield() catch {};
+                    std.Thread.yield() catch {
+                        swallowed.note(.thread_yield);
+                    };
                     spins = 0;
                 }
             }
@@ -738,7 +741,7 @@ pub const Pool = struct {
     }
 };
 
-test "pool alloc and free" {
+test "pool: pool alloc and free" {
     const testing = std.testing;
 
     var pool = try Pool.init(testing.allocator, 0);
@@ -762,7 +765,7 @@ test "pool alloc and free" {
     pool.free(buf3);
 }
 
-test "packet validation rejects metadata aliases slot interiors and cross-boundary ranges" {
+test "pool: packet validation rejects metadata aliases slot interiors and cross-boundary ranges" {
     const testing = std.testing;
     var pool = try Pool.initWithConfig(testing.allocator, 0, .{
         .pool_size_2048 = 0,
@@ -793,7 +796,7 @@ test "packet validation rejects metadata aliases slot interiors and cross-bounda
     pool.free(buf);
 }
 
-test "pool reference counting" {
+test "pool: pool reference counting" {
     const testing = std.testing;
 
     var pool = try Pool.init(testing.allocator, 0);

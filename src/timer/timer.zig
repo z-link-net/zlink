@@ -689,7 +689,7 @@ pub const Timer = struct {
     }
 };
 
-test "timer reuses freed slots in O1 free list" {
+test "timer: timer reuses freed slots in O1 free list" {
     const testing = std.testing;
 
     var timer = try Timer.initWithCapacity(testing.allocator, MAX_TIMERS);
@@ -705,7 +705,7 @@ test "timer reuses freed slots in O1 free list" {
     try testing.expect(reused != ids[0]);
 }
 
-test "timer schedule and poll" {
+test "timer: timer schedule and poll" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -733,7 +733,7 @@ test "timer schedule and poll" {
     try testing.expectEqual(@as(u64, 3), events[0].custom);
 }
 
-test "timer cancel" {
+test "timer: timer cancel" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -748,7 +748,7 @@ test "timer cancel" {
     try testing.expectEqual(@as(usize, 0), count);
 }
 
-test "timer nextDeadline with inactive entries" {
+test "timer: timer nextDeadline with inactive entries" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -778,7 +778,7 @@ test "timer nextDeadline with inactive entries" {
     try testing.expectEqual(@as(?u64, 1_000_000), deadline3);
 }
 
-test "timer nextDeadline ignores inactive entry" {
+test "timer: timer nextDeadline ignores inactive entry" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -792,7 +792,7 @@ test "timer nextDeadline ignores inactive entry" {
     try testing.expectEqual(@as(?u64, 2_000_000), deadline);
 }
 
-test "timer wheel path for tcp_retransmit" {
+test "timer: timer wheel path for tcp_retransmit" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -809,7 +809,7 @@ test "timer wheel path for tcp_retransmit" {
     try testing.expectEqual(@as(session.PcbId, 7), events[0].tcp_retransmit);
 }
 
-test "timer wheel high pressure burst remains stable" {
+test "timer: timer wheel high pressure burst remains stable" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -828,7 +828,7 @@ test "timer wheel high pressure burst remains stable" {
     try testing.expectEqual(@as(?u64, null), timer.nextDeadline());
 }
 
-test "timer cancel reentry and rearm stays consistent" {
+test "timer: timer cancel reentry and rearm stays consistent" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);
@@ -847,7 +847,7 @@ test "timer cancel reentry and rearm stays consistent" {
     try testing.expectEqual(@as(u64, 0), timer.diagCancelUnderflowGuarded());
 }
 
-test "timer out-of-order scheduling still fires by deadline" {
+test "timer: timer out-of-order scheduling still fires by deadline" {
     const testing = std.testing;
 
     var timer = try Timer.init(testing.allocator);

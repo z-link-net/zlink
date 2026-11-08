@@ -26,6 +26,7 @@ const tcp_impl = @import("tcp/engine_tcp.zig");
 const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
 const helpers = @import("engine_helpers.zig");
 const traits_mod = @import("traits.zig");
+const swallowed = @import("../utils/swallowed.zig");
 
 pub const ConnHandle = handles.ConnHandle;
 pub const ListenerHandle = handles.ListenerHandle;
@@ -299,7 +300,9 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                         .dst_ip6 = sessionRemoteIpv6(self, session),
                         .tcp_flags = tcp_mod.TCP_FLAG_ACK,
                     }, session.connHandle());
-                    _ = self.timer.schedule(now_ns + helpers.persistIntervalNs(self.cfg), .{ .tcp_persist = pcb_id }) catch {};
+                    _ = self.timer.schedule(now_ns + helpers.persistIntervalNs(self.cfg), .{ .tcp_persist = pcb_id }) catch {
+                        swallowed.note(.timer_schedule);
+                    };
                 }
             }
         },
@@ -355,12 +358,16 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                             }
 
                             self.sessions.getTcpCtrl(session).keepalive_probe_count += 1;
-                            _ = self.timer.schedule(now_ns + @as(u64, sock_opt.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {};
+                            _ = self.timer.schedule(now_ns + @as(u64, sock_opt.keepalive_intvl_ms) * 1_000_000, .{ .tcp_keepalive = pcb_id }) catch {
+                                swallowed.note(.timer_schedule);
+                            };
                         }
                     } else {
                         self.sessions.getTcpCtrl(session).keepalive_probe_count = 0;
                         const next_deadline = session.last_rx_ns + @as(u64, sock_opt.keepalive_idle_ms) * 1_000_000;
-                        _ = self.timer.schedule(next_deadline, .{ .tcp_keepalive = pcb_id }) catch {};
+                        _ = self.timer.schedule(next_deadline, .{ .tcp_keepalive = pcb_id }) catch {
+                            swallowed.note(.timer_schedule);
+                        };
                     }
                 }
             }
@@ -415,7 +422,9 @@ fn finalizeAcceptedConn(self: anytype, accepted: anytype, pending: tcp_table.Tcp
                 },
                 .l4_proto = .tcp,
                 .readable_bytes = queue_bytes,
-            }) catch {};
+            }) catch {
+                swallowed.note(.event_push);
+            };
         }
     }
 }
@@ -963,6 +972,7 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
         }) catch {
             // The external frame and RTX mirror are already committed. The
             // event queue accounts the drop; retrying would duplicate data.
+            swallowed.note(.event_push);
         };
         conn_cc.onPacketSent(@intCast(chunk_size), self.last_now_ns);
         return frame_len;
@@ -1598,6 +1608,7 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
             // TX ring and RTX already own the frame. A notification overflow
             // cannot turn the committed send into an error: the caller would
             // otherwise free and retry the same buffer and TCP sequence.
+            swallowed.note(.event_push);
         };
         probeRecord(self, &self.stats.send_push_event_ns, probeNow(self) - t2);
     }
@@ -1780,7 +1791,9 @@ fn buildUdpTxTemplate(udp_ctrl: anytype, session: anytype, dst_ip: u32, dst_port
 /// 设置待发送帧（使用 pending_tx_data 作为负载）
 /// 使用 Engine 预分配的 pending_tx_data 区域作为负载存储，避免额外分配。
 pub fn setPendingTx(self: anytype, meta: TxFrameMeta, conn: ?ConnHandle) void {
-    queueTxFrame(self, meta, conn, self.tx.pending_tx_data[0..meta.payload_len]) catch {};
+    queueTxFrame(self, meta, conn, self.tx.pending_tx_data[0..meta.payload_len]) catch {
+        swallowed.note(.tx_queue);
+    };
 }
 
 /// 清理指定槽位的 partial RX 缓冲区
@@ -1847,7 +1860,7 @@ fn releasePacketList(self: anytype, head: *?*buffer_mod.PacketBuf) void {
     }
 }
 
-test "pushEvent preserves closed when queue is full of recv_ready" {
+test "engine_session_api: pushEvent preserves closed when queue is full of recv_ready" {
     const testing = std.testing;
     const engine_mod = @import("engine.zig");
     const config_mod = @import("config.zig");
@@ -1879,7 +1892,7 @@ test "pushEvent preserves closed when queue is full of recv_ready" {
     try testing.expectEqual(conn.slot, ev.conn.?.slot);
 }
 
-test "pushEvent ignores invalid cached recv_ready index" {
+test "engine_session_api: pushEvent ignores invalid cached recv_ready index" {
     const testing = std.testing;
     const engine_mod = @import("engine.zig");
     const config_mod = @import("config.zig");
@@ -1908,7 +1921,7 @@ test "pushEvent ignores invalid cached recv_ready index" {
     try testing.expectEqual(invalid_idx, engine.events.recv_ready_event_idx[conn.slot]);
 }
 
-test "pushEvent coalesces recv_ready readable_bytes for same conn" {
+test "engine_session_api: pushEvent coalesces recv_ready readable_bytes for same conn" {
     const testing = std.testing;
     const engine_mod = @import("engine.zig");
     const config_mod = @import("config.zig");

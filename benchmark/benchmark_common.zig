@@ -10,6 +10,7 @@
 /// 作为薄入口层调用本模块的函数。
 const std = @import("std");
 const zlink = @import("zlink");
+const swallowed = @import("../src/utils/swallowed.zig");
 
 pub const engine_mod = zlink.engine;
 pub const config_mod = zlink.config;
@@ -374,7 +375,9 @@ fn runUdpTxV4BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     const tx_start = getTimeNs();
     for (0..batch_iterations) |_| {
         for (0..batch_size) |_| {
-            _ = tx_engine.sendTo(handle, 0x01010101, 12345, payload) catch {};
+            _ = tx_engine.sendTo(handle, 0x01010101, 12345, payload) catch {
+                swallowed.note(.tx_send);
+            };
         }
         drainTx(tx_engine);
         drainEvents(tx_engine);
@@ -399,7 +402,9 @@ fn runUdpTxV6BenchmarkWithEngine(tx_engine: *engine_mod.Engine) !void {
     const tx_start = getTimeNs();
     for (0..batch_iterations) |_| {
         for (0..batch_size) |_| {
-            _ = tx_engine.sendTo6(handle, dst_ip6, 12345, payload) catch {};
+            _ = tx_engine.sendTo6(handle, dst_ip6, 12345, payload) catch {
+                swallowed.note(.tx_send);
+            };
         }
         drainTx(tx_engine);
         drainEvents(tx_engine);

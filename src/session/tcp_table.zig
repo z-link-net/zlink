@@ -761,7 +761,7 @@ pub fn getByPcb(pcb_index: []const u32, tcp_hot: []const TcpSessionEntry, pcb_id
     return null;
 }
 
-test "PendingAccept backlog 按 max_pending_accepts 定容" {
+test "tcp_table: PendingAccept backlog 按 max_pending_accepts 定容" {
     const testing = std.testing;
     const p = TablePendingAccept{ .remote_port = 1234 };
 

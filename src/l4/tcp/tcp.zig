@@ -366,7 +366,7 @@ pub fn verifyChecksumIpv4(buf: *mem.Buffer, src_ip: core.Ipv4Addr, dst_ip: core.
     return computed == 0xFFFF;
 }
 
-test "tcp parse and write" {
+test "tcp: tcp parse and write" {
     const testing = std.testing;
 
     var data: [128]u8 = undefined;
@@ -412,7 +412,7 @@ test "tcp parse and write" {
     try testing.expectEqual(TCP_FLAG_ACK, view.flags);
 }
 
-test "SACK option build and parse round-trip" {
+test "tcp: SACK option build and parse round-trip" {
     const testing = std.testing;
 
     const blocks = [_]SackBlock{

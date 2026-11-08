@@ -10,6 +10,7 @@
 /// - ZLSTACK_*: zlstack 协议栈配置选项
 const std = @import("std");
 const zlstack = @import("vendor_zlstack/lib.zig");
+const swallowed = @import("../src/utils/swallowed.zig");
 const c = @cImport({
     @cInclude("stdlib.h");
 });
@@ -80,7 +81,7 @@ fn feedHeaderMatcher(state: *u8, buf: []const u8) bool {
 }
 
 fn closeConn(conn: *Conn, stats: *Stats) void {
-    zlstack.abi.zig_api.close(conn.id) catch {};
+    zlstack.abi.zig_api.close(conn.id) catch { swallowed.note(.abi_close); };
     conn.state = .free;
     conn.id = 0;
     stats.close_ok += 1;
@@ -103,7 +104,7 @@ fn acceptBatch(
         };
 
         if (free_len.* == 0) {
-            zlstack.abi.zig_api.close(conn_id) catch {};
+            zlstack.abi.zig_api.close(conn_id) catch { swallowed.note(.abi_close); };
             stats.close_ok += 1;
             continue;
         }
@@ -406,7 +407,7 @@ pub fn main() !void {
             if (backoff_ms > 0) {
                 std.Thread.sleep(backoff_ms);
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch { swallowed.note(.thread_yield); };
             }
         } else {
             idle_loops = 0;

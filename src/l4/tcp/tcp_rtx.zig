@@ -250,7 +250,7 @@ pub fn maybeFastRetransmit(session: *table_mod.TcpSession, ack: u32, pool: *pool
     return null;
 }
 
-test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
+test "tcp_rtx: rtx dup ack triggers fast retransmit on 3rd duplicate" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -284,7 +284,7 @@ test "rtx dup ack triggers fast retransmit on 3rd duplicate" {
     pool.free(pkt);
 }
 
-test "rtx dup ack counter saturates without overflow panic" {
+test "tcp_rtx: rtx dup ack counter saturates without overflow panic" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -300,7 +300,7 @@ test "rtx dup ack counter saturates without overflow panic" {
     try testing.expectEqual(std.math.maxInt(u8), session.dup_ack_cnt);
 }
 
-test "rtx sack fast retransmit" {
+test "tcp_rtx: rtx sack fast retransmit" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -345,7 +345,7 @@ test "rtx sack fast retransmit" {
     pool.free(pkt3);
 }
 
-test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
+test "tcp_rtx: rtx ack uses encoded tcp payload len without clobbering offload flags" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -369,7 +369,7 @@ test "rtx ack uses encoded tcp payload len without clobbering offload flags" {
     pool.free(pkt);
 }
 
-test "rtx timeout marks retransmitted packet and increments counter" {
+test "tcp_rtx: rtx timeout marks retransmitted packet and increments counter" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -397,7 +397,7 @@ test "rtx timeout marks retransmitted packet and increments counter" {
     pool.free(pkt);
 }
 
-test "rtx tlp probe resends tail without halving rto or touching retrans_count" {
+test "tcp_rtx: rtx tlp probe resends tail without halving rto or touching retrans_count" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -444,7 +444,7 @@ test "rtx tlp probe resends tail without halving rto or touching retrans_count" 
     pool.free(p2);
 }
 
-test "rtx computePtoNs follows RFC8375 formula" {
+test "tcp_rtx: rtx computePtoNs follows RFC8375 formula" {
     const testing = std.testing;
     var session = table_mod.TcpSession{
         .srtt = 30 * std.time.ns_per_ms,

@@ -244,7 +244,7 @@ pub fn serializeTx(out: []u8, meta: TxFrameMeta, payload_data: ?[]const u8, cfg:
     return off;
 }
 
-test "serializeTx preserves overlapping lent TCP payload" {
+test "engine_tx: serializeTx preserves overlapping lent TCP payload" {
     const testing = std.testing;
     var chunk: [1024]u8 = [_]u8{0} ** 1024;
     var expected: [500]u8 = undefined;
@@ -271,7 +271,7 @@ test "serializeTx preserves overlapping lent TCP payload" {
     try testing.expectEqualSlices(u8, &expected, chunk[54 .. 54 + expected.len]);
 }
 
-test "serializeTx udp computes software checksum without TX_CSUM flag" {
+test "engine_tx: serializeTx udp computes software checksum without TX_CSUM flag" {
     const testing = std.testing;
 
     var out: [1500]u8 = undefined;
@@ -343,7 +343,7 @@ test "serializeTx udp computes software checksum without TX_CSUM flag" {
     try testing.expect(udp.hdr.checksum != 0);
 }
 
-test "serializeTx udp skips software checksum with TX_CSUM flag" {
+test "engine_tx: serializeTx udp skips software checksum with TX_CSUM flag" {
     const testing = std.testing;
 
     var out: [1500]u8 = undefined;
@@ -415,7 +415,7 @@ test "serializeTx udp skips software checksum with TX_CSUM flag" {
     try testing.expectEqual(@as(u16, 0), udp.hdr.checksum);
 }
 
-test "serializeTx returns ArpIncomplete when arp entry is missing" {
+test "engine_tx: serializeTx returns ArpIncomplete when arp entry is missing" {
     const testing = std.testing;
 
     var out: [1500]u8 = undefined;

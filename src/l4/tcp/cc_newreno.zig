@@ -204,7 +204,7 @@ pub const NewReno = struct {
     }
 };
 
-test "NewReno slow start and congestion avoidance" {
+test "cc_newreno: NewReno slow start and congestion avoidance" {
     const testing = std.testing;
     var cc = NewReno.init(1460);
     var iface = cc.interface();
@@ -225,7 +225,7 @@ test "NewReno slow start and congestion avoidance" {
     try testing.expectEqual(@as(u32, 12410), iface.cwnd(iface.ctx));
 }
 
-test "NewReno timeout loss resets to slow start" {
+test "cc_newreno: NewReno timeout loss resets to slow start" {
     const testing = std.testing;
     var cc = NewReno.init(1200);
     var iface = cc.interface();
@@ -237,7 +237,7 @@ test "NewReno timeout loss resets to slow start" {
     try testing.expectEqual(false, cc.in_recovery);
 }
 
-test "NewReno PRR proportional bound (pipe > ssthresh)" {
+test "cc_newreno: NewReno PRR proportional bound (pipe > ssthresh)" {
     const testing = std.testing;
     var cc = NewReno.init(1000);
     var iface = cc.interface();
@@ -257,7 +257,7 @@ test "NewReno PRR proportional bound (pipe > ssthresh)" {
     try testing.expectEqual(@as(u32, 7000), cc.cwnd);
 }
 
-test "NewReno PRR SSRB caps cwnd at ssthresh and never collapses below mss" {
+test "cc_newreno: NewReno PRR SSRB caps cwnd at ssthresh and never collapses below mss" {
     const testing = std.testing;
     var cc = NewReno.init(1000);
     var iface = cc.interface();
@@ -278,7 +278,7 @@ test "NewReno PRR SSRB caps cwnd at ssthresh and never collapses below mss" {
     try testing.expect(cc.cwnd >= cc.mss);
 }
 
-test "NewReno initWithCwnd honors configured initial cwnd" {
+test "cc_newreno: NewReno initWithCwnd honors configured initial cwnd" {
     const testing = std.testing;
 
     var cc = NewReno.initWithCwnd(1460, 3);

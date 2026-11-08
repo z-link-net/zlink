@@ -501,7 +501,7 @@ pub const Bbr2 = struct {
 
 const testing = std.testing;
 
-test "bbr2 init produces bbr2 interface and bounded cwnd" {
+test "bbr2: bbr2 init produces bbr2 interface and bounded cwnd" {
     var b = Bbr2.init(1460, 0);
     const cc = b.interface();
     try testing.expectEqual(traits.AlgorithmId.bbr2, cc.algo);
@@ -509,7 +509,7 @@ test "bbr2 init produces bbr2 interface and bounded cwnd" {
     try testing.expectEqual(@as(u32, 1460 * 10), cc.cwnd(cc.ctx));
 }
 
-test "bbr2 startup estimates bw then loss triggers recover without collapse" {
+test "bbr2: bbr2 startup estimates bw then loss triggers recover without collapse" {
     var b = Bbr2.init(1000, 0);
     // 冷启动无 RTT 样本：先用较大 RTT/bytes 建立 min_rtt 与 btlbw。
     var t: u64 = std.time.ns_per_ms;
@@ -546,7 +546,7 @@ test "bbr2 startup estimates bw then loss triggers recover without collapse" {
     try testing.expect(b.cwnd_val >= b.mss * Bbr2Constants.MIN_CWND_SEGMENTS);
 }
 
-test "bbr2 probe_bw cycles phase across rounds" {
+test "bbr2: bbr2 probe_bw cycles phase across rounds" {
     var b = Bbr2.init(1000, 0);
     b.mode = .probe_bw;
     b.enterProbeBw();
@@ -563,7 +563,7 @@ test "bbr2 probe_bw cycles phase across rounds" {
     try testing.expect(b.probe_bw_phase != p0);
 }
 
-test "bbr2 ecn during probe-up enters recover" {
+test "bbr2: bbr2 ecn during probe-up enters recover" {
     var b = Bbr2.init(1000, 0);
     b.mode = .probe_bw;
     b.enterProbeBw(); // probe_bw_phase = 0 (UP)
@@ -573,7 +573,7 @@ test "bbr2 ecn during probe-up enters recover" {
     try testing.expectEqual(Bbr2Mode.recover, b.mode);
 }
 
-test "bbr2 initWithCwnd honors configured initial cwnd" {
+test "bbr2: bbr2 initWithCwnd honors configured initial cwnd" {
     var b = Bbr2.initWithCwnd(1200, 4, 0);
     const cc = b.interface();
     try testing.expectEqual(@as(u32, 1200 * 4), cc.cwnd(cc.ctx));

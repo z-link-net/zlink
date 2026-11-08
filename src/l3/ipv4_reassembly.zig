@@ -396,7 +396,7 @@ fn makeIpv4Fragment(
     return pkt;
 }
 
-test "ipv4 reassembly handles out-of-order fragments" {
+test "ipv4_reassembly: ipv4 reassembly handles out-of-order fragments" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -417,7 +417,7 @@ test "ipv4 reassembly handles out-of-order fragments" {
     try testing.expectEqualStrings("ABCDEFGHIJKL", mem.slice(full)[view.payload_offset .. view.payload_offset + view.payload_len]);
 }
 
-test "ipv4 reassembly drops overlap and allows clean retry" {
+test "ipv4_reassembly: ipv4 reassembly drops overlap and allows clean retry" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();

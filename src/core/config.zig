@@ -360,7 +360,7 @@ pub fn calculateMemorySize(cfg: *const Config) u64 {
         rx_queue_mem + rx_ring_ptr_mem + rx_ring_storage_mem + rx_ring_mem + tx_ring_mem + 1048576;
 }
 
-test "config validation" {
+test "config: config validation" {
     const testing = @import("std").testing;
 
     var cfg = defaultConfig();
@@ -451,7 +451,7 @@ test "config validation" {
     try testing.expectError(types.Error.NotSupported, validate(&cfg));
 }
 
-test "config validation flexible ranges" {
+test "config: config validation flexible ranges" {
     // 测试灵活配置范围 - 允许不同缓冲区大小
     var cfg = defaultConfig();
     cfg.tables.max_tcp_conn = 1000; // 不再限制为 MAX_SESSIONS
@@ -466,7 +466,7 @@ test "config validation flexible ranges" {
     try validate(&cfg);
 }
 
-test "memory calculation" {
+test "config: memory calculation" {
     const testing = @import("std").testing;
 
     var cfg = defaultConfig();
@@ -487,7 +487,7 @@ test "memory calculation" {
     try testing.expect(calculateMemorySize(&cfg_more_tx) > mem_size);
 }
 
-test "calculateMemorySize counts accept backlog and real session structs" {
+test "config: calculateMemorySize counts accept backlog and real session structs" {
     const testing = @import("std").testing;
 
     const base = defaultConfig();

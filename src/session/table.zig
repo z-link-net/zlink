@@ -1205,7 +1205,7 @@ pub const SessionTable = struct {
     }
 };
 
-test "session table indexes tcp pcb ids for timer lookup" {
+test "table: session table indexes tcp pcb ids for timer lookup" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1219,7 +1219,7 @@ test "session table indexes tcp pcb ids for timer lookup" {
     try testing.expectEqual(session, table.getByPcb(pcb_id).?);
 }
 
-test "session table removes tcp pcb index on close" {
+test "table: session table removes tcp pcb index on close" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1234,7 +1234,7 @@ test "session table removes tcp pcb index on close" {
     try testing.expect(table.getByPcb(pcb_id) == null);
 }
 
-test "session table unified IPv6 listener lookup" {
+test "table: session table unified IPv6 listener lookup" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1249,7 +1249,7 @@ test "session table unified IPv6 listener lookup" {
     try testing.expectEqual(@as(u64, 0), table.getListenerLookupMisses());
 }
 
-test "session table unified IPv6 exact tuple lookup" {
+test "table: session table unified IPv6 exact tuple lookup" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1264,7 +1264,7 @@ test "session table unified IPv6 exact tuple lookup" {
     try testing.expectEqual(@as(u64, 0), table.getLookupMisses());
 }
 
-test "session table unified IPv6 lookup miss counters" {
+test "table: session table unified IPv6 lookup miss counters" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1279,7 +1279,7 @@ test "session table unified IPv6 lookup miss counters" {
     try testing.expectEqual(@as(u64, 1), table.getListenerLookupMisses());
 }
 
-test "session table packet lookup does not fall back to IPv6 listener" {
+test "table: session table packet lookup does not fall back to IPv6 listener" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1292,7 +1292,7 @@ test "session table packet lookup does not fall back to IPv6 listener" {
     try testing.expect(table.findTcpConnForPacketUnified(0, 8080, 0, 443, .ipv6, null, remote_ip6) == null);
 }
 
-test "session table dual-stack listeners do not cross-match families" {
+test "table: session table dual-stack listeners do not cross-match families" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1306,7 +1306,7 @@ test "session table dual-stack listeners do not cross-match families" {
     try testing.expectEqual(table.getByListenerHandle(listener6).?, table.findTcpListenerUnified(8080, .ipv6).?);
 }
 
-test "session table v6 wildcard bind and lookup via local port family" {
+test "table: session table v6 wildcard bind and lookup via local port family" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();
@@ -1319,7 +1319,7 @@ test "session table v6 wildcard bind and lookup via local port family" {
     try testing.expectEqual(@as(u64, 1), table.getListenerLookupHits());
 }
 
-test "session table v6 local udp wildcard bind and lookup" {
+test "table: session table v6 local udp wildcard bind and lookup" {
     const testing = std.testing;
 
     const cfg = config_mod.defaultConfig();

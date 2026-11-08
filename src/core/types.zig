@@ -151,7 +151,7 @@ pub fn ipv6FromString(s: []const u8) ?Ipv6Addr {
     return addr;
 }
 
-test "ipv4FromString basic" {
+test "types: ipv4FromString basic" {
     const testing = @import("std").testing;
 
     const addr = ipv4FromString("192.168.1.1");
@@ -178,7 +178,7 @@ test "ipv4FromString basic" {
     try testing.expectEqual(@as(u32, 0xFFFFFFFF), addr255.?);
 }
 
-test "ipv6FromString edge cases" {
+test "types: ipv6FromString edge cases" {
     const testing = @import("std").testing;
 
     // 空字符串

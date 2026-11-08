@@ -377,7 +377,7 @@ pub fn ingestBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, now_ns:
     }
 }
 
-test "batch suffix cleanup releases only unprocessed unique packets" {
+test "engine_rx: batch suffix cleanup releases only unprocessed unique packets" {
     const testing = std.testing;
     const Engine = @import("../engine.zig").Engine;
     const config_mod = @import("../config.zig");
@@ -398,7 +398,7 @@ test "batch suffix cleanup releases only unprocessed unique packets" {
     try testing.expectEqual(before - 3, engine.pool.slabDiag256().live);
 }
 
-test "batch suffix cleanup clamps processed count and conserves every unique packet" {
+test "engine_rx: batch suffix cleanup clamps processed count and conserves every unique packet" {
     const Engine = @import("../engine.zig").Engine;
     const config_mod = @import("../config.zig");
     var engine = try Engine.init(std.testing.allocator, config_mod.defaultConfig());

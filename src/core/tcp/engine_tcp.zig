@@ -37,6 +37,7 @@ const deliver_mod = @import("../../session/deliver.zig");
 const traits = @import("../traits.zig");
 const tcp_types_mod = @import("tcp_types.zig");
 const syn_cookie_handler = @import("tcp_syn_cookie_handler.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
@@ -224,7 +225,9 @@ pub fn processTcpAck(
     }
 
     if (accepted_wnd == 0 and prev_snd_wnd > 0) {
-        _ = timer.schedule(now_ns + persist_interval_ns, .{ .tcp_persist = pcb_id }) catch {};
+        _ = timer.schedule(now_ns + persist_interval_ns, .{ .tcp_persist = pcb_id }) catch {
+            swallowed.note(.timer_schedule);
+        };
     }
 
     const rtt_ns = tcp_rtx.ackRtx(tcp_ctrl, tcp.ack_num, pool, now_ns);
@@ -1656,7 +1659,9 @@ fn processMatchedSession(
         // 防止应用层由于未 accept 或异常未调用 close 导致连接和 PacketBuf 在 CLOSE_WAIT 永久泄漏。
         if (session.tcp_state == .close_wait) {
             const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
-            _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {};
+            _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {
+                swallowed.note(.timer_schedule);
+            };
         }
     }
 
@@ -2508,7 +2513,7 @@ pub fn handleTcpRx(
     }
 }
 
-test "RFC5961 §4 window heuristic honors legit flow-control shrink but rejects blind shrink" {
+test "engine_tcp: RFC5961 §4 window heuristic honors legit flow-control shrink but rejects blind shrink" {
     const testing = std.testing;
     // seq==una 的纯窗口更新：即使缩到 0 也应接受（正常流控关闭窗口）
     try testing.expect(rfc5961MayUpdateWindow(1000, 1000, 1000, 5000, 0));
@@ -2521,7 +2526,7 @@ test "RFC5961 §4 window heuristic honors legit flow-control shrink but rejects 
     try testing.expect(rfc5961MayUpdateWindow(una, una, una, 4000, 0));
 }
 
-test "RFC5961 challenge ACK token bucket rate-limits within a one-second window" {
+test "engine_tcp: RFC5961 challenge ACK token bucket rate-limits within a one-second window" {
     const testing = std.testing;
     var ctrl: session_table_mod.TcpSession = .{};
     // 同一秒内前 100 个令牌可消耗

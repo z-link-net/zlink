@@ -131,7 +131,7 @@ pub const SharedFlowLookupFn = engine.SharedFlowLookupFn;
 /// 跨 shard 会话查找回调
 pub const SharedSessionLookupFn = engine.SharedSessionLookupFn;
 
-test "critical close event is preserved when queue is full" {
+test "lib: critical close event is preserved when queue is full" {
     const testing = @import("std").testing;
     const session_api = @import("core/engine_session_api.zig");
 

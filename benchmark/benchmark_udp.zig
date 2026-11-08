@@ -11,6 +11,6 @@ pub fn main() !void {
 }
 
 // UDP 压力测试（供 zig test 使用）
-test "udp_stress_test" {
+test "benchmark_udp: udp_stress_test" {
     try common.runUdpBenchmarkForTests(std.testing.allocator);
 }

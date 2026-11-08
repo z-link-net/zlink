@@ -666,7 +666,7 @@ pub fn writeReply(buf: *mem.Buffer, iface: iface_mod.Iface, target_mac: core.Mac
     std.mem.writeInt(u32, hdr_space[24..28], target_ip, .big);
 }
 
-test "arp header parse" {
+test "arp: arp header parse" {
     const testing = std.testing;
 
     var data: [64]u8 = undefined;
@@ -702,7 +702,7 @@ test "arp header parse" {
     try testing.expectEqual(ARP_OP_REQUEST, hdr.oper);
 }
 
-test "arp cache operations" {
+test "arp: arp cache operations" {
     const testing = std.testing;
 
     var cache = try ArpCache.init(testing.allocator, 1024);
@@ -721,7 +721,7 @@ test "arp cache operations" {
     try testing.expect(result2 == null);
 }
 
-test "arp cache honors configured aging timeout" {
+test "arp: arp cache honors configured aging timeout" {
     const testing = std.testing;
 
     var cache = try ArpCache.init(testing.allocator, 16);

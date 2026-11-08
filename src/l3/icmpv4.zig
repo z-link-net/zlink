@@ -159,7 +159,7 @@ pub fn writeEcho(buf: *mem.Buffer, msg: EchoMsg, payload: []const u8) core.Error
     std.mem.writeInt(u16, out[2..4], ~checksum(out[0..len]), .big);
 }
 
-test "icmpv4 dest unreachable build and parse" {
+test "icmpv4: icmpv4 dest unreachable build and parse" {
     const testing = std.testing;
 
     var data: [1024]u8 = undefined;
@@ -207,7 +207,7 @@ test "icmpv4 dest unreachable build and parse" {
     try testing.expectEqualSlices(u8, invoking[0..], mem.sliceConst(&buf)[8..]);
 }
 
-test "icmpv4 dest unreachable caps invoking copy" {
+test "icmpv4: icmpv4 dest unreachable caps invoking copy" {
     const testing = std.testing;
 
     var data: [2048]u8 = undefined;

@@ -10,6 +10,7 @@ const core = @import("../core/types.zig");
 const types = @import("types.zig");
 
 const buffer_mod = @import("../mem/buffer.zig");
+const swallowed = @import("../utils/swallowed.zig");
 
 pub const RxEntry = struct {
     pkt: *buffer_mod.PacketBuf,
@@ -70,7 +71,9 @@ pub const RxQueue = struct {
             } else if (spins < 512) {
                 std.atomic.spinLoopHint();
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
                 spins = 0;
             }
         }
@@ -276,7 +279,7 @@ pub fn deinitAllQueues(queues: []ConnRxQueue) void {
     }
 }
 
-test "rx queue operations" {
+test "deliver: rx queue operations" {
     const testing = std.testing;
 
     var queue = try RxQueue.initWithAllocator(testing.allocator, 8);
@@ -318,7 +321,7 @@ test "rx queue operations" {
     try testing.expect(queue.isEmpty());
 }
 
-test "rx queue rejects push when full" {
+test "deliver: rx queue rejects push when full" {
     const testing = std.testing;
     const capacity: u16 = 8;
 
@@ -383,7 +386,7 @@ test "rx queue rejects push when full" {
     try testing.expectEqual(capacity, queue.len());
 }
 
-test "rx queue uses configured capacity" {
+test "deliver: rx queue uses configured capacity" {
     const testing = std.testing;
 
     var queue = try RxQueue.initWithAllocator(testing.allocator, 4);
@@ -392,7 +395,7 @@ test "rx queue uses configured capacity" {
     try testing.expectEqual(@as(u16, 4), queue.capacity);
 }
 
-test "rx queue clear frees entries and resets state" {
+test "deliver: rx queue clear frees entries and resets state" {
     const testing = std.testing;
 
     const FakePool = struct {

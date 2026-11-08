@@ -308,7 +308,7 @@ pub fn prefetchBatch(batch: *const Batch) void {
     }
 }
 
-test "batch processing" {
+test "batch: batch processing" {
     const testing = std.testing;
 
     var batch = Batch.init();
@@ -345,7 +345,7 @@ test "batch processing" {
     try testing.expect(desc.?.err != null);
 }
 
-test "batch context" {
+test "batch: batch context" {
     const testing = std.testing;
 
     var ctx = BatchCtx.init();
@@ -377,7 +377,7 @@ test "batch context" {
     try testing.expectEqual(@as(u64, 2), ctx.stats.total_batches);
 }
 
-test "slice view zero copy" {
+test "batch: slice view zero copy" {
     const testing = std.testing;
 
     var data: [64]u8 = undefined;
@@ -410,7 +410,7 @@ test "slice view zero copy" {
 }
 
 // ZL-15：段宽必须是显式符号，文档与栈上分阶段数组都引用它
-test "BATCH_SEGMENT_LIMIT is the vectorized batch width" {
+test "batch: BATCH_SEGMENT_LIMIT is the vectorized batch width" {
     const testing = @import("std").testing;
     try testing.expectEqual(@as(usize, 64), BATCH_SEGMENT_LIMIT);
     // 批深与段宽是两个概念：-Dbatch_size 只改 BATCH_SIZE

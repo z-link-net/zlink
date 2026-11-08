@@ -349,7 +349,7 @@ pub fn buildHeaderWithDscpEcn(
     return hdr;
 }
 
-test "ipv4 address classification" {
+test "ipv4: ipv4 address classification" {
     const testing = std.testing;
 
     try testing.expect(isUnspecified(0));
@@ -366,7 +366,7 @@ test "ipv4 address classification" {
     try testing.expect(!isLimitedBroadcast(0xC0A801FF));
 }
 
-test "ipv4 header length" {
+test "ipv4: ipv4 header length" {
     const testing = std.testing;
 
     var hdr = Ipv4Hdr{
@@ -388,7 +388,7 @@ test "ipv4 header length" {
     try testing.expectEqual(@as(u16, 24), headerLen(&hdr));
 }
 
-test "ipv4 checksum" {
+test "ipv4: ipv4 checksum" {
     const testing = std.testing;
 
     var hdr = Ipv4Hdr{

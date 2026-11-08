@@ -1133,7 +1133,7 @@ pub fn handleMsg(cache: *NeighborCache, buf: *mem.Buffer, src_ip: core.Ipv6Addr,
     }
 }
 
-test "icmpv6 neighbor cache" {
+test "icmpv6: icmpv6 neighbor cache" {
     const testing = std.testing;
 
     var cache = try NeighborCache.init(testing.allocator, 256);
@@ -1154,7 +1154,7 @@ test "icmpv6 neighbor cache" {
     try testing.expect(not_found == null);
 }
 
-test "icmpv6 neighbor cache honors configured reachable time" {
+test "icmpv6: icmpv6 neighbor cache honors configured reachable time" {
     const testing = std.testing;
 
     var cache = try NeighborCache.init(testing.allocator, 16);
@@ -1177,7 +1177,7 @@ test "icmpv6 neighbor cache honors configured reachable time" {
     try testing.expectEqual(NeighborCache.DEFAULT_REACHABLE_TIME_NS, cache.reachable_time_ns);
 }
 
-test "icmpv6 echo request" {
+test "icmpv6: icmpv6 echo request" {
     const testing = std.testing;
 
     var data: [128]u8 = undefined;
@@ -1209,7 +1209,7 @@ test "icmpv6 echo request" {
     try testing.expectEqual(@as(u16, 0xFFFF), checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)));
 }
 
-test "icmpv6 router solicit build and parse" {
+test "icmpv6: icmpv6 router solicit build and parse" {
     const testing = std.testing;
 
     var data: [128]u8 = undefined;
@@ -1245,7 +1245,7 @@ test "icmpv6 router solicit build and parse" {
     try testing.expectEqualSlices(u8, &src_mac, buf_data[10..16]);
 }
 
-test "icmpv6 router advert build and parse" {
+test "icmpv6: icmpv6 router advert build and parse" {
     const testing = std.testing;
 
     var data: [256]u8 = undefined;
@@ -1280,7 +1280,7 @@ test "icmpv6 router advert build and parse" {
     try testing.expectEqual(@as(u32, 1000), ra.retrans_timer);
 }
 
-test "icmpv6 handleMsg processes router advert" {
+test "icmpv6: icmpv6 handleMsg processes router advert" {
     const testing = std.testing;
 
     var cache = try NeighborCache.init(testing.allocator, 256);
@@ -1315,7 +1315,7 @@ test "icmpv6 handleMsg processes router advert" {
     try testing.expectEqualSlices(u8, &src_mac, &found.?);
 }
 
-test "icmpv6 destination unreachable and time exceeded build and parse" {
+test "icmpv6: icmpv6 destination unreachable and time exceeded build and parse" {
     const testing = std.testing;
 
     var data: [256]u8 = undefined;
@@ -1358,7 +1358,7 @@ test "icmpv6 destination unreachable and time exceeded build and parse" {
     try testing.expectEqual(ICMPV6_CODE_HOP_LIMIT_EXCEEDED, time_exc.hdr.code);
 }
 
-test "icmpv6 neighbor advert and solicit with ipv6 checksum" {
+test "icmpv6: icmpv6 neighbor advert and solicit with ipv6 checksum" {
     const testing = std.testing;
 
     var data: [256]u8 = undefined;
@@ -1401,7 +1401,7 @@ test "icmpv6 neighbor advert and solicit with ipv6 checksum" {
     try testing.expectEqualSlices(u8, &target, &ns.target_addr);
 }
 
-test "icmpv6 default router discovery and lifetime expiration" {
+test "icmpv6: icmpv6 default router discovery and lifetime expiration" {
     const testing = std.testing;
 
     var cache = try NeighborCache.init(testing.allocator, 16);

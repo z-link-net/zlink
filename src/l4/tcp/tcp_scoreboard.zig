@@ -365,7 +365,7 @@ pub const Scoreboard = struct {
     }
 };
 
-test "Scoreboard flightSize = outstanding - sacked - lost (saturating)" {
+test "tcp_scoreboard: Scoreboard flightSize = outstanding - sacked - lost (saturating)" {
     const testing = std.testing;
     var sb = Scoreboard.init();
     sb.count = 3;

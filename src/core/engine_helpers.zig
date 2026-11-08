@@ -130,7 +130,7 @@ pub fn defaultCtrlWindow(cfg: Config) u16 {
     return cfg.tcp.default_ctrl_window;
 }
 
-test "localMss subtracts ip and tcp header overhead" {
+test "engine_helpers: localMss subtracts ip and tcp header overhead" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
 
@@ -146,7 +146,7 @@ test "localMss subtracts ip and tcp header overhead" {
     try testing.expectEqual(@as(u16, 8940), localMss(cfg, true));
 }
 
-test "localMss is bounded by inline payload cap" {
+test "engine_helpers: localMss is bounded by inline payload cap" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.iface.mtu = 9000;
@@ -155,7 +155,7 @@ test "localMss is bounded by inline payload cap" {
     try testing.expectEqual(@as(u16, 1500), localMss(cfg, false));
 }
 
-test "synOptionLayout tracks wscale and sack configuration" {
+test "engine_helpers: synOptionLayout tracks wscale and sack configuration" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.iface.mtu = 1500;
@@ -184,7 +184,7 @@ test "synOptionLayout tracks wscale and sack configuration" {
     try testing.expectEqual(@as(?u8, null), mss_only.wscale);
 }
 
-test "writeSynOptions emits mss then nop-wscale then sack" {
+test "engine_helpers: writeSynOptions emits mss then nop-wscale then sack" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.iface.mtu = 1500;

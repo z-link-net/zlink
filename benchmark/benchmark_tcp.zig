@@ -11,6 +11,6 @@ pub fn main() !void {
 }
 
 // TCP 吞吐量测试（供 zig test 使用）
-test "tcp_throughput_test" {
+test "benchmark_tcp: tcp_throughput_test" {
     try common.runTcpTxBenchmarkForTests(std.testing.allocator);
 }

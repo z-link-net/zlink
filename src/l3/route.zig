@@ -354,7 +354,7 @@ pub const RouteTable = struct {
     }
 };
 
-test "route table lpm" {
+test "route: route table lpm" {
     const testing = std.testing;
     var rt = try RouteTable.init(testing.allocator);
     defer rt.deinit();

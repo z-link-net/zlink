@@ -6,6 +6,7 @@
 /// 3. 消除 alloc_anon_folio / clear_page_erms / munmap 对 perf 样本的干扰
 const std = @import("std");
 const zlink = @import("zlink");
+const swallowed = @import("../src/utils/swallowed.zig");
 const engine_mod = zlink.engine;
 const config_mod = zlink.config;
 const buffer_mod = zlink.buffer;
@@ -59,7 +60,7 @@ const BENCH_ITERS = 500_000;
 const BATCH = 64;
 
 // 预热基准：TCP 发送吞吐量（先 10K 预热消除 page fault，再 500K 计时）
-test "warm_tcp_tx" {
+test "benchmark_warm: warm_tcp_tx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm TCP TX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
 
@@ -136,7 +137,7 @@ test "warm_tcp_tx" {
 }
 
 // 预热基准：TCP 发送吞吐量 (1KB 真实业务/HTTP 报文)
-test "warm_tcp_tx_1kb" {
+test "benchmark_warm: warm_tcp_tx_1kb" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm TCP TX 1KB Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
 
@@ -213,7 +214,7 @@ test "warm_tcp_tx_1kb" {
 }
 
 // 预热基准：UDP 接收吞吐量（先 10K 预热，再 500K 计时）
-test "warm_udp_rx" {
+test "benchmark_warm: warm_udp_rx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm UDP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
 
@@ -263,7 +264,7 @@ test "warm_udp_rx" {
     std.debug.print("UDP RX [Warm, Batch={d}]: {d:2.2} Mpps [qdrop={d} ring_fail={d} ev_drop={d} reasm_drop={d}]\n", .{ BATCH, mpps, stats.rx_queue_dropped, stats.rx_ring_alloc_failures, stats.event_queue_dropped, stats.reassembly_dropped });
 }
 
-test "warm_udp_tx" {
+test "benchmark_warm: warm_udp_tx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm UDP TX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
 
@@ -281,7 +282,9 @@ test "warm_udp_tx" {
     // 预热
     var wi: usize = 0;
     while (wi < WARMUP_ITERS) : (wi += 1) {
-        _ = engine.sendTo(handle, remote_ip, 12345, payload) catch {};
+        _ = engine.sendTo(handle, remote_ip, 12345, payload) catch {
+            swallowed.note(.tx_send);
+        };
         if (wi % BATCH == BATCH - 1) {
             drainTx(&engine);
             drainEvents(&engine);
@@ -294,7 +297,9 @@ test "warm_udp_tx" {
     const start = getTimeNs();
     for (0..batch_iters) |_| {
         for (0..BATCH) |_| {
-            _ = engine.sendTo(handle, remote_ip, 12345, payload) catch {};
+            _ = engine.sendTo(handle, remote_ip, 12345, payload) catch {
+                swallowed.note(.tx_send);
+            };
         }
         drainTx(&engine);
         drainEvents(&engine);
@@ -329,7 +334,7 @@ fn buildTcpFrame(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, seq: u3
 }
 
 // 预热基准：TCP 接收吞吐量（先 10K 预热，再 500K 计时）
-test "warm_tcp_rx" {
+test "benchmark_warm: warm_tcp_rx" {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n--- ZLink Warm TCP RX Benchmark ({d} iterations after {d} warmup) ---\n", .{ BENCH_ITERS, WARMUP_ITERS });
 

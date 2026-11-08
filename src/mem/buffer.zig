@@ -249,7 +249,7 @@ pub fn tailroom(buf: *const Buffer) u16 {
     return buf.buf_len - buf.data_off - buf.data_len;
 }
 
-test "buffer prepend and trim" {
+test "buffer: buffer prepend and trim" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
@@ -265,7 +265,7 @@ test "buffer prepend and trim" {
     try testing.expectEqual(@as(u16, 10), buf.data_len);
 }
 
-test "buffer append and pull" {
+test "buffer: buffer append and pull" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
@@ -281,7 +281,7 @@ test "buffer append and pull" {
     try testing.expectEqualSlices(u8, "llo", slice(&buf));
 }
 
-test "buffer copy and slice" {
+test "buffer: buffer copy and slice" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;
@@ -294,7 +294,7 @@ test "buffer copy and slice" {
     try testing.expectEqualSlices(u8, "test data", slice(&buf));
 }
 
-test "buffer ol_flags keeps offload and tcp payload metadata separated" {
+test "buffer: buffer ol_flags keeps offload and tcp payload metadata separated" {
     const testing = @import("std").testing;
 
     var data: [64]u8 = undefined;

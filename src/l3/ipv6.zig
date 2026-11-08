@@ -399,7 +399,7 @@ pub fn addrType(addr: core.Ipv6Addr) []const u8 {
     return "global";
 }
 
-test "ipv6 header version" {
+test "ipv6: ipv6 header version" {
     const testing = std.testing;
 
     // buildHeader returns native byte order
@@ -410,7 +410,7 @@ test "ipv6 header version" {
     try testing.expectEqual(@as(u32, 0), flowLabel(&hdr));
 }
 
-test "ipv6 address types" {
+test "ipv6: ipv6 address types" {
     const testing = std.testing;
 
     const unspecified = [_]u8{0} ** 16;
@@ -432,7 +432,7 @@ test "ipv6 address types" {
     try testing.expect(isMulticast(multicast));
 }
 
-test "ipv6 parse and write" {
+test "ipv6: ipv6 parse and write" {
     const testing = std.testing;
 
     var data: [128]u8 = undefined;
@@ -469,7 +469,7 @@ test "ipv6 parse and write" {
     try testing.expectEqual(@as(u16, @intCast(test_payload.len)), view.payload_len);
 }
 
-test "ipv6 build -> write -> parse roundtrip" {
+test "ipv6: ipv6 build -> write -> parse roundtrip" {
     const testing = std.testing;
 
     // 构造测试地址
@@ -536,7 +536,7 @@ test "ipv6 build -> write -> parse roundtrip" {
     try testing.expectEqual(payload_len, parsed.payload_len);
 }
 
-test "ipv6 parse checks minimal limits and structural faults" {
+test "ipv6: ipv6 parse checks minimal limits and structural faults" {
     const testing = std.testing;
 
     var storage: [1500]u8 = undefined;
@@ -584,7 +584,7 @@ test "ipv6 parse checks minimal limits and structural faults" {
     try testing.expectEqual(@as(u16, 0), parsed_zero.payload_len);
 }
 
-test "ipv6 parseExtHeaders skips hop-by-hop then finds TCP" {
+test "ipv6: ipv6 parseExtHeaders skips hop-by-hop then finds TCP" {
     const testing = std.testing;
 
     var pkt: [128]u8 = undefined;
@@ -598,7 +598,7 @@ test "ipv6 parseExtHeaders skips hop-by-hop then finds TCP" {
     try testing.expectEqual(@as(u16, 48), result.payload_offset);
 }
 
-test "ipv6 parseExtHeaders traverses routing then destination options" {
+test "ipv6: ipv6 parseExtHeaders traverses routing then destination options" {
     const testing = std.testing;
 
     var pkt: [256]u8 = undefined;
@@ -618,7 +618,7 @@ test "ipv6 parseExtHeaders traverses routing then destination options" {
     try testing.expectEqual(off, result.payload_offset);
 }
 
-test "ipv6 parseExtHeaders handles fragment header" {
+test "ipv6: ipv6 parseExtHeaders handles fragment header" {
     const testing = std.testing;
 
     var pkt: [128]u8 = undefined;
@@ -640,7 +640,7 @@ test "ipv6 parseExtHeaders handles fragment header" {
     try testing.expectEqual(@as(?u16, base), result.frag_pos);
 }
 
-test "ipv6 parseExtHeaders rejects too many hops" {
+test "ipv6: ipv6 parseExtHeaders rejects too many hops" {
     const testing = std.testing;
 
     var pkt: [512]u8 = undefined;
@@ -658,7 +658,7 @@ test "ipv6 parseExtHeaders rejects too many hops" {
     try testing.expectError(core.Error.Invalid, parseExtHeaders(&pkt, 40, IPV6_NEXT_DSTOPTS));
 }
 
-test "ipv6 parseExtHeaders stops at ESP" {
+test "ipv6: ipv6 parseExtHeaders stops at ESP" {
     const testing = std.testing;
 
     var pkt: [128]u8 = undefined;
@@ -669,7 +669,7 @@ test "ipv6 parseExtHeaders stops at ESP" {
     try testing.expectEqual(@as(u16, 40), result.payload_offset);
 }
 
-test "ipv6 parseExtHeaders no extension headers" {
+test "ipv6: ipv6 parseExtHeaders no extension headers" {
     const testing = std.testing;
 
     var pkt: [128]u8 = undefined;
@@ -702,7 +702,7 @@ fn testIpv6Buffer(raw: []u8, payload_len: u16, first_next: u8) mem.Buffer {
     return buf;
 }
 
-test "ipv6 parseWithExtensions skips hop-by-hop to udp" {
+test "ipv6: ipv6 parseWithExtensions skips hop-by-hop to udp" {
     const testing = std.testing;
 
     var raw: [40 + 8 + 8]u8 = undefined;
@@ -717,7 +717,7 @@ test "ipv6 parseWithExtensions skips hop-by-hop to udp" {
     try testing.expectEqual(@as(?Ipv6FragHdr, null), ip6.frag);
 }
 
-test "ipv6 parseWithExtensions skips dest-opts then auth header" {
+test "ipv6: ipv6 parseWithExtensions skips dest-opts then auth header" {
     const testing = std.testing;
 
     const auth_len: u16 = 12; // (hdr_ext_len=1 + 2) * 4
@@ -734,7 +734,7 @@ test "ipv6 parseWithExtensions skips dest-opts then auth header" {
     try testing.expectEqual(@as(u16, 20), ip6.payload_len);
 }
 
-test "ipv6 parseWithExtensions rejects extension header beyond buffer" {
+test "ipv6: ipv6 parseWithExtensions rejects extension header beyond buffer" {
     const testing = std.testing;
 
     var raw: [40 + 8 + 8]u8 = undefined;
@@ -745,7 +745,7 @@ test "ipv6 parseWithExtensions rejects extension header beyond buffer" {
     try testing.expectError(core.Error.Invalid, parseWithExtensions(&buf));
 }
 
-test "ipv6 parseWithExtensions rejects extension chain longer than payload_len" {
+test "ipv6: ipv6 parseWithExtensions rejects extension chain longer than payload_len" {
     const testing = std.testing;
 
     var raw: [40 + 8 + 8]u8 = undefined;
@@ -758,7 +758,7 @@ test "ipv6 parseWithExtensions rejects extension chain longer than payload_len" 
     try testing.expectError(core.Error.Invalid, parseWithExtensions(&buf));
 }
 
-test "ipv6 parseWithExtensions exposes fragment header and excludes it from payload" {
+test "ipv6: ipv6 parseWithExtensions exposes fragment header and excludes it from payload" {
     const testing = std.testing;
 
     var raw: [40 + 8 + 16]u8 = undefined;

@@ -60,49 +60,49 @@ pub const FlowCtrlState = struct {
 /// 默认流控状态（全局缩放因子为 1.0，即无额外限制）
 pub const default_state: FlowCtrlState = .{ .global_scale = 1.0 };
 
-test "scaleCtrl returns remaining capacity when scale is 1.0" {
+test "flow_ctrl: scaleCtrl returns remaining capacity when scale is 1.0" {
     const ctrl = FlowCtrlState{ .global_scale = 1.0 };
     const result = ctrl.scaleCtrl(128, 30);
     try std.testing.expectEqual(@as(u32, 98), result);
 }
 
-test "scaleCtrl returns zero when queue is full" {
+test "flow_ctrl: scaleCtrl returns zero when queue is full" {
     const ctrl = FlowCtrlState{ .global_scale = 1.0 };
     const result = ctrl.scaleCtrl(128, 128);
     try std.testing.expectEqual(@as(u32, 0), result);
 }
 
-test "scaleCtrl shrinks window by global_scale factor" {
+test "flow_ctrl: scaleCtrl shrinks window by global_scale factor" {
     const ctrl = FlowCtrlState{ .global_scale = 0.5 };
     const result = ctrl.scaleCtrl(128, 28);
     try std.testing.expectEqual(@as(u32, 50), result);
 }
 
-test "scaleCtrl returns zero under extreme pressure" {
+test "flow_ctrl: scaleCtrl returns zero under extreme pressure" {
     const ctrl = FlowCtrlState{ .global_scale = 0.0 };
     const result = ctrl.scaleCtrl(128, 0);
     try std.testing.expectEqual(@as(u32, 0), result);
 }
 
-test "scaleCtrl clamps result to capacity" {
+test "flow_ctrl: scaleCtrl clamps result to capacity" {
     const ctrl = FlowCtrlState{ .global_scale = 3.0 };
     const result = ctrl.scaleCtrl(100, 1);
     try std.testing.expectEqual(@as(u32, 100), result);
 }
 
-test "scaleWindowBytes returns max_window_bytes when queue empty and scale 1.0" {
+test "flow_ctrl: scaleWindowBytes returns max_window_bytes when queue empty and scale 1.0" {
     const ctrl = FlowCtrlState{ .global_scale = 1.0 };
     const result = ctrl.scaleWindowBytes(1048576, 64, 0);
     try std.testing.expectEqual(@as(u32, 1048576), result);
 }
 
-test "scaleWindowBytes returns zero when queue is full" {
+test "flow_ctrl: scaleWindowBytes returns zero when queue is full" {
     const ctrl = FlowCtrlState{ .global_scale = 1.0 };
     const result = ctrl.scaleWindowBytes(1048576, 64, 64);
     try std.testing.expectEqual(@as(u32, 0), result);
 }
 
-test "scaleWindowBytes scales linearly with queue occupancy" {
+test "flow_ctrl: scaleWindowBytes scales linearly with queue occupancy" {
     const ctrl = FlowCtrlState{ .global_scale = 1.0 };
     const half = ctrl.scaleWindowBytes(1048576, 64, 32);
     try std.testing.expectEqual(@as(u32, 524288), half);
@@ -110,7 +110,7 @@ test "scaleWindowBytes scales linearly with queue occupancy" {
     try std.testing.expectEqual(@as(u32, 262144), quarter);
 }
 
-test "scaleWindowBytes scales with global_scale" {
+test "flow_ctrl: scaleWindowBytes scales with global_scale" {
     const ctrl = FlowCtrlState{ .global_scale = 0.5 };
     const result = ctrl.scaleWindowBytes(1048576, 64, 0);
     try std.testing.expectEqual(@as(u32, 524288), result);

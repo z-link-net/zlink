@@ -458,7 +458,7 @@ pub fn keyEqual(a: PcbKey, b: PcbKey) bool {
         a.remote_port == b.remote_port;
 }
 
-test "session key hash" {
+test "types: session key hash" {
     const testing = @import("std").testing;
 
     const key1 = PcbKey{

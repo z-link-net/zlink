@@ -158,7 +158,7 @@ fn simulateInboundHandshakeV6(engine: *Engine, port: u16) !void {
 }
 
 // 测试引擎能接收最小的 IPv4 TCP 以太网帧，验证帧解析和事件分发
-test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
+test "engine: engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -182,7 +182,7 @@ test "engine ingestFrame accepts minimal IPv4 TCP ethernet frame" {
 }
 
 // 测试引擎能接收最小的 IPv6 UDP 以太网帧
-test "engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
+test "engine: engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -212,7 +212,7 @@ test "engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
 }
 
 // 测试引擎能接收最小的 ICMPv6 以太网帧
-test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
+test "engine: engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -264,7 +264,7 @@ test "engine ingestFrame accepts minimal ICMPv6 ethernet frame" {
 }
 
 // 测试引擎拒绝校验和错误的 ICMPv6 帧，触发 rx_dropped_checksum_fail 计数
-test "engine ingestFrame rejects ICMPv6 frame with bad checksum" {
+test "engine: engine ingestFrame rejects ICMPv6 frame with bad checksum" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -302,7 +302,7 @@ test "engine ingestFrame rejects ICMPv6 frame with bad checksum" {
 }
 
 // 测试引擎自动回复 ICMPv6 Echo 请求（ping），并验证回复帧内容
-test "engine ingestFrame auto replies to ICMPv6 echo request" {
+test "engine: engine ingestFrame auto replies to ICMPv6 echo request" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -395,7 +395,7 @@ test "engine ingestFrame auto replies to ICMPv6 echo request" {
 }
 
 // 测试引擎从 ICMPv6 路由器通告中更新 NDP 缓存
-test "engine ingestFrame updates ndp cache from icmpv6 router advert" {
+test "engine: engine ingestFrame updates ndp cache from icmpv6 router advert" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -469,7 +469,7 @@ test "engine ingestFrame updates ndp cache from icmpv6 router advert" {
     try testing.expectEqualSlices(u8, &src_mac, &mac);
 }
 
-test "engine ingestFrame responds to icmpv6 neighbor solicitation with neighbor advertisement" {
+test "engine: engine ingestFrame responds to icmpv6 neighbor solicitation with neighbor advertisement" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -582,7 +582,7 @@ test "engine ingestFrame responds to icmpv6 neighbor solicitation with neighbor 
 }
 
 // 测试引擎在缺少 RX_CSUM_OK 标志时丢弃校验和错误的 UDP 报文
-test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {
+test "engine: engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -618,7 +618,7 @@ test "engine ingestBatch drops udp with bad checksum when RX_CSUM_OK is absent" 
 }
 
 // 测试引擎在设置 RX_CSUM_OK 标志时绕过 UDP 校验和验证
-test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
+test "engine: engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -655,7 +655,7 @@ test "engine ingestBatch bypasses udp checksum when RX_CSUM_OK is set" {
 }
 
 // 测试引擎能在匹配的本地端口上附加 TCP 监听器
-test "engine ingestFrame can attach tcp listener on matching local port" {
+test "engine: engine ingestFrame can attach tcp listener on matching local port" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -672,7 +672,7 @@ test "engine ingestFrame can attach tcp listener on matching local port" {
     try testing.expectEqual(listener.slot, ev.listener.?.slot);
 }
 
-test "engine ingestFrame tolerates oversized max_pending_accepts config" {
+test "engine: engine ingestFrame tolerates oversized max_pending_accepts config" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -693,7 +693,7 @@ test "engine ingestFrame tolerates oversized max_pending_accepts config" {
 }
 
 // 被动 accept 在第三次握手 ACK 后已建立，后续 SYN-ACK 不应重新报告 connected。
-test "engine ignores tcp syn-ack for an established passive connection" {
+test "engine: engine ignores tcp syn-ack for an established passive connection" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -726,7 +726,7 @@ test "engine ignores tcp syn-ack for an established passive connection" {
 }
 
 // 测试监听器能正确处理多个未接受的 SYN，不覆盖对端元组信息
-test "engine listener preserves multiple pending accepts without overwriting peer tuple" {
+test "engine: engine listener preserves multiple pending accepts without overwriting peer tuple" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -778,7 +778,7 @@ test "engine listener preserves multiple pending accepts without overwriting pee
 }
 
 // 测试引擎对同一端口重复 listen 返回相同的监听器
-test "engine listen reuses listener for same port" {
+test "engine: engine listen reuses listener for same port" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -805,7 +805,7 @@ test "engine listen reuses listener for same port" {
 }
 
 // 测试引擎保持 recv_ready 事件用于携带载荷的 TCP ACK 报文
-test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
+test "engine: engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -853,7 +853,7 @@ test "engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
 //
 // 详见 docs/wiki/06-tcp-stack.md 中关于 "TCP ACK / Delayed ACK 与拥塞控制
 // 联动仍在持续收敛" 的说明。
-test "engine tcp delivers in-order payload and emits an ack per packet" {
+test "engine: engine tcp delivers in-order payload and emits an ack per packet" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -883,7 +883,7 @@ test "engine tcp delivers in-order payload and emits an ack per packet" {
 }
 
 // 测试 TCP 乱序报文触发立即 ACK
-test "engine tcp out-of-order payload triggers immediate ack" {
+test "engine: engine tcp out-of-order payload triggers immediate ack" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -916,7 +916,7 @@ test "engine tcp out-of-order payload triggers immediate ack" {
 }
 
 // 测试引擎忽略仅含 ACK（无载荷）的 TCP 报文
-test "engine ingestFrame ignores ack-only tcp packet for an existing connection" {
+test "engine: engine ingestFrame ignores ack-only tcp packet for an existing connection" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -950,7 +950,7 @@ test "engine ingestFrame ignores ack-only tcp packet for an existing connection"
 }
 
 // 测试引擎能正确识别已存在连接的 TCP FIN 报文
-test "engine ingestFrame can classify tcp fin for an existing connection" {
+test "engine: engine ingestFrame can classify tcp fin for an existing connection" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -990,7 +990,7 @@ test "engine ingestFrame can classify tcp fin for an existing connection" {
 }
 
 // 测试引擎能正确识别已存在连接的 TCP RST 报文
-test "engine ingestFrame can classify tcp rst for an existing connection" {
+test "engine: engine ingestFrame can classify tcp rst for an existing connection" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1023,7 +1023,7 @@ test "engine ingestFrame can classify tcp rst for an existing connection" {
 }
 
 // 测试引擎能在匹配的本地端口上附加 IPv6 TCP 监听器
-test "engine ingestFrame can attach ipv6 tcp listener on matching local port" {
+test "engine: engine ingestFrame can attach ipv6 tcp listener on matching local port" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1045,7 +1045,7 @@ test "engine ingestFrame can attach ipv6 tcp listener on matching local port" {
 }
 
 // 测试引擎能接收最小的 ARP 以太网帧
-test "engine ingestFrame accepts minimal ARP ethernet frame" {
+test "engine: engine ingestFrame accepts minimal ARP ethernet frame" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1068,7 +1068,7 @@ test "engine ingestFrame accepts minimal ARP ethernet frame" {
 }
 
 // 测试引擎 advance 处理自定义定时器截止时间
-test "engine advance processes scheduled custom deadlines" {
+test "engine: engine advance processes scheduled custom deadlines" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1091,7 +1091,7 @@ test "engine advance processes scheduled custom deadlines" {
 }
 
 // 测试引擎 accept 能从监听器中分配一个连接
-test "engine accept can allocate a connection from a listener" {
+test "engine: engine accept can allocate a connection from a listener" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1114,7 +1114,7 @@ test "engine accept can allocate a connection from a listener" {
 }
 
 // 测试 engine abort 清除状态并发出 reset 事件
-test "engine abort clears state and emits reset event" {
+test "engine: engine abort clears state and emits reset event" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1142,7 +1142,7 @@ test "engine abort clears state and emits reset event" {
 }
 
 // 测试 engine listen6 分配 IPv6 监听器句柄
-test "engine listen6 allocates ipv6 listener handle" {
+test "engine: engine listen6 allocates ipv6 listener handle" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1160,7 +1160,7 @@ test "engine listen6 allocates ipv6 listener handle" {
 }
 
 // 测试引擎 accept 保持 IPv6 监听器的协议族
-test "engine accept preserves ipv6 listener family" {
+test "engine: engine accept preserves ipv6 listener family" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1185,7 +1185,7 @@ test "engine accept preserves ipv6 listener family" {
 }
 
 // 测试引擎 getSockOpt 和 setSockOpt 的读写一致性
-test "engine get and set sock opt" {
+test "engine: engine get and set sock opt" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1211,7 +1211,7 @@ test "engine get and set sock opt" {
 }
 
 // 测试引擎 getsockname 和 getpeername 返回正确的本地和对端地址
-test "engine getsockname and getpeername" {
+test "engine: engine getsockname and getpeername" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1229,7 +1229,7 @@ test "engine getsockname and getpeername" {
 }
 
 // 测试 engine openUdp6 分配 IPv6 UDP 连接句柄
-test "engine openUdp6 allocates ipv6 udp connection handle" {
+test "engine: engine openUdp6 allocates ipv6 udp connection handle" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1243,7 +1243,7 @@ test "engine openUdp6 allocates ipv6 udp connection handle" {
 }
 
 // 测试 engine send 将 TCP 载荷序列化到发送帧中
-test "engine send serializes tcp payload into tx frame" {
+test "engine: engine send serializes tcp payload into tx frame" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1268,7 +1268,7 @@ test "engine send serializes tcp payload into tx frame" {
 }
 
 // 测试 engine sendExternal 把 TCP 帧构建到外部缓冲区（零拷贝借出路径）
-test "engine sendExternal builds tcp frame into external buffer without tx ring push" {
+test "engine: engine sendExternal builds tcp frame into external buffer without tx ring push" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1321,7 +1321,7 @@ test "engine sendExternal builds tcp frame into external buffer without tx ring 
 }
 
 // 测试 engine send 创建待发送的 TX 元数据并生成 send_ready 事件
-test "engine send creates pending tx metadata and send_ready event" {
+test "engine: engine send creates pending tx metadata and send_ready event" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1356,7 +1356,7 @@ test "engine send creates pending tx metadata and send_ready event" {
 }
 
 // 测试 engine send 受注入的拥塞窗口限制，TCP 载荷不能超过 cwnd
-test "engine send enforces injected cwnd limit on tcp payload" {
+test "engine: engine send enforces injected cwnd limit on tcp payload" {
     const testing = std.testing;
 
     const Ctx = struct {
@@ -1403,7 +1403,7 @@ test "engine send enforces injected cwnd limit on tcp payload" {
     try testing.expectError(types.Error.WouldBlock, engine.send(conn, "a"));
 }
 
-test "engine send rejects oversized udp payload before u16 cast" {
+test "engine: engine send rejects oversized udp payload before u16 cast" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1417,7 +1417,7 @@ test "engine send rejects oversized udp payload before u16 cast" {
     try testing.expectError(types.Error.Invalid, engine.sendTo(conn, 0xC0A80102, 53, oversized[0..]));
 }
 
-test "engine sendTo supports medium udp payload serialization" {
+test "engine: engine sendTo supports medium udp payload serialization" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1442,7 +1442,7 @@ test "engine sendTo supports medium udp payload serialization" {
     try testing.expectEqual(@as(usize, 14 + 20 + 8 + 512), frame_len);
 }
 
-test "engine send can produce udp tx metadata" {
+test "engine: engine send can produce udp tx metadata" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1468,7 +1468,7 @@ test "engine send can produce udp tx metadata" {
 }
 
 // 测试 engine send 在配置 IPv6 后能生成 IPv6 UDP TX 元数据
-test "engine send can produce ipv6 udp tx metadata when ipv6 is configured" {
+test "engine: engine send can produce ipv6 udp tx metadata when ipv6 is configured" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1492,7 +1492,7 @@ test "engine send can produce ipv6 udp tx metadata when ipv6 is configured" {
 }
 
 // 测试 engine connect6 的连接握手语义：初始阶段不应产生 connected 事件
-test "engine connect6 aligns with connect handshake semantics" {
+test "engine: engine connect6 aligns with connect handshake semantics" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1523,7 +1523,7 @@ test "engine connect6 aligns with connect handshake semantics" {
 }
 
 // 测试 engine recvPacket 从连接推送队列中读取数据
-test "engine recvPacket reads from connection delivery queue" {
+test "engine: engine recvPacket reads from connection delivery queue" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1541,7 +1541,7 @@ test "engine recvPacket reads from connection delivery queue" {
 }
 
 // 测试 engine recvPacket 返回由稳定池缓冲区支持的载荷
-test "engine recvPacket returns payload backed by stable pool buffer" {
+test "engine: engine recvPacket returns payload backed by stable pool buffer" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1561,7 +1561,7 @@ test "engine recvPacket returns payload backed by stable pool buffer" {
 }
 
 // 测试 engine close 清除连接推送队列并发出 closed 事件
-test "engine close clears connection delivery queue and emits event" {
+test "engine: engine close clears connection delivery queue and emits event" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1582,7 +1582,7 @@ test "engine close clears connection delivery queue and emits event" {
 }
 
 // 测试 engine listen 分配监听器句柄并生成 accept_ready 事件
-test "engine listen allocates listener handle" {
+test "engine: engine listen allocates listener handle" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1596,7 +1596,7 @@ test "engine listen allocates listener handle" {
 }
 
 // 测试 engine connect 分配连接句柄并生成 connected 事件
-test "engine connect allocates connection handle" {
+test "engine: engine connect allocates connection handle" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1612,7 +1612,7 @@ test "engine connect allocates connection handle" {
     try testing.expect(engine.pollEvent() == null);
 }
 
-test "engine init and stats" {
+test "engine: engine init and stats" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1623,7 +1623,7 @@ test "engine init and stats" {
     try testing.expectEqual(@as(u64, 0), stats.tx_frames);
 }
 
-test "engine ingestFrame rejects empty frames" {
+test "engine: engine ingestFrame rejects empty frames" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1633,7 +1633,7 @@ test "engine ingestFrame rejects empty frames" {
     try testing.expect(engine.pollEvent() == null);
 }
 
-test "engine pollEvents drains queued events" {
+test "engine: engine pollEvents drains queued events" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1651,7 +1651,7 @@ test "engine pollEvents drains queued events" {
     try testing.expect(engine.pollEvent() == null);
 }
 
-test "engine pollEvents drains at most output buffer length" {
+test "engine: engine pollEvents drains at most output buffer length" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1674,7 +1674,7 @@ test "engine pollEvents drains at most output buffer length" {
 }
 
 // 测试引擎 pollEvents 在空队列上返回 0
-test "engine pollEvents returns zero for empty queue" {
+test "engine: engine pollEvents returns zero for empty queue" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1688,7 +1688,7 @@ test "engine pollEvents returns zero for empty queue" {
 }
 
 // 测试引擎事件队列容量遵守配置的 max_events 限制
-test "engine event queue honors configured max_events" {
+test "engine: engine event queue honors configured max_events" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1706,7 +1706,7 @@ test "engine event queue honors configured max_events" {
     try testing.expectEqual(@as(usize, 2), n);
 }
 
-test "engine event queue capacity is clamped by internal max pending events" {
+test "engine: engine event queue capacity is clamped by internal max pending events" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1715,7 +1715,7 @@ test "engine event queue capacity is clamped by internal max pending events" {
     try testing.expectEqual(@as(usize, helpers.MAX_PENDING_EVENTS), helpers.eventCapacity(cfg));
 }
 
-test "engine flushTx returns zero when queue is empty" {
+test "engine: engine flushTx returns zero when queue is empty" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1727,7 +1727,7 @@ test "engine flushTx returns zero when queue is empty" {
     try testing.expectEqual(@as(usize, 0), n);
 }
 
-test "engine init and deinit can repeat without observable state leak" {
+test "engine: engine init and deinit can repeat without observable state leak" {
     const testing = std.testing;
 
     var i: usize = 0;
@@ -1743,7 +1743,7 @@ test "engine init and deinit can repeat without observable state leak" {
 }
 
 // 测试 engine peekTx 和 writeNextTx 使用调用者提供的缓冲区
-test "engine peekTx and writeNextTx use caller buffer" {
+test "engine: engine peekTx and writeNextTx use caller buffer" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1788,7 +1788,7 @@ test "engine peekTx and writeNextTx use caller buffer" {
 }
 
 // 测试 engine writeNextTx 序列化 IPv4 TCP 帧骨架
-test "engine writeNextTx serializes ipv4 tcp skeleton" {
+test "engine: engine writeNextTx serializes ipv4 tcp skeleton" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1828,7 +1828,7 @@ test "engine writeNextTx serializes ipv4 tcp skeleton" {
 }
 
 // 测试 engine writeNextTx 序列化 IPv6 TCP 帧骨架
-test "engine writeNextTx serializes ipv6 tcp skeleton" {
+test "engine: engine writeNextTx serializes ipv6 tcp skeleton" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1867,7 +1867,7 @@ test "engine writeNextTx serializes ipv6 tcp skeleton" {
     try testing.expectEqual(@as(types.Port, 443), tcp.hdr.dst_port);
 }
 
-test "engine writeNextTx serializes ipv6 udp skeleton" {
+test "engine: engine writeNextTx serializes ipv6 udp skeleton" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1906,7 +1906,7 @@ test "engine writeNextTx serializes ipv6 udp skeleton" {
     try testing.expectEqual(@as(types.Port, 53), udp.hdr.dst_port);
 }
 
-test "engine nextDeadline defaults to null" {
+test "engine: engine nextDeadline defaults to null" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -1915,7 +1915,7 @@ test "engine nextDeadline defaults to null" {
     try testing.expect(engine.nextDeadline() == null);
 }
 
-test "engine core boundary has no platform-specific type leakage" {
+test "engine: engine core boundary has no platform-specific type leakage" {
     const testing = std.testing;
     const forbidden = [_][]const u8{
         "epoll_event",
@@ -1959,7 +1959,7 @@ test "engine core boundary has no platform-specific type leakage" {
 }
 
 // 测试引擎执行 UDP 会话硬限制
-test "engine enforces udp session hard limit" {
+test "engine: engine enforces udp session hard limit" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1973,7 +1973,7 @@ test "engine enforces udp session hard limit" {
 }
 
 // 测试引擎执行 TCP 连接硬限制
-test "engine enforces tcp connection hard limit" {
+test "engine: engine enforces tcp connection hard limit" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -1988,7 +1988,7 @@ test "engine enforces tcp connection hard limit" {
 }
 
 // 测试引擎执行监听器硬限制
-test "engine enforces listener hard limit" {
+test "engine: engine enforces listener hard limit" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2003,7 +2003,7 @@ test "engine enforces listener hard limit" {
 }
 
 // 测试引擎执行配置的事件队列容量限制
-test "engine enforces configured event queue capacity" {
+test "engine: engine enforces configured event queue capacity" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2016,7 +2016,7 @@ test "engine enforces configured event queue capacity" {
     try testing.expectError(types.Error.NoMem, session_api.pushEvent(&engine, .{ .typ = .recv_ready }));
 }
 
-test "engine sendBuf queues tcp payload and preserves caller payload bytes" {
+test "engine: engine sendBuf queues tcp payload and preserves caller payload bytes" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2052,7 +2052,7 @@ test "engine sendBuf queues tcp payload and preserves caller payload bytes" {
 }
 
 // 测试 engine sendTo 在 ARP 未完成时返回 ArpIncomplete
-test "engine sendTo returns ArpIncomplete on arp miss" {
+test "engine: engine sendTo returns ArpIncomplete on arp miss" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2065,7 +2065,7 @@ test "engine sendTo returns ArpIncomplete on arp miss" {
 }
 
 // 测试 engine ensureRxRing 使用配置的默认环容量
-test "engine ensureRxRing uses configured default ring capacity" {
+test "engine: engine ensureRxRing uses configured default ring capacity" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2079,7 +2079,7 @@ test "engine ensureRxRing uses configured default ring capacity" {
     try testing.expectEqual(@as(u32, 32), ring.capacity);
 }
 
-test "engine rx queue capacity follows max_rx_frames_per_conn independently from ring capacity" {
+test "engine: engine rx queue capacity follows max_rx_frames_per_conn independently from ring capacity" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2095,7 +2095,7 @@ test "engine rx queue capacity follows max_rx_frames_per_conn independently from
     try testing.expectEqual(@as(u32, 32), ring.capacity);
 }
 
-test "engine tx ring capacity follows max_pending_tx" {
+test "engine: engine tx ring capacity follows max_pending_tx" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2107,7 +2107,7 @@ test "engine tx ring capacity follows max_pending_tx" {
     try testing.expectEqual(@as(u32, 32), engine.tx.tx_ring.capacity);
 }
 
-test "engine tx ring applies backpressure when configured depth is full" {
+test "engine: engine tx ring applies backpressure when configured depth is full" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2140,7 +2140,7 @@ test "engine tx ring applies backpressure when configured depth is full" {
     try testing.expectEqual(before_rejected.pool_available_512, stats.pool_available_512);
 }
 
-test "engine send keeps committed TX frame when send-ready event queue is full" {
+test "engine: engine send keeps committed TX frame when send-ready event queue is full" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.tables.max_events = 1;
@@ -2159,7 +2159,7 @@ test "engine send keeps committed TX frame when send-ready event queue is full" 
     try testing.expectEqual(@as(u64, 1), engine.getStats().event_queue_dropped);
 }
 
-test "engine software segmentation returns committed prefix when TX ring fills" {
+test "engine: engine software segmentation returns committed prefix when TX ring fills" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.tables.max_pending_tx = 1;
@@ -2185,7 +2185,7 @@ test "engine software segmentation returns committed prefix when TX ring fills" 
 }
 
 // 测试统计数据暴露 RX 队列丢弃和清除的包计数
-test "engine stats expose rx queue drop and clear counters" {
+test "engine: engine stats expose rx queue drop and clear counters" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2210,7 +2210,7 @@ test "engine stats expose rx queue drop and clear counters" {
 }
 
 // 测试统计数据暴露重叠 IPv4 分片的重组丢弃计数
-test "engine stats expose reassembly drops on overlapping ipv4 fragments" {
+test "engine: engine stats expose reassembly drops on overlapping ipv4 fragments" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2245,7 +2245,7 @@ test "engine stats expose reassembly drops on overlapping ipv4 fragments" {
 }
 
 // 测试统计数据暴露 TCP 流缓存的命中与未命中计数
-test "engine stats expose tcp flow cache hits and misses" {
+test "engine: engine stats expose tcp flow cache hits and misses" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2285,7 +2285,7 @@ test "engine stats expose tcp flow cache hits and misses" {
 }
 
 // 测试统计数据暴露队列、缓冲池和查找的可观测性
-test "engine stats expose queue, pool and lookup observability" {
+test "engine: engine stats expose queue, pool and lookup observability" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2308,7 +2308,7 @@ test "engine stats expose queue, pool and lookup observability" {
     try testing.expect(stats.pool_available_256 > 0);
 }
 
-test "pool allocFast restores buf_addr to slab storage" {
+test "engine: pool allocFast restores buf_addr to slab storage" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2326,7 +2326,7 @@ test "pool allocFast restores buf_addr to slab storage" {
 }
 
 // 测试 pool allocBatch 释放后再分配恢复 buf_addr 为 slab 存储地址
-test "pool allocBatch restores buf_addr to slab storage" {
+test "engine: pool allocBatch restores buf_addr to slab storage" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2348,7 +2348,7 @@ test "pool allocBatch restores buf_addr to slab storage" {
 }
 
 // 测试 engine abort 释放 TCP 重传和乱序缓冲区
-test "engine abort releases tcp rtx and ooo buffers" {
+test "engine: engine abort releases tcp rtx and ooo buffers" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2380,7 +2380,7 @@ test "engine abort releases tcp rtx and ooo buffers" {
 }
 
 // 测试 engine close 排空 RX 环缓冲池，池使用量回到基线
-test "engine close drains rx ring buffers and pool usage returns" {
+test "engine: engine close drains rx ring buffers and pool usage returns" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2410,7 +2410,7 @@ test "engine close drains rx ring buffers and pool usage returns" {
     try testing.expectEqual(baseline, engine.getPool().available());
 }
 
-test "engine tcp RFC 3168 ECN handshake negotiation and SYN-ACK ECE reply" {
+test "engine: engine tcp RFC 3168 ECN handshake negotiation and SYN-ACK ECE reply" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2442,7 +2442,7 @@ test "engine tcp RFC 3168 ECN handshake negotiation and SYN-ACK ECE reply" {
     try testing.expectEqual(tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE, tcp_flags);
 }
 
-test "engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CWR" {
+test "engine: engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CWR" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2625,7 +2625,7 @@ fn groEstablishedConn(engine: *Engine) types.Error!ConnHandle {
 }
 
 // 验收点：连续段合并后字节序（rcv_nxt）与逐段完全一致，且命中聚合取证计数。
-test "engine gro merges contiguous in-order segments without changing rcv_nxt" {
+test "engine: engine gro merges contiguous in-order segments without changing rcv_nxt" {
     const testing = std.testing;
 
     const segs = [_][59]u8{ groDataFrame(2), groDataFrame(7), groDataFrame(12), groDataFrame(17) };
@@ -2662,7 +2662,7 @@ test "engine gro merges contiguous in-order segments without changing rcv_nxt" {
 }
 
 // 验收点：乱序段不并入聚合运行（仅合并连续前缀），交付结果仍与逐段一致。
-test "engine gro does not merge across a sequence gap" {
+test "engine: engine gro does not merge across a sequence gap" {
     const testing = std.testing;
 
     // seq 2,7 连续；seq 17 有 gap（12 缺失）→ 只有前两段可合并。
@@ -2697,7 +2697,7 @@ test "engine gro does not merge across a sequence gap" {
 }
 
 // 验收点：ack_num 变化的相邻段不并入同一聚合运行（不扇入不同确认号）。
-test "engine gro does not merge segments with differing ack numbers" {
+test "engine: engine gro does not merge segments with differing ack numbers" {
     const testing = std.testing;
 
     // seq 2,7 连续但 ack 从 2 变到 3 → 不合并。
@@ -2761,7 +2761,7 @@ fn buildIpv4FragFrame(out: []u8, offset_units: u13, more: bool, id: u16, payload
     return out[0..total];
 }
 
-test "engine reassembles ipv6 fragments in order" {
+test "engine: engine reassembles ipv6 fragments in order" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2792,7 +2792,7 @@ test "engine reassembles ipv6 fragments in order" {
     try testing.expectEqual(@as(u64, 3), engine.getStats().rx_frames);
 }
 
-test "engine reassembles out-of-order ipv6 fragments" {
+test "engine: engine reassembles out-of-order ipv6 fragments" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2822,7 +2822,7 @@ test "engine reassembles out-of-order ipv6 fragments" {
     try testing.expectEqual(@as(u64, 3), engine.getStats().rx_frames);
 }
 
-test "engine reassembles ipv4 fragments and reseals l2 header" {
+test "engine: engine reassembles ipv4 fragments and reseals l2 header" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2874,7 +2874,7 @@ fn buildIpv4SynFrame(out: []u8, src_port: u16, dst_port: u16, seq: u32) []u8 {
     return out[0..54];
 }
 
-test "engine syn-ack advertises mtu-derived mss and configured options" {
+test "engine: engine syn-ack advertises mtu-derived mss and configured options" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -2901,7 +2901,7 @@ test "engine syn-ack advertises mtu-derived mss and configured options" {
     try testing.expectEqualSlices(u8, &[_]u8{ 0x04, 0x02 }, f[tcp_off + 28 .. tcp_off + 30]);
 }
 
-test "engine syn-ack mss follows jumbo mtu instead of 1460" {
+test "engine: engine syn-ack mss follows jumbo mtu instead of 1460" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2925,7 +2925,7 @@ test "engine syn-ack mss follows jumbo mtu instead of 1460" {
     try testing.expectEqual(@as(u16, 8960), std.mem.readInt(u16, f[tcp_off + 22 .. tcp_off + 24][0..2], .big));
 }
 
-test "engine passive handshake clears window scale state when rcv_wscale is zero" {
+test "engine: engine passive handshake clears window scale state when rcv_wscale is zero" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -2970,7 +2970,7 @@ test "engine passive handshake clears window scale state when rcv_wscale is zero
     try testing.expectEqual(@as(u16, 1460), ctrl.snd_mss);
 }
 
-test "passive SYN cookie restores scaled peer window before HTTP response" {
+test "engine: passive SYN cookie restores scaled peer window before HTTP response" {
     const testing = std.testing;
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
@@ -3005,7 +3005,7 @@ test "passive SYN cookie restores scaled peer window before HTTP response" {
     try testing.expectEqual(@as(usize, 92), try engine.send(conn, "x" ** 92));
 }
 
-test "engine connect syn carries mss and window scale options" {
+test "engine: engine connect syn carries mss and window scale options" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -3031,7 +3031,7 @@ test "engine connect syn carries mss and window scale options" {
     try testing.expectEqual(@as(u8, 8), frame_buf[14 + 20 + 12] >> 4);
 }
 
-test "engine active open consumes peer mss and clamps send chunk" {
+test "engine: engine active open consumes peer mss and clamps send chunk" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -3116,7 +3116,7 @@ fn buildIpv4UdpFrameForTest(
 
 // 端到端：带 Hop-by-Hop 扩展头的 IPv6 UDP 包能被解析并投递到 IPv6 UDP 会话
 // （Phase 1 在 engine_test.zig 重建时丢失的一条 e2e，Phase 3 补回）
-test "engine delivers ipv6 udp carrying hop-by-hop header" {
+test "engine: engine delivers ipv6 udp carrying hop-by-hop header" {
     const testing = std.testing;
 
     const local_ip: types.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
@@ -3168,7 +3168,7 @@ test "engine delivers ipv6 udp carrying hop-by-hop header" {
 }
 
 // 无监听会话的 UDP 包应回 ICMPv4 Destination Unreachable / Code 3（Port Unreachable）
-test "engine replies icmpv4 port unreachable for unlistened udp" {
+test "engine: engine replies icmpv4 port unreachable for unlistened udp" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -3203,7 +3203,7 @@ test "engine replies icmpv4 port unreachable for unlistened udp" {
 }
 
 // 无监听会话的 IPv6 UDP 包应回 ICMPv6 Destination Unreachable / Code 4（Port Unreachable）
-test "engine replies icmpv6 port unreachable for unlistened udp" {
+test "engine: engine replies icmpv6 port unreachable for unlistened udp" {
     const testing = std.testing;
 
     const local_ip: types.Ipv6Addr = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
@@ -3254,7 +3254,7 @@ test "engine replies icmpv6 port unreachable for unlistened udp" {
 }
 
 // RFC 1122 §3.2.2：多播源不得触发 ICMP 差错
-test "engine suppresses icmp error for multicast ipv4 source" {
+test "engine: engine suppresses icmp error for multicast ipv4 source" {
     const testing = std.testing;
 
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -3272,7 +3272,7 @@ test "engine suppresses icmp error for multicast ipv4 source" {
 }
 
 // 限速：rx_frames 落在预算之外的窗口位置时不再生成差错
-test "engine rate limits icmp port unreachable by rx window" {
+test "engine: engine rate limits icmp port unreachable by rx window" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -3299,7 +3299,7 @@ test "engine rate limits icmp port unreachable by rx window" {
 }
 
 // ZL-06：timers/tcp 三个"说谎字段"必须真正进入运行时对象
-test "engine wires arp/ndp timeouts and tcp init cwnd from config" {
+test "engine: engine wires arp/ndp timeouts and tcp init cwnd from config" {
     const testing = std.testing;
 
     var cfg = config_mod.defaultConfig();
@@ -3338,7 +3338,7 @@ test "engine wires arp/ndp timeouts and tcp init cwnd from config" {
 // F-17（2026-10-31 已修）：`ProtocolTable.bucketStatsAll()` 以前只遍历 `shard.buckets`，
 // 而插入实际走 `level1_groups/level2_groups`，导致统计恒为 0。现在组相联组的占用路数
 // 也计入承载槽，因此单个监听器条目就能让统计变成 1。
-test "listener collision stats reflect the shared tcp table" {
+test "engine: listener collision stats reflect the shared tcp table" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.iface.mac = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
@@ -3368,7 +3368,7 @@ test "listener collision stats reflect the shared tcp table" {
 // F-17：`bucketStatsAll()` 必须把“组相联组的占用路数”和“主桶链的链长”都算进来
 // 同一条 full_hash 连插 17 个条目：8 个填满 Level-1 组、8 个填满 Level-2 组、
 // 第 17 个落主桶链，因此单槽最大条目数为 8，非空槽平均条目数为 17/3。
-test "ProtocolTable.bucketStatsAll counts groups and the main bucket chain" {
+test "engine: ProtocolTable.bucketStatsAll counts groups and the main bucket chain" {
     const testing = std.testing;
     const Hot = struct {
         key: session_types_mod.PcbKey = .{ .proto = .tcp, .family = .ipv4, .local_ip = 0, .local_port = 0, .remote_ip = 0, .remote_port = 0 },
@@ -3397,7 +3397,7 @@ test "ProtocolTable.bucketStatsAll counts groups and the main bucket chain" {
 }
 
 // ZL-08：监听器与 TCP 连接共用槽位池；槽位用尽时 connect() 必须明确失败
-test "listen consumes the tcp slot pool and connect reports NoMem" {
+test "engine: listen consumes the tcp slot pool and connect reports NoMem" {
     const testing = std.testing;
     var cfg = config_mod.defaultConfig();
     cfg.iface.mac = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
@@ -3412,7 +3412,7 @@ test "listen consumes the tcp slot pool and connect reports NoMem" {
 }
 
 // ZL-10：core/validation.zig 已删除，lib.zig 不得再导出它（防回滚）
-test "lib does not re-export the removed validation module" {
+test "engine: lib does not re-export the removed validation module" {
     const testing = std.testing;
     const lib_src = @embedFile("../lib.zig");
     try testing.expect(std.mem.indexOf(u8, lib_src, "validation.zig") == null);

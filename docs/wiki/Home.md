@@ -45,6 +45,7 @@
 - 构建脚本：[build.zig](../../build.zig)
 - 原有设计文档索引：[docs/INDEX.md](../INDEX.md)（Wiki 与编号设计文档的统一导航）与 README「文档」一节
 - 跨项目对齐：[docs/cross-project-alignment.md](../../../docs/cross-project-alignment.md)
+- 编写风格：[跨仓 Zig 编写风格基线](../../../docs/coding-conventions.md)（zlink 的双语注释、`tests/` 分步等例外见基线 §6）
 
 ## 阅读建议
 

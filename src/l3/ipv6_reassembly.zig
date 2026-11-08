@@ -88,7 +88,7 @@ fn makeIpv6Fragment(
     return pkt;
 }
 
-test "ipv6 reassembly handles out-of-order fragments" {
+test "ipv6_reassembly: ipv6 reassembly handles out-of-order fragments" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -123,7 +123,7 @@ test "ipv6 reassembly handles out-of-order fragments" {
     try testing.expectEqualSlices(u8, "ABCDEFGHIJKL", full_data[payload_start .. payload_start + 12]);
 }
 
-test "ipv6 reassembly gc drops expired entries" {
+test "ipv6_reassembly: ipv6 reassembly gc drops expired entries" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();
@@ -149,7 +149,7 @@ test "ipv6 reassembly gc drops expired entries" {
     try testing.expectEqual(@as(usize, 0), reassembly.entries.count());
 }
 
-test "ipv6 reassembly evicts oldest entry when max_entries reached" {
+test "ipv6_reassembly: ipv6 reassembly evicts oldest entry when max_entries reached" {
     const testing = std.testing;
     var pool = try pool_mod.Pool.init(testing.allocator, 0);
     defer pool.deinit();

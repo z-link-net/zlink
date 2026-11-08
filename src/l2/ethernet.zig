@@ -130,7 +130,7 @@ pub fn isUnicast(mac: core.MacAddr) bool {
     return !isBroadcast(mac) and !isMulticast(mac);
 }
 
-test "ethernet parse and write" {
+test "ethernet: ethernet parse and write" {
     const testing = std.testing;
 
     var data: [64]u8 = undefined;
@@ -166,7 +166,7 @@ test "ethernet parse and write" {
     try testing.expectEqual(@as(u16, test_payload.len), view.payload_len);
 }
 
-test "ethernet mac type check" {
+test "ethernet: ethernet mac type check" {
     const testing = std.testing;
 
     const broadcast = core.MacAddr{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };

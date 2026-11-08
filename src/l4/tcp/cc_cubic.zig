@@ -246,7 +246,7 @@ pub const Cubic = struct {
     }
 };
 
-test "Cubic TCP congestion control slow start, cubic expansion and loss recovery" {
+test "cc_cubic: Cubic TCP congestion control slow start, cubic expansion and loss recovery" {
     const testing = std.testing;
     var cc = Cubic.init(1460);
     const iface = cc.interface();

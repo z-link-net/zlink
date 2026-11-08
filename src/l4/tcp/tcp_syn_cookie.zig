@@ -156,7 +156,7 @@ pub const SynCookie = struct {
     }
 };
 
-test "syn cookie generate and verify" {
+test "tcp_syn_cookie: syn cookie generate and verify" {
     const testing = std.testing;
     const cookie = SynCookie.init([_]u8{0} ** 16, 64, 2);
 
@@ -181,7 +181,7 @@ test "syn cookie generate and verify" {
     try testing.expect(!cookie.verify(isn + 1, 0xC0A80103, dst_ip, src_port, dst_port, now_ns));
 }
 
-test "syn cookie preserves peer scale without retaining SYN state" {
+test "tcp_syn_cookie: syn cookie preserves peer scale without retaining SYN state" {
     const testing = std.testing;
     const cookie = SynCookie.init([_]u8{0x42} ** 16, 64, 2);
     const slot = cookie.getTimestampSlot(100 * std.time.ns_per_s);

@@ -111,12 +111,9 @@ Shard（shard_size = size / TABLE_SHARD_COUNT；group_count = shard_size / 8）
 
 ## 4. 端口直映射与回退路径
 
-- `PortMap`（common.zig:34）：`port & mask` 的**直接映射数组**，O(1) 查监听器/wildcard；
-  注意它**不是**固定 65536 项，而是按用途定容的 2 的幂：
-  `nextPow2AtLeast(容量 × 2, 64)`（如 `tcp_v6_listeners` 按 `listener_slots * 2`、
-  `tcp_v6_wildcard` 按 `exact_entries * 2`，见 table.zig:411~415）；
-  ⚠️ `put()` 直接写 `buckets[port & mask] = slot`，**无冲突链**：若容量取小导致端口别名，
-  后写者会静默覆盖前者——调小 `Config.tables` 相关容量可能表现为"监听器偶发查不到"；
+- `PortMap`（common.zig:34）：覆盖完整 16 位端口空间的 65536 项直接映射数组，O(1) 查监听器/wildcard；
+  不同端口不会因配置容量过小而别名覆盖。每个映射占用 256 KiB，三个 IPv6 映射共 768 KiB；
+  监听器数量仍受相应配置和会话槽位限制；
 - `WayCache`：8 路组相联端口缓存（`WAY_COUNT=8`），服务"同端口多会话"
   （典型是 wildcard 连接）的高频回退场景；条目为 `{ port, slot }`，
   替换策略为**组内轮转**（`next_way[base]` 记录下一次写入的 way，`(nw+1) % 8`）；

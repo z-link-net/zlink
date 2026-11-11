@@ -1249,6 +1249,50 @@ test "table: session table unified IPv6 listener lookup" {
     try testing.expectEqual(@as(u64, 0), table.getListenerLookupMisses());
 }
 
+test "table: IPv6 port maps preserve aliased listener and wildcard ports" {
+    const testing = std.testing;
+
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_tcp_conn = 4;
+    cfg.tables.max_udp_sessions = 2;
+    cfg.tables.max_listeners = 2;
+    var table = try SessionTable.init(testing.allocator, cfg);
+    defer table.deinit();
+
+    // These ports shared a bucket in the old capacity-sized PortMap.
+    const low: core.Port = 80;
+    const high: core.Port = 144;
+
+    const low_listener = try table.createTcpListenerHandleV6(low);
+    const high_listener = try table.createTcpListenerHandleV6(high);
+    const low_wildcard = try table.createAcceptedTcpHandleV6(low, 0);
+    const high_wildcard = try table.createAcceptedTcpHandleV6(high, 0);
+    const low_udp = try table.createUdpHandleV6(low);
+    const high_udp = try table.createUdpHandleV6(high);
+
+    const low_listener_session = table.getByListenerHandle(low_listener).?;
+    const high_listener_session = table.getByListenerHandle(high_listener).?;
+    const low_wildcard_session = table.getByConnHandle(low_wildcard).?;
+    const high_wildcard_session = table.getByConnHandle(high_wildcard).?;
+    const low_udp_session = table.getByUdpConnHandle(low_udp).?;
+    const high_udp_session = table.getByUdpConnHandle(high_udp).?;
+
+    try testing.expectEqual(low_listener_session, table.findTcpListenerByLocalPort6(low).?);
+    try testing.expectEqual(high_listener_session, table.findTcpListenerByLocalPort6(high).?);
+    try testing.expectEqual(low_wildcard_session, table.findTcpConnByLocalPortFamily(low, .ipv6).?);
+    try testing.expectEqual(high_wildcard_session, table.findTcpConnByLocalPortFamily(high, .ipv6).?);
+    try testing.expectEqual(low_udp_session, table.findUdpByLocalPort6(low).?);
+    try testing.expectEqual(high_udp_session, table.findUdpByLocalPort6(high).?);
+
+    // Removing one aliased key must not erase the other key's mapping.
+    table.close(high_listener_session.socket_id);
+    table.close(high_wildcard_session.socket_id);
+    table.closeUdp(high_udp_session.slot_index - table.udpSlotBase() - 1);
+    try testing.expectEqual(low_listener_session, table.findTcpListenerByLocalPort6(low).?);
+    try testing.expectEqual(low_wildcard_session, table.findTcpConnByLocalPortFamily(low, .ipv6).?);
+    try testing.expectEqual(low_udp_session, table.findUdpByLocalPort6(low).?);
+}
+
 test "table: session table unified IPv6 exact tuple lookup" {
     const testing = std.testing;
 

@@ -41,7 +41,7 @@
 |---|---|---|---|
 | `max_tcp_conn` | 131072（测试构建 1024） | `tcp_slot_count = nextPow2AtLeast(值)`，hot/cold 各分配这么多项；⚠️ **监听器也从同一池 alloc** | ⚠️ 向上取整；可建连接 = 槽位 − 监听器数 |
 | `max_udp_sessions` | 131072 | `udp_slot_count = nextPow2AtLeast(值)`；索引桶与 TCP **共用同一个 `table_size`** | ⚠️ 向上取整；UDP 表也按 TCP+UDP 总和×4 分桶 |
-| `max_listeners` | 4096 | ✅ 监听器配额：`listen()/listen6()` 用 `countActiveListeners >= 值` 前置拦截；v6 监听器 `PortMap` 按 `nextPow2(值×2)` 定容（2026-10-31 删除了两个只 alloc/memset/free 的死数组） | ✅ 自 2026-10-31 起语义明确；但监听器仍从 TCP 槽位池 `alloc()`，可建连接数 = `max_tcp_conn` − 监听器数 |
+| `max_listeners` | 4096 | ✅ 监听器配额：`listen()/listen6()` 用 `countActiveListeners >= 值` 前置拦截；v6 监听器 `PortMap` 覆盖完整 16 位端口空间 | ✅ 监听器仍从 TCP 槽位池 `alloc()`，可建连接数 = `max_tcp_conn` − 监听器数 |
 | `max_pending_accepts` | 256 | 入队限长 `min(值, 65536)`；backlog 环**按该值定容**（`std.math.clamp(值, 1, 65536)`，首次入队时 `page_allocator` 分配）| ✅ 内存与配置成比例：≈68 B × 值/监听器（默认 256 → ≈17 KiB；曾固定 65536 项 ≈4.25 MiB）|
 | `max_pending_tx` | 4096 | `ringCapacity()` 直接返回该值 → `SpscRing.initWithOpt` 分配 `值×8B` 页对齐区 | ✅ 必须 2 的幂（`validate()` 与运行时双重检查）|
 | `max_ooo_bytes` | 1 MiB | 传入 `processRxData`；三种 ooo 模式插入前都做 `ooo_bytes + len > 值` 检查 | ✅ |

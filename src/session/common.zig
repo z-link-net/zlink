@@ -38,9 +38,13 @@ pub const PortMap = struct {
 
     /// 初始化端口映射
     pub fn init(allocator: std.mem.Allocator, size: u32) !PortMap {
-        const buckets = try allocator.alloc(u32, size);
+        // A port is a u16: allocate the complete domain so distinct ports
+        // cannot alias, regardless of the configured listener capacity.
+        _ = size;
+        const port_count: u32 = @as(u32, std.math.maxInt(core.Port)) + 1;
+        const buckets = try allocator.alloc(u32, port_count);
         @memset(buckets, INVALID_IDX);
-        return .{ .allocator = allocator, .buckets = buckets, .mask = size - 1 };
+        return .{ .allocator = allocator, .buckets = buckets, .mask = port_count - 1 };
     }
 
     /// 释放端口映射资源
@@ -63,6 +67,18 @@ pub const PortMap = struct {
         return self.buckets[@as(u32, port) & self.mask];
     }
 };
+
+test "common: port map preserves colliding low-capacity ports" {
+    var map = try PortMap.init(std.testing.allocator, 64);
+    defer map.deinit();
+    map.put(80, 1);
+    map.put(144, 2);
+    try std.testing.expectEqual(@as(u32, 1), map.get(80));
+    try std.testing.expectEqual(@as(u32, 2), map.get(144));
+    map.remove(80);
+    try std.testing.expectEqual(INVALID_IDX, map.get(80));
+    try std.testing.expectEqual(@as(u32, 2), map.get(144));
+}
 
 /// 8-way 组相联端口缓存，用于多连接共享端口场景（如通配符连接）
 /// 相比 4-way，8-way 进一步减少单端口多连接场景下的缓存颠簸

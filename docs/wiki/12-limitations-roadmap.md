@@ -84,7 +84,7 @@
 |------|--------|----------|
 | [02](02-architecture.md) §7、[06](06-tcp-stack.md) §3 | SYN Cookie 由 `DosProtector.isNearExhaustion()` 触发 | 服务端 accept 路径**恒走 Cookie**；`isNearExhaustion()` 仅定义+自测，引擎未调用 |
 | [06](06-tcp-stack.md) §3 | `syn_cookie_key` 源自 `hash_seed` | 由 `platform.random()` 随机；仅 `builtin.is_test` 用固定字面量 |
-| [05](05-session-table.md) §3 | `PortMap` 是 65536 项固定直映射 | 容量为 `nextPow2AtLeast(容量×2, 64)`，且 `put` 无冲突链（可静默覆盖） |
+| [05](05-session-table.md) §4 | 曾按配置容量压缩 `PortMap`，不同端口可别名覆盖 | 现覆盖 65536 个端口；完整映射占用见该页 |
 | [05](05-session-table.md) §3 | 会话哈希为 SipHash、默认 seed 为 0 | 自定义乘法-雪崩混列；未配置时从 getrandom 取随机 16 字节 |
 | [02](02-architecture.md) §8、[10](10-build-testing.md) §1、[17](17-troubleshooting.md) §10、[18](18-glossary.md) | `-Dbatch_size` 决定单轮向量化批大小 | `BATCH_SIZE` 只管 `ingestBatch` 组批深度；`processFrameBatch` 的段宽是独立的固定量（**2026-10-31 已符号化**为 `BATCH_SEGMENT_LIMIT = 64`，见 §1.1 F-22） |
 | [13](13-observability.md) §5 | 仅描述 critical 事件覆盖 `recv_ready` | 补充：`recv_ready`/`send_ready` 同类合并；满队列两级腾位 |

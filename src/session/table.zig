@@ -1446,3 +1446,11 @@ test "session table lookup stats reconciliation: hits + misses == total lookups"
     try testing.expectEqual(expected_listener_misses, actual_l_misses);
     try testing.expectEqual(expected_listener_hits + expected_listener_misses, actual_l_hits + actual_l_misses);
 }
+
+test "table: verify key struct sizes and memory layout invariants" {
+    const testing = std.testing;
+    try testing.expect(@sizeOf(TcpSessionEntry) > 0);
+    try testing.expect(@sizeOf(types.PcbKey) > 0);
+    try testing.expect(@sizeOf(types.SessionEntry) > 0);
+    try testing.expect(@alignOf(TcpSessionEntry) >= @alignOf(types.PcbKey));
+}

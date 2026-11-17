@@ -2970,6 +2970,89 @@ test "engine: engine passive handshake clears window scale state when rcv_wscale
     try testing.expectEqual(@as(u16, 1460), ctrl.snd_mss);
 }
 
+test "engine: SYN cookie ACK paths preserve initialization and payload ownership" {
+    const testing = std.testing;
+    const peer_mac = [_]u8{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb };
+    for ([_]bool{ false, true }) |enable_options| {
+        for ([_]bool{ false, true }) |with_payload| {
+            var cfg = config_mod.defaultConfig();
+            cfg.tcp.rcv_wscale = if (enable_options) 7 else 0;
+            cfg.tcp.enable_sack = enable_options;
+            var engine = try Engine.init(testing.allocator, cfg);
+            defer engine.deinit();
+            const listener = try engine.listen(8080);
+            _ = engine.pollEvent();
+            const baseline = engine.getPool().available();
+
+            var syn_buf: [64]u8 = undefined;
+            _ = buildIpv4SynFrame(&syn_buf, 0x4321, 8080, 7);
+            @memcpy(syn_buf[6..12], &peer_mac);
+            const syn_len: usize = if (enable_options) 58 else 54;
+            if (enable_options) {
+                std.mem.writeInt(u16, syn_buf[16..18], 44, .big);
+                syn_buf[46] = 0x60;
+                syn_buf[47] |= tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR;
+                @memcpy(syn_buf[54..58], &[_]u8{ 0x01, 0x03, 0x03, 10 });
+            }
+            try ingestOneForTest(&engine, syn_buf[0..syn_len]);
+            const isn = blk: {
+                const synack = engine.tx.tx_ring.pop() orelse return error.TestUnexpectedResult;
+                defer engine.getPool().free(synack);
+                const frame = synack.buf_addr[synack.data_off .. synack.data_off + synack.data_len];
+                break :blk std.mem.readInt(u32, frame[38..42], .big);
+            };
+
+            // 两条路径使用相同的第三 ACK，仅改变是否在 accept 前携带数据。
+            const payload: []const u8 = if (with_payload) "GET / HTTP/1.1\r\n\r\n" else "";
+            var ack_buf: [80]u8 = undefined;
+            _ = buildIpv4SynFrame(&ack_buf, 0x4321, 8080, 8);
+            @memcpy(ack_buf[6..12], &peer_mac);
+            ack_buf[47] = tcp_mod.TCP_FLAG_ACK;
+            if (enable_options) ack_buf[47] |= tcp_mod.TCP_FLAG_ECE;
+            std.mem.writeInt(u32, ack_buf[42..46], isn +% 1, .big);
+            std.mem.writeInt(u16, ack_buf[48..50], 63, .big);
+            std.mem.writeInt(u16, ack_buf[16..18], @intCast(40 + payload.len), .big);
+            @memcpy(ack_buf[54..][0..payload.len], payload);
+            try ingestOneForTest(&engine, ack_buf[0 .. 54 + payload.len]);
+
+            var accept_notifications: usize = 0;
+            while (engine.pollEvent()) |event| {
+                try testing.expect(event.typ != .connected);
+                if (event.typ == .accept_ready) accept_notifications += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), accept_notifications);
+            // accept 会再次初始化 CC 和 ACK 模板，必须在此前检查第三 ACK 的初始化结果。
+            const session = engine.sessions.findTcpConnForPacketFamily(0, 8080, 0xC0A80101, 0x4321, .ipv4, null) orelse return error.TestUnexpectedResult;
+            const ctrl = engine.sessions.getTcpCtrl(session);
+            try testing.expect(!ctrl.is_accepted);
+            try testing.expectEqual(session_types_mod.TcpState.established, session.tcp_state);
+            try testing.expectEqual(@as(u32, @intCast(8 + payload.len)), ctrl.rcv_nxt);
+            try testing.expectEqual(isn +% 1, ctrl.snd_nxt);
+            try testing.expectEqual(isn +% 1, ctrl.snd_una);
+            try testing.expectEqualSlices(u8, &peer_mac, &ctrl.dst_mac);
+            try testing.expectEqual(enable_options, ctrl.sack_permitted);
+            try testing.expectEqual(enable_options, ctrl.ecn_enabled);
+            try testing.expectEqual(enable_options, ctrl.wscale_ok);
+            try testing.expectEqual(@as(u8, if (enable_options) 10 else 0), ctrl.snd_wscale);
+            try testing.expectEqual(@as(u32, if (enable_options) 63 << 10 else 63), ctrl.snd_wnd);
+            try testing.expectEqual(@as(u32, 0xC0A80101), session.key.remote_ip);
+            try testing.expectEqual(@as(u16, 0x4321), session.key.remote_port);
+            try testing.expectEqual(engine.cc.algo, ctrl.cc_algo);
+            try testing.expect(ctrl.ack_template_valid);
+            const conn = try engine.accept(listener);
+            if (with_payload) {
+                const packet = try engine.recvPacket(conn);
+                defer engine.getPool().free(packet);
+                try testing.expectEqualSlices(u8, payload, packet.buf_addr[packet.data_off .. packet.data_off + packet.data_len]);
+            }
+            try testing.expectEqual(@as(u16, 0), queueLenForTest(&engine, conn));
+            try engine.abort(conn);
+            drainTxForTest(&engine);
+            try testing.expectEqual(baseline, engine.getPool().available());
+        }
+    }
+}
+
 test "engine: passive SYN cookie restores scaled peer window before HTTP response" {
     const testing = std.testing;
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
@@ -3416,4 +3499,119 @@ test "engine: lib does not re-export the removed validation module" {
     const testing = std.testing;
     const lib_src = @embedFile("../lib.zig");
     try testing.expect(std.mem.indexOf(u8, lib_src, "validation.zig") == null);
+}
+
+test "engine: udp send does not reuse another destination MAC" {
+    const testing = std.testing;
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+    const conn = try engine.openUdp(5353);
+    _ = engine.pollEvent();
+    engine.getArpCache().insertPermanent(0xC0A80102, .{ 2, 3, 4, 5, 6, 7 });
+    try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0xC0A80102, 53, "a"));
+    drainTxForTest(&engine);
+    try testing.expectError(types.Error.ArpIncomplete, engine.sendTo(conn, 0xC0A80103, 53, "b"));
+    try testing.expectEqual(@as(usize, 0), flushTxCountForTest(&engine));
+    const second_mac = [_]u8{ 8, 9, 10, 11, 12, 13 };
+    engine.getArpCache().insertPermanent(0xC0A80103, second_mac);
+    try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0xC0A80103, 53, "b"));
+    var frame: [1518]u8 = undefined;
+    const size = try engine.writeNextTx(&frame);
+    try testing.expect(size >= 42);
+    try testing.expectEqualSlices(u8, &second_mac, frame[0..6]);
+}
+
+test "engine: ARP requests are broadcast bounded and owner released" {
+    const testing = std.testing;
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+    try testing.expectError(types.Error.Invalid, engine.requestArp(0, 1));
+    try testing.expect(try engine.requestArp(0xC0A80102, 1));
+    try testing.expect(!try engine.requestArp(0xC0A80103, 2));
+    var frame: [1518]u8 = undefined;
+    const size = try engine.writeNextTx(&frame);
+    try testing.expectEqual(@as(usize, 60), size);
+    try testing.expectEqualSlices(u8, &([_]u8{0xff} ** 6), frame[0..6]);
+    try testing.expectEqual(@as(u16, ethernet.ETHER_TYPE_ARP), std.mem.readInt(u16, frame[12..14], .big));
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, frame[20..22], .big));
+    try testing.expectEqual(@as(u32, 0xC0A80102), std.mem.readInt(u32, frame[38..42], .big));
+    try testing.expect(try engine.requestArp(0xC0A80103, 100 * std.time.ns_per_ms + 1));
+    try testing.expectEqual(@as(usize, 1), flushTxCountForTest(&engine));
+}
+
+test "engine: ARP request ring pressure returns buffer and permits retry" {
+    const testing = std.testing;
+    var cfg = config_mod.defaultConfig();
+    cfg.tables.max_pending_tx = 2;
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+    const initial = engine.getPool().available256();
+    try testing.expect(try engine.requestArp(0xC0A80102, 1));
+    try testing.expect(try engine.requestArp(0xC0A80103, 100 * std.time.ns_per_ms + 1));
+    const before_full = engine.getPool().available256();
+    const retry_at = 200 * std.time.ns_per_ms + 1;
+    try testing.expectError(types.Error.QueueFull, engine.requestArp(0xC0A80104, retry_at));
+    try testing.expectEqual(before_full, engine.getPool().available256());
+    try testing.expectEqual(@as(usize, 2), flushTxCountForTest(&engine));
+    try testing.expectEqual(initial, engine.getPool().available256());
+    try testing.expect(try engine.requestArp(0xC0A80104, retry_at));
+    try testing.expectEqual(@as(usize, 1), flushTxCountForTest(&engine));
+    try testing.expectEqual(initial, engine.getPool().available256());
+}
+
+test "engine: UDP off-link destination uses gateway MAC but preserves destination IP" {
+    const testing = std.testing;
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0a460001;
+    cfg.iface.netmask = 0xffffff00;
+    cfg.iface.gw = 0x0a460002;
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+    const conn = try engine.openUdp(53080);
+    _ = engine.pollEvent();
+    const gateway_mac = [_]u8{ 2, 3, 4, 5, 6, 7 };
+    engine.getArpCache().insertPermanent(0x0a460002, gateway_mac);
+    try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0x01010101, 53, "x"));
+    var frame: [1518]u8 = undefined;
+    const size = try engine.writeNextTx(&frame);
+    try testing.expect(size >= 43);
+    try testing.expectEqualSlices(u8, &gateway_mac, frame[0..6]);
+    try testing.expectEqual(@as(u32, 0x01010101), std.mem.readInt(u32, frame[30..34], .big));
+
+    // A reused UDP template must follow a changed gateway neighbor MAC.
+    const replacement_mac = [_]u8{ 2, 9, 10, 11, 12, 13 };
+    engine.getArpCache().insertPermanent(0x0a460002, replacement_mac);
+    try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0x01010101, 53, "y"));
+    _ = try engine.writeNextTx(&frame);
+    try testing.expectEqualSlices(u8, &replacement_mac, frame[0..6]);
+    engine.getArpCache().remove(0x0a460002);
+    try testing.expectError(types.Error.ArpIncomplete, engine.sendTo(conn, 0x01010101, 53, "z"));
+    try testing.expectEqual(@as(usize, 0), flushTxCountForTest(&engine));
+
+    // An explicit default route can select a different next-hop gateway.
+    const route_mac = [_]u8{ 2, 20, 21, 22, 23, 24 };
+    try engine.routes.addRoute(0, 0, 0x0a460004, 0, 1);
+    engine.getArpCache().insertPermanent(0x0a460004, route_mac);
+    try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0x01010101, 53, "r"));
+    _ = try engine.writeNextTx(&frame);
+    try testing.expectEqualSlices(u8, &route_mac, frame[0..6]);
+}
+
+test "engine: connected UDP route takes precedence over a default gateway route" {
+    const testing = std.testing;
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0x0a460001;
+    cfg.iface.netmask = 0xffffff00;
+    cfg.iface.gw = 0x0a460002;
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+    try engine.routes.addRoute(0, 0, 0x0a460002, 0, 1);
+    const conn = try engine.openUdp(53080);
+    _ = engine.pollEvent();
+    const direct_mac = [_]u8{ 2, 11, 12, 13, 14, 15 };
+    engine.getArpCache().insertPermanent(0x0a460003, direct_mac);
+    try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0x0a460003, 53, "x"));
+    var frame: [1518]u8 = undefined;
+    _ = try engine.writeNextTx(&frame);
+    try testing.expectEqualSlices(u8, &direct_mac, frame[0..6]);
 }

@@ -196,6 +196,7 @@ pub fn initWithFullInto(
     out.arp_cache = arp_cache;
     out.deadline = null;
     out.last_now_ns = 0;
+    out.arp_probe_next_ns = 0;
     out.syn_cookie_key = syn_cookie_key;
     out.gc_udp_index = 0;
     out.last_udp_gc_ns = 0;

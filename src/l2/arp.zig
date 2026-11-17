@@ -606,6 +606,7 @@ pub fn parse(buf: *mem.PacketBuf) core.Error!ArpHdr {
     const ptype = std.mem.readInt(u16, data[2..4][0..2], .big);
     const hlen = data[4];
     const plen = data[5];
+    if (htype != 1 or ptype != ethernet.ETHER_TYPE_IPV4 or hlen != 6 or plen != 4) return core.Error.Invalid;
     const oper = std.mem.readInt(u16, data[6..8][0..2], .big);
 
     var sha: core.MacAddr = undefined;
@@ -700,6 +701,15 @@ test "arp: arp header parse" {
     try testing.expectEqual(@as(u8, 6), hdr.hlen);
     try testing.expectEqual(@as(u8, 4), hdr.plen);
     try testing.expectEqual(ARP_OP_REQUEST, hdr.oper);
+
+    // Ethernet/IPv4 field lengths must be checked before reading SPA/SHA.
+    const header = mem.slice(&buf);
+    for ([_]usize{ 1, 2, 4, 5 }) |offset| {
+        const original = header[offset];
+        header[offset] ^= 1;
+        try testing.expectError(core.Error.Invalid, parse(&buf));
+        header[offset] = original;
+    }
 }
 
 test "arp: arp cache operations" {

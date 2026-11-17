@@ -196,6 +196,8 @@ pub const Engine = struct {
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
+    /// Owner-thread-only global ARP probe throttle, in monotonic nanoseconds.
+    arp_probe_next_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
     dos_protector: dos_protection.DosProtector = .{ .config = .{} },
     gc_udp_index: u32 = 0,
@@ -436,6 +438,30 @@ pub const Engine = struct {
         }
         try self.pushEvent(.{ .typ = .recv_ready, .l3_proto = .ipv6, .l4_proto = .icmpv6, .readable_bytes = buf.data_len });
     }
+    /// Queue at most one ARP probe per engine per 100 ms. This owner-thread
+    /// primitive does not retain a UDP datagram or publish neighbour updates.
+    /// The caller must drive TX and route replies before enabling it.
+    pub fn requestArp(self: *Engine, target: types.Ipv4Addr, now_ns: u64) types.Error!bool {
+        if (target == 0 or target == 0xffffffff) return types.Error.Invalid;
+        if (now_ns < self.arp_probe_next_ns) return false;
+        const pkt = self.pool.alloc(self.pool.owner_core, 60) catch return types.Error.NoMem;
+        errdefer self.pool.free(pkt);
+        pkt.data_off = @max(self.cfg.memory.packet_headroom, 42);
+        pkt.data_len = 0;
+        try arp_mod.writeRequest(pkt, self.cfg.iface, target);
+        try ethernet.buildFrame(pkt, [_]u8{0xff} ** 6, self.cfg.iface.mac, ethernet.ETHER_TYPE_ARP);
+        if (pkt.data_len < 60) {
+            const padding = 60 - pkt.data_len;
+            if (buffer_mod.tailroom(pkt) < padding) return types.Error.NoMem;
+            const old_len = pkt.data_len;
+            pkt.data_len += padding;
+            @memset(pkt.buf_addr[pkt.data_off + old_len .. pkt.data_off + pkt.data_len], 0);
+        }
+        if (!self.tx.tx_ring.push(pkt)) return types.Error.QueueFull;
+        self.arp_probe_next_ns = now_ns +| (100 * std.time.ns_per_ms);
+        return true;
+    }
+
     pub fn replayArpPending(self: *Engine, ip: types.Ipv4Addr, mac: types.MacAddr) void {
         const entry = self.arp_cache.get(ip) orelse return;
         var curr = entry.pending_queue;

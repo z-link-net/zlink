@@ -1004,6 +1004,27 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
     return types.Error.NotFound;
 }
 
+/// Select the IPv4 neighbor for UDP. A matching explicit route wins when
+/// at least as specific as the configured connected network.
+fn udpNextHop(self: anytype, dst_ip: types.Ipv4Addr) types.Error!types.Ipv4Addr {
+    const mask = self.cfg.iface.netmask;
+    const inverse = ~mask;
+    if (inverse & (inverse +% 1) != 0) return types.Error.Invalid;
+    const connected = mask != 0 and (dst_ip & mask) == (self.cfg.iface.ip & mask);
+    if (self.routes.lookup(dst_ip)) |route| {
+        if (!connected or route.mask_len >= @popCount(mask)) {
+            return if (route.gateway != 0) route.gateway else dst_ip;
+        }
+    }
+    if (connected) return dst_ip;
+    if (self.cfg.iface.gw) |gateway| {
+        if (gateway != 0) return gateway;
+    }
+    // Preserve the historic direct lookup for configurations without a
+    // gateway or routing entry (including the default zero netmask).
+    return dst_ip;
+}
+
 /// 发送 UDP 数据报（指定目标 IP 和端口）
 /// 用于 UDP 套接字向指定目标发送数据，支持 MAC 地址缓存和 TX 模板加速。
 pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port: types.Port, data: []const u8) types.Error!usize {
@@ -1023,30 +1044,26 @@ pub fn sendTo(self: anytype, conn: ConnHandle, dst_ip: types.Ipv4Addr, dst_port:
     if (send_impl.exceedsInlineCap(self.cfg, payload_len)) return types.Error.NoMem;
 
     const udp_ctrl = self.sessions.getUdpCtrl(session);
-    var dst_mac: ?[6]u8 = null;
-    if (udp_ctrl.remote_ip == dst_ip and udp_ctrl.remote_port == dst_port and udp_ctrl.tx_template_valid) {
-        dst_mac = udp_ctrl.dst_mac;
-    } else {
+    const next_hop = try udpNextHop(self, dst_ip);
+    const entry = self.arp_cache.getNoLru(next_hop) orelse {
         udp_ctrl.tx_template_valid = false;
-        if (self.arp_cache.getNoLru(dst_ip)) |entry| {
-            if (entry.state == .reachable) {
-                dst_mac = entry.mac;
-                udp_ctrl.remote_ip = dst_ip;
-                udp_ctrl.remote_port = dst_port;
-                udp_ctrl.dst_mac = entry.mac;
-
-                if (session.addr_family == .ipv4) {
-                    buildUdpTxTemplate(udp_ctrl, session, dst_ip, dst_port, entry.mac, self.cfg);
-                }
-            }
+        return types.Error.ArpIncomplete;
+    };
+    if (entry.state != .reachable or self.last_now_ns >= entry.expires_at_ns) {
+        udp_ctrl.tx_template_valid = false;
+        return types.Error.ArpIncomplete;
+    }
+    const dst_mac = entry.mac;
+    const template_matches = udp_ctrl.tx_template_valid and udp_ctrl.remote_ip == dst_ip and
+        udp_ctrl.remote_port == dst_port and std.mem.eql(u8, udp_ctrl.tx_template[0..6], &dst_mac);
+    if (!template_matches) {
+        udp_ctrl.tx_template_valid = false;
+        udp_ctrl.remote_ip = dst_ip;
+        udp_ctrl.remote_port = dst_port;
+        udp_ctrl.dst_mac = dst_mac;
+        if (session.addr_family == .ipv4) {
+            buildUdpTxTemplate(udp_ctrl, session, dst_ip, dst_port, dst_mac, self.cfg);
         }
-    }
-    if (dst_mac == null and !std.mem.eql(u8, &udp_ctrl.dst_mac, &[_]u8{0} ** 6)) {
-        dst_mac = udp_ctrl.dst_mac;
-    }
-    if (dst_mac == null) {
-        const arp_e = self.arp_cache.getNoLru(dst_ip);
-        std.log.debug("[UDP_TX_ARP] engine shard={} dst_ip={x} dst_port={} arp_state={?s} arp_mac={any}", .{ self.shard_idx, dst_ip, dst_port, if (arp_e) |e| @as(?[]const u8, if (e.state == .reachable) "reachable" else "incomplete") else null, if (arp_e) |e| e.mac else null });
     }
 
     try queueTxFrame(self, .{

@@ -142,6 +142,52 @@ fn initPassiveTcpParams(cfg: helpers.Config, v6: bool, ctrl: *session_table_mod.
     ctrl.snd_wnd = @as(u32, peer_window) << @as(u5, @intCast(ctrl.snd_wscale));
 }
 
+/// 两种第三 ACK 共用建连初始化；数据交付、accept 通知和收包归还仍由各分支处理。
+fn initSynCookieSession(
+    self: anytype,
+    session: *session_table_mod.Session,
+    l3_proto: EventL3Proto,
+    src_ip: u32,
+    dst_ip: u32,
+    peer_mac: types.MacAddr,
+    tcp: tcp_mod.TcpView,
+    peer_wscale: ?u8,
+) *session_table_mod.TcpSession {
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    session.last_rx_ns = self.last_now_ns;
+    // 先指向第三 ACK 的起始序号；携带的数据由后续接收路径推进，不能提前跳过。
+    tcp_ctrl.rcv_nxt = tcp.seq_num;
+    tcp_ctrl.snd_nxt = tcp.ack_num;
+    tcp_ctrl.snd_una = tcp.ack_num;
+    tcp_ctrl.dst_mac = peer_mac;
+    if (self.cfg.tcp.enable_sack) {
+        tcp_ctrl.sack_permitted = true;
+    }
+    if ((tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0) {
+        tcp_ctrl.ecn_enabled = true;
+    }
+    tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
+    initPassiveTcpParams(self.cfg, l3_proto == .ipv6, tcp_ctrl, tcp.hdr.window, peer_wscale);
+    session.snd_wnd = tcp_ctrl.snd_wnd;
+    self.sessions.removeIfWildcard(session);
+    session.key.remote_ip = src_ip;
+    session.key.remote_port = tcp.hdr.src_port;
+    self.sessions.bindPendingTcpConnTuple(session, dst_ip, src_ip, tcp.hdr.src_port);
+
+    const accept_tr = acceptWithSynCookie(session);
+    if (accept_tr.new_state == .established) {
+        self.dos_protector.decrementHalfOpen();
+    } else {
+        std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
+    }
+    session.state = if (accept_tr.new_state == .established) .established else .syn_received;
+    tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
+    self.sessions.promotePendingTcpConnTuple(session);
+    updateFastPathMask(session, tcp_ctrl);
+    buildAckTemplate(self, session, l3_proto);
+    return tcp_ctrl;
+}
+
 inline fn notifyLoss(cc: traits.CongestionControl, reason: traits.LossReason) void {
     if (cc.on_loss_ex) |on_loss_ex| {
         on_loss_ex(cc.ctx, reason);
@@ -2226,45 +2272,7 @@ pub fn handleTcpRx(
                         return;
                     };
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
-                        const tcp_ctrl = self.sessions.getTcpCtrl(accepted_session);
-                        accepted_session.last_rx_ns = self.last_now_ns;
-                        // P1 fix: SYN Cookie + payload 路径的 rcv_nxt 初始化
-                        // 当 HTTP GET 与第三次握手在同一 RX batch 中到达时，
-                        // rcv_nxt 应设置为 tcp.seq_num（客户端数据序列号），而不是 seq_num + payload_len。
-                        // 否则 processMatchedSession 会认为 seq < rcv_nxt（旧数据），不交付数据。
-                        tcp_ctrl.rcv_nxt = tcp.seq_num;
-                        // SYN Cookie 验证成功后恢复发送序列号
-                        // tcp.ack_num = ISN + 1（客户端确认的序列号）
-                        tcp_ctrl.snd_nxt = tcp.ack_num;
-                        tcp_ctrl.snd_una = tcp.ack_num;
-                        tcp_ctrl.dst_mac = peer_mac;
-                        if (self.cfg.tcp.enable_sack) {
-                            tcp_ctrl.sack_permitted = true;
-                        }
-                        if ((tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0) {
-                            tcp_ctrl.ecn_enabled = true;
-                        }
-                        tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        initPassiveTcpParams(self.cfg, l3_proto == .ipv6, tcp_ctrl, tcp.hdr.window, cookie_options.?.peer_wscale);
-                        accepted_session.snd_wnd = tcp_ctrl.snd_wnd;
-                        self.sessions.removeIfWildcard(accepted_session);
-                        accepted_session.key.remote_ip = src_ip;
-                        accepted_session.key.remote_port = tcp.hdr.src_port;
-                        self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
-
-                        // 统一通过 TCP 状态机 transition() 推进状态，不直接赋值
-                        const accept_tr = acceptWithSynCookie(accepted_session);
-                        if (accept_tr.new_state == .established) {
-                            // DoS 防护：连接建立成功，递减半开连接计数
-                            self.dos_protector.decrementHalfOpen();
-                        } else {
-                            std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
-                        }
-                        accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
-                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
-                        self.sessions.promotePendingTcpConnTuple(accepted_session);
-                        updateFastPathMask(accepted_session, tcp_ctrl);
-                        buildAckTemplate(self, accepted_session, l3_proto);
+                        const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, peer_mac, tcp, cookie_options.?.peer_wscale);
                         const outcome = processMatchedSession(
                             self,
                             accepted_session,
@@ -2358,39 +2366,8 @@ pub fn handleTcpRx(
                     };
                     var conn_ecn = false;
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
-                        const tcp_ctrl = self.sessions.getTcpCtrl(accepted_session);
-                        accepted_session.last_rx_ns = self.last_now_ns;
-                        tcp_ctrl.rcv_nxt = tcp.seq_num;
-                        tcp_ctrl.snd_nxt = tcp.ack_num;
-                        tcp_ctrl.snd_una = tcp.ack_num;
-                        tcp_ctrl.dst_mac = peer_mac;
-                        if (self.cfg.tcp.enable_sack) {
-                            tcp_ctrl.sack_permitted = true;
-                        }
-                        if ((tcp.flags & (tcp_mod.TCP_FLAG_ECE | tcp_mod.TCP_FLAG_CWR)) != 0) {
-                            tcp_ctrl.ecn_enabled = true;
-                        }
+                        const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, peer_mac, tcp, cookie_options.?.peer_wscale);
                         conn_ecn = tcp_ctrl.ecn_enabled;
-                        tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
-                        initPassiveTcpParams(self.cfg, l3_proto == .ipv6, tcp_ctrl, tcp.hdr.window, cookie_options.?.peer_wscale);
-                        accepted_session.snd_wnd = tcp_ctrl.snd_wnd;
-                        self.sessions.removeIfWildcard(accepted_session);
-                        accepted_session.key.remote_ip = src_ip;
-                        accepted_session.key.remote_port = tcp.hdr.src_port;
-                        self.sessions.bindPendingTcpConnTuple(accepted_session, dst_ip, src_ip, tcp.hdr.src_port);
-                        // 统一通过 TCP 状态机 transition() 推进状态，不直接赋值
-                        const accept_tr = acceptWithSynCookie(accepted_session);
-                        if (accept_tr.new_state == .established) {
-                            // DoS 防护：连接建立成功，递减半开连接计数
-                            self.dos_protector.decrementHalfOpen();
-                        } else {
-                            std.log.debug("SYN_COOKIE: accept transition returned non-established state={s}", .{@tagName(accept_tr.new_state)});
-                        }
-                        accepted_session.state = if (accept_tr.new_state == .established) .established else .syn_received;
-                        tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
-                        self.sessions.promotePendingTcpConnTuple(accepted_session);
-                        updateFastPathMask(accepted_session, tcp_ctrl);
-                        buildAckTemplate(self, accepted_session, l3_proto);
                     }
                     // P0-FIX 2026-08-05: 同 SYN Cookie + data 路径，仅 push .accept_ready
                     if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{

@@ -1067,6 +1067,71 @@ test "engine: engine ingestFrame accepts minimal ARP ethernet frame" {
     _ = arp_stats;
 }
 
+test "engine: ARP validates sender and replies to address probes without learning" {
+    const testing = std.testing;
+    var cfg = config_mod.defaultConfig();
+    cfg.iface.ip = 0xc0000201;
+    cfg.iface.mac = .{ 2, 1, 2, 3, 4, 5 };
+    cfg.tables.max_pending_tx = 1;
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+
+    const remote = [6]u8{ 2, 6, 7, 8, 9, 10 };
+    var frame: [60]u8 = @splat(0);
+    @memcpy(frame[0..6], &cfg.iface.mac);
+    @memcpy(frame[6..12], &remote);
+    std.mem.writeInt(u16, frame[12..14], ethernet.ETHER_TYPE_ARP, .big);
+    std.mem.writeInt(u16, frame[14..16], 1, .big);
+    std.mem.writeInt(u16, frame[16..18], ethernet.ETHER_TYPE_IPV4, .big);
+    frame[18] = 6;
+    frame[19] = 4;
+    std.mem.writeInt(u16, frame[20..22], 1, .big);
+    @memcpy(frame[22..28], &remote);
+    std.mem.writeInt(u32, frame[28..32], 0xc0000202, .big);
+    std.mem.writeInt(u32, frame[38..42], cfg.iface.ip, .big);
+
+    frame[22] = 3;
+    try ingestOneForTest(&engine, &frame);
+    try testing.expect(engine.getArpCache().getNoLru(0xc0000202) == null);
+    var tx: [4]*buffer_mod.PacketBuf = undefined;
+    try testing.expectEqual(@as(usize, 0), engine.flushTx(&tx));
+    frame[22] = remote[0];
+    frame[6] ^= 2;
+    try ingestOneForTest(&engine, &frame);
+    try testing.expect(engine.getArpCache().getNoLru(0xc0000202) == null);
+    frame[6] = remote[0];
+
+    std.mem.writeInt(u32, frame[28..32], 0, .big);
+    try ingestOneForTest(&engine, &frame);
+    try testing.expect(engine.getArpCache().getNoLru(0) == null);
+    const count = engine.flushTx(&tx);
+    try testing.expectEqual(@as(usize, 1), count);
+    engine.getPool().free(tx[0]);
+
+    std.mem.writeInt(u32, frame[28..32], 0xc0000202, .big);
+    std.mem.writeInt(u16, frame[20..22], 2, .big);
+    try ingestOneForTest(&engine, &frame);
+    try testing.expect(engine.getArpCache().getNoLru(0xc0000202) == null);
+    @memcpy(frame[32..38], &cfg.iface.mac);
+    try ingestOneForTest(&engine, &frame);
+    try testing.expect(engine.getArpCache().getNoLru(0xc0000202) != null);
+
+    // A full TX ring retains its previous packet but must release each new
+    // reply as well as the received frame.
+    std.mem.writeInt(u16, frame[20..22], 1, .big);
+    try ingestOneForTest(&engine, &frame);
+    const available = engine.getPool().available();
+    try ingestOneForTest(&engine, &frame);
+    try testing.expectEqual(available, engine.getPool().available());
+    try testing.expectEqual(@as(usize, 1), engine.flushTx(&tx));
+    engine.getPool().free(tx[0]);
+
+    engine.cfg.iface.ip = 0;
+    std.mem.writeInt(u32, frame[38..42], 0, .big);
+    try ingestOneForTest(&engine, &frame);
+    try testing.expectEqual(@as(usize, 0), engine.flushTx(&tx));
+}
+
 // 测试引擎 advance 处理自定义定时器截止时间
 test "engine: engine advance processes scheduled custom deadlines" {
     const testing = std.testing;

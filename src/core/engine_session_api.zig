@@ -1006,7 +1006,7 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
 
 /// Select the IPv4 neighbor for UDP. A matching explicit route wins when
 /// at least as specific as the configured connected network.
-fn udpNextHop(self: anytype, dst_ip: types.Ipv4Addr) types.Error!types.Ipv4Addr {
+pub fn udpNextHop(self: anytype, dst_ip: types.Ipv4Addr) types.Error!types.Ipv4Addr {
     const mask = self.cfg.iface.netmask;
     const inverse = ~mask;
     if (inverse & (inverse +% 1) != 0) return types.Error.Invalid;

@@ -17,6 +17,10 @@ const FastParser = @import("engine_rx_parser.zig").FastParser;
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 
+fn validArpIp(ip: u32) bool {
+    return ip != 0 and (ip >> 24) != 0 and (ip >> 24) < 224;
+}
+
 pub inline fn filterActiveTcpSession(entry: ?*session_table_mod.TcpSessionEntry) ?*session_table_mod.TcpSessionEntry {
     if (entry) |s| {
         if (s.tcp_state == .time_wait or s.tcp_state == .closed) return null;
@@ -528,9 +532,21 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 return;
             };
 
+            // Never learn from an invalid or inconsistent Ethernet sender.
+            // Sender IP zero is valid only for an address-conflict probe; it
+            // may elicit a reply but must never create a neighbor mapping.
+            const valid_mac = (arp_hdr.sha[0] & 1) == 0 and
+                !std.mem.allEqual(u8, &arp_hdr.sha, 0) and
+                std.mem.eql(u8, &arp_hdr.sha, &eth_view.hdr.src);
+            const valid_ip = validArpIp(arp_hdr.spa);
+            if (!valid_mac or (!valid_ip and !(arp_hdr.oper == arp_mod.ARP_OP_REQUEST and arp_hdr.spa == 0))) {
+                self.pool.free(l2_buf);
+                return;
+            }
+
             if (arp_hdr.oper == arp_mod.ARP_OP_REQUEST) {
-                if (arp_hdr.tpa == self.cfg.iface.ip) {
-                    self.arp_cache.insert(arp_hdr.spa, arp_hdr.sha, self.last_now_ns);
+                if (validArpIp(self.cfg.iface.ip) and arp_hdr.tpa == self.cfg.iface.ip) {
+                    if (valid_ip) self.arp_cache.insert(arp_hdr.spa, arp_hdr.sha, self.last_now_ns);
 
                     const reply = self.pool.alloc(self.pool.owner_core, 0) catch {
                         self.pool.free(l2_buf);
@@ -559,12 +575,14 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                         }
                     }
 
-                    _ = self.tx.tx_ring.push(reply);
-                    self.replayArpPending(arp_hdr.spa, arp_hdr.sha);
+                    if (!self.tx.tx_ring.push(reply)) self.pool.free(reply);
+                    if (valid_ip) self.replayArpPending(arp_hdr.spa, arp_hdr.sha);
                 }
             } else if (arp_hdr.oper == arp_mod.ARP_OP_REPLY) {
-                self.arp_cache.insert(arp_hdr.spa, arp_hdr.sha, self.last_now_ns);
-                self.replayArpPending(arp_hdr.spa, arp_hdr.sha);
+                if (validArpIp(self.cfg.iface.ip) and arp_hdr.tpa == self.cfg.iface.ip and std.mem.eql(u8, &arp_hdr.tha, &self.cfg.iface.mac)) {
+                    self.arp_cache.insert(arp_hdr.spa, arp_hdr.sha, self.last_now_ns);
+                    self.replayArpPending(arp_hdr.spa, arp_hdr.sha);
+                }
             }
 
             self.pool.free(l2_buf);

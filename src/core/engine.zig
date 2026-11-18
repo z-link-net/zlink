@@ -462,6 +462,10 @@ pub const Engine = struct {
         return true;
     }
 
+    pub fn udpNextHop(self: *Engine, target: types.Ipv4Addr) types.Error!types.Ipv4Addr {
+        return session_api.udpNextHop(self, target);
+    }
+
     pub fn replayArpPending(self: *Engine, ip: types.Ipv4Addr, mac: types.MacAddr) void {
         const entry = self.arp_cache.get(ip) orelse return;
         var curr = entry.pending_queue;

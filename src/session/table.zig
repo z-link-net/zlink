@@ -247,7 +247,7 @@ pub const SessionTable = struct {
         return .{ .proto = proto, .local_ip = local_ip, .local_port = local_port, .remote_ip = remote_ip, .remote_port = remote_port };
     }
 
-    fn bindTcpV6Exact(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv6Addr, remote_ip: core.Ipv6Addr, remote_port: core.Port) core.Error!void {
+    pub fn bindTcpV6Exact(self: *SessionTable, session: *TcpSessionEntry, local_ip: core.Ipv6Addr, remote_ip: core.Ipv6Addr, remote_port: core.Port) void {
         const key = makeTcpKeyV6(.tcp, local_ip, session.key.local_port, remote_ip, remote_port);
         self.tcp_v6_exact.bind(self.tcp.hot, session, key, self.hash_seed);
     }
@@ -274,7 +274,7 @@ pub const SessionTable = struct {
         self.tcp_v6_listeners.remove(session.key.local_port);
     }
 
-    fn unbindTcpV6Wildcard(self: *SessionTable, session: *const TcpSessionEntry) void {
+    pub fn unbindTcpV6Wildcard(self: *SessionTable, session: *const TcpSessionEntry) void {
         self.tcp_v6_wildcard.remove(session.key.local_port);
     }
 
@@ -937,12 +937,7 @@ pub const SessionTable = struct {
         } else {
             tcp_ctrl.remote_ip6 = pending.remote_ip6;
             self.unbindTcpV6Wildcard(session);
-            self.bindTcpV6Exact(session, pending.local_ip6, pending.remote_ip6, pending.remote_port) catch {
-                // IPv6 绑定失败不应崩溃 daemon：标记会话为 closed 并记账
-                session.state = .closed;
-                session.tcp_state = .closed;
-                return;
-            };
+            self.bindTcpV6Exact(session, [_]u8{0} ** 16, pending.remote_ip6, pending.remote_port);
             // finalizeAcceptedTcpConn: SYN Cookie 验证通过后的内部提升
             session.state = .established;
             session.tcp_state = .established;
@@ -992,7 +987,7 @@ pub const SessionTable = struct {
             s.addr_family = .ipv6;
             s.key.family = .ipv6;
             self.getTcpCtrl(s).remote_ip6 = remote_ip;
-            try self.bindTcpV6Exact(s, [_]u8{0} ** 16, remote_ip, remote_port);
+            self.bindTcpV6Exact(s, [_]u8{0} ** 16, remote_ip, remote_port);
         }
         return conn;
     }

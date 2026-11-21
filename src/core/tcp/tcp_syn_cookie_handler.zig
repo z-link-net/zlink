@@ -234,7 +234,9 @@ pub fn generateSynAckV6Fast(
     }
 
     if (!ctx.cfg.offload.tx_tcp_checksum) {
-        std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], tcp_mod.checksumIpv6(dst_ip, src_ip, tcp_hdr_len, frame[tcp_off .. tcp_off + tcp_hdr_len]), .big);
+        const raw_csum = ~tcp_mod.checksumIpv6(dst_ip, src_ip, tcp_hdr_len, frame[tcp_off .. tcp_off + tcp_hdr_len]);
+        const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
+        std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
     }
     @memcpy(syn_ack.buf_addr[syn_ack.data_off .. syn_ack.data_off + frame_len], frame[0..frame_len]);
     return syn_ack;

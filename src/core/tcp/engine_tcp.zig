@@ -149,10 +149,13 @@ fn initSynCookieSession(
     l3_proto: EventL3Proto,
     src_ip: u32,
     dst_ip: u32,
+    src_ip6: ?types.Ipv6Addr,
+    dst_ip6: ?types.Ipv6Addr,
     peer_mac: types.MacAddr,
     tcp: tcp_mod.TcpView,
     peer_wscale: ?u8,
 ) *session_table_mod.TcpSession {
+    _ = dst_ip6;
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
     session.last_rx_ns = self.last_now_ns;
     // 先指向第三 ACK 的起始序号；携带的数据由后续接收路径推进，不能提前跳过。
@@ -169,10 +172,20 @@ fn initSynCookieSession(
     tcp_ctrl.rto = @as(u64, self.cfg.timers.tcp_init_rto_ms) * 1_000_000;
     initPassiveTcpParams(self.cfg, l3_proto == .ipv6, tcp_ctrl, tcp.hdr.window, peer_wscale);
     session.snd_wnd = tcp_ctrl.snd_wnd;
-    self.sessions.removeIfWildcard(session);
-    session.key.remote_ip = src_ip;
-    session.key.remote_port = tcp.hdr.src_port;
-    self.sessions.bindPendingTcpConnTuple(session, dst_ip, src_ip, tcp.hdr.src_port);
+    if (l3_proto == .ipv6) {
+        session.addr_family = .ipv6;
+        session.key.family = .ipv6;
+        const s6 = src_ip6 orelse [_]u8{0} ** 16;
+        tcp_ctrl.remote_ip6 = s6;
+        session.key.remote_port = tcp.hdr.src_port;
+        self.sessions.unbindTcpV6Wildcard(session);
+        self.sessions.bindTcpV6Exact(session, [_]u8{0} ** 16, s6, tcp.hdr.src_port);
+    } else {
+        self.sessions.removeIfWildcard(session);
+        session.key.remote_ip = src_ip;
+        session.key.remote_port = tcp.hdr.src_port;
+        self.sessions.bindPendingTcpConnTuple(session, dst_ip, src_ip, tcp.hdr.src_port);
+    }
 
     const accept_tr = acceptWithSynCookie(session);
     if (accept_tr.new_state == .established) {
@@ -182,7 +195,9 @@ fn initSynCookieSession(
     }
     session.state = if (accept_tr.new_state == .established) .established else .syn_received;
     tcp_ctrl.initCc(self.cc.algo, self.cfg.tcp.default_mss, self.last_now_ns, self.cfg.tcp.init_cwnd_segments);
-    self.sessions.promotePendingTcpConnTuple(session);
+    if (l3_proto == .ipv4) {
+        self.sessions.promotePendingTcpConnTuple(session);
+    }
     updateFastPathMask(session, tcp_ctrl);
     buildAckTemplate(self, session, l3_proto);
     return tcp_ctrl;
@@ -677,6 +692,67 @@ pub fn enqueueTemplatedAck(
             return;
         }
         self.pool.free(pkt);
+    }
+
+    if (l3_proto == .ipv6) {
+        if (self.tx.tx_ring.isFull()) {
+            self.stats.tx_dropped_queue_full += 1;
+            return;
+        }
+        const pkt = self.pool.allocFast(74) catch return;
+        const headroom = helpers.packetHeadroom(self.cfg);
+        if (headroom >= 74) {
+            pkt.data_off = headroom - 74;
+            pkt.data_len = 74;
+            pkt.next = null;
+            pkt.seq = 0;
+            pkt.tx_time_ns = 0;
+            const frame = pkt.buf_addr[pkt.data_off .. pkt.data_off + 74];
+            @memcpy(frame[0..6], tcp_ctrl.dst_mac[0..6]);
+            @memcpy(frame[6..12], self.cfg.iface.mac[0..6]);
+            std.mem.writeInt(u16, frame[12..14], ethernet.ETHER_TYPE_IPV6, .big);
+            frame[14] = 0x60;
+            frame[15] = 0;
+            frame[16] = 0;
+            frame[17] = 0;
+            std.mem.writeInt(u16, frame[18..20], 20, .big);
+            frame[20] = ipv6_mod.IPV6_NEXT_TCP;
+            frame[21] = 64;
+            const src_ip6 = self.cfg.ipv6_addr orelse [_]u8{0} ** 16;
+            @memcpy(frame[22..38], src_ip6[0..]);
+            @memcpy(frame[38..54], tcp_ctrl.remote_ip6[0..]);
+            const tcp_off = 54;
+            std.mem.writeInt(u16, frame[tcp_off .. tcp_off + 2], session.key.local_port, .big);
+            std.mem.writeInt(u16, frame[tcp_off + 2 .. tcp_off + 4], session.key.remote_port, .big);
+            std.mem.writeInt(u32, frame[tcp_off + 4 .. tcp_off + 8], seq_num, .big);
+            std.mem.writeInt(u32, frame[tcp_off + 8 .. tcp_off + 12], ack_num, .big);
+            const ack_flags: u8 = if (session.ecn_enabled and session.ecn_echo)
+                (tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_ECE)
+            else
+                tcp_mod.TCP_FLAG_ACK;
+            std.mem.writeInt(u16, frame[tcp_off + 12 .. tcp_off + 14], tcp_mod.buildOffsetFlags(5, ack_flags), .big);
+            const win: u32 = if (session.wscale_ok)
+                session.rcv_wnd >> @as(u5, @intCast(@min(session.rcv_wscale, 14)))
+            else
+                session.rcv_wnd;
+            std.mem.writeInt(u16, frame[tcp_off + 14 .. tcp_off + 16], @intCast(@min(win, 65535)), .big);
+            std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], 0, .big);
+            std.mem.writeInt(u16, frame[tcp_off + 18 .. tcp_off + 20], 0, .big);
+            if (!self.cfg.offload.tx_tcp_checksum) {
+                const raw_csum = ~tcp_mod.checksumIpv6(src_ip6, tcp_ctrl.remote_ip6, 20, frame[tcp_off .. tcp_off + 20]);
+                const tcp_checksum = if (raw_csum == 0) 0xFFFF else raw_csum;
+                std.mem.writeInt(u16, frame[tcp_off + 16 .. tcp_off + 18], tcp_checksum, .big);
+            }
+            if (!self.tx.tx_ring.push(pkt)) {
+                self.pool.free(pkt);
+                self.stats.tx_dropped_queue_full += 1;
+            } else {
+                self.stats.tx_frames += 1;
+            }
+            return;
+        }
+        self.pool.free(pkt);
+        return;
     }
 
     // 回退到完整构建
@@ -2266,13 +2342,20 @@ pub fn handleTcpRx(
                             }
                         }
                     }
-                    const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
-                        if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
-                        self.pool.free(buf);
-                        return;
-                    };
+                    const conn = if (family == .ipv6)
+                        self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
+                            self.pool.free(buf);
+                            return;
+                        }
+                    else
+                        self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
+                            self.pool.free(buf);
+                            return;
+                        };
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
-                        const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, peer_mac, tcp, cookie_options.?.peer_wscale);
+                        const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, src_ip6, dst_ip6, peer_mac, tcp, cookie_options.?.peer_wscale);
                         const outcome = processMatchedSession(
                             self,
                             accepted_session,
@@ -2359,14 +2442,21 @@ pub fn handleTcpRx(
                             }
                         }
                     }
-                    const conn = self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
-                        if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
-                        self.pool.free(buf);
-                        return;
-                    };
+                    const conn = if (family == .ipv6)
+                        self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
+                            self.pool.free(buf);
+                            return;
+                        }
+                    else
+                        self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
+                            self.pool.free(buf);
+                            return;
+                        };
                     var conn_ecn = false;
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
-                        const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, peer_mac, tcp, cookie_options.?.peer_wscale);
+                        const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, src_ip6, dst_ip6, peer_mac, tcp, cookie_options.?.peer_wscale);
                         conn_ecn = tcp_ctrl.ecn_enabled;
                     }
                     // P0-FIX 2026-08-05: 同 SYN Cookie + data 路径，仅 push .accept_ready

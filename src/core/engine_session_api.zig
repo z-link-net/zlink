@@ -165,15 +165,32 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                 // 每条都是同步 stderr write syscall —— 压测期间 14 万+ 条日志、
                 // 数 MB 写入，白耗 CPU 并撑爆 /tmp/zlstackd.log。
                 if (session.tcp_state == .syn_sent) {
-                    std.log.err("handleRawTimerEvent: SYN_SENT timeout, pushing .err event for pcb_id={}", .{pcb_id});
-                    try pushEvent(self, .{
-                        .typ = .err,
-                        .conn = session.connHandle(),
-                        .l3_proto = sessionL3Proto(session),
-                        .l4_proto = .tcp,
-                        .err = types.Error.Timeout,
-                    });
-                    closeTimedOutTcpSession(self, session);
+                    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+                    if (tcp_ctrl.retrans_count >= self.cfg.tcp.max_retrans) {
+                        std.log.err("handleRawTimerEvent: SYN_SENT timeout (retrans_count={} >= max_retrans={}), pushing .err event for pcb_id={}", .{ tcp_ctrl.retrans_count, self.cfg.tcp.max_retrans, pcb_id });
+                        try pushEvent(self, .{
+                            .typ = .err,
+                            .conn = session.connHandle(),
+                            .l3_proto = sessionL3Proto(session),
+                            .l4_proto = .tcp,
+                            .err = types.Error.Timeout,
+                        });
+                        closeTimedOutTcpSession(self, session);
+                        return;
+                    }
+                    tcp_ctrl.retrans_count += 1;
+                    const rto = if (tcp_ctrl.rto > 0) tcp_ctrl.rto * 2 else @as(u64, self.cfg.timers.tcp_init_rto_ms) * 2 * 1_000_000;
+                    tcp_ctrl.rto = rto;
+                    tcp_ctrl.rtx_timer_id = self.timer.schedule(now_ns + rto, .{ .tcp_retransmit = pcb_id }) catch 0;
+                    const syn_meta = send_impl.buildTcpSynMeta(
+                        self.cfg,
+                        sessionL3Proto(session),
+                        session.key.local_port,
+                        session.key.remote_port,
+                        if (session.addr_family == .ipv4) session.key.remote_ip else null,
+                        if (session.addr_family == .ipv6) sessionRemoteIpv6(self, session) else null,
+                    );
+                    setPendingTx(self, syn_meta, null);
                 } else if (session.tcp_state == .established or session.tcp_state == .fin_wait_1 or session.tcp_state == .closing or session.tcp_state == .last_ack) {
                     const tcp_ctrl = self.sessions.getTcpCtrl(session);
                     if (tcp_ctrl.retrans_count >= self.cfg.tcp.max_retrans) {

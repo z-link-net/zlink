@@ -490,6 +490,12 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
     // Bind with the correct interface IP
     self.sessions.bindTcpConnTuple(session, self.cfg.iface.ip, remote_ip, remote_port);
 
+    if (self.arp_cache.getNoLru(remote_ip)) |entry| {
+        if (entry.state == .reachable) {
+            self.sessions.getTcpCtrl(session).dst_mac = entry.mac;
+        }
+    }
+
     setPendingTx(self, send_impl.buildTcpSynMeta(
         self.cfg,
         .ipv4,

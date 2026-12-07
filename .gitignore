@@ -6,6 +6,9 @@
 /perf*
 
 /.claude/
+/.trae/
+/.qoder/
+/.gemini/
 
 /.docs/
 /readme-prompt.md

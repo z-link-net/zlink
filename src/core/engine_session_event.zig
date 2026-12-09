@@ -1,3 +1,4 @@
+//! 引擎会话事件发布。
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");

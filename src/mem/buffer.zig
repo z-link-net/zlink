@@ -1,5 +1,4 @@
-/// 缓冲区模块
-/// Buffer module for network packet data management
+//! 网络数据包缓冲区模块。
 ///
 /// 功能说明：
 /// - 管理网络数据包的内存缓冲区
@@ -18,7 +17,7 @@ const CACHE_LINE_SIZE = 64;
 /// Hot 数据：包处理快速路径频繁访问的字段
 /// 严格对齐到 64 字节 Cache Line，避免伪共享
 pub const PacketBufHot = extern struct {
-    // 8 + 8 + 2 + 2 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 8 + 4 + 20 = 64 bytes
+    // 8 + 8 + 2 + 2 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 8 + 4 + 20 = 64 字节
     buf_addr: [*]u8, // 8 bytes - 数据指针
     ol_flags: u64, // 8 bytes - 硬件卸载标志
     data_off: u16, // 2 bytes - 有效数据偏移
@@ -139,7 +138,9 @@ pub const PacketBuf = extern struct {
         self.completion_cb = null;
     }
 
-    // --- 便捷方法 ---
+    // ============================================================================
+    // 便捷方法
+    // ============================================================================
     /// 获取数据包头部写入位置（返回 data_off 前的可用空间）
     pub fn head(self: *PacketBuf) []u8 {
         return self.buf_addr[self.data_off .. self.data_off + self.data_len];

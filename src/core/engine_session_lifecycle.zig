@@ -1,3 +1,4 @@
+//! 引擎会话生命周期管理。
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");
@@ -57,7 +58,7 @@ pub fn deinitEngine(self: anytype) void {
     for (self.rx.partial_rx, 0..) |_, slot| {
         clearPartialRxSlot(self, slot);
     }
-    // P0-TASK10 懒初始化语义：hot[] 分配后为 undefined，仅高水位 next_free
+    // 历史任务10 懒初始化语义：hot[] 分配后为 undefined，仅高水位 next_free
     // 以下的槽被 initHotOnAlloc 触碰过。裸遍历全数组会在 allocator 复用脏内存
     // 时读到残留/垃圾 in_use，继而以垃圾 slot_index 访问 cold[]（chaos kill
     // 场景实测 panic: index 2863311529 (0xAAAAAAE9) vs len 16384）。
@@ -74,7 +75,7 @@ pub fn deinitEngine(self: anytype) void {
     for (self.rx.rx_rings) |ring_opt| {
         if (ring_opt) |ring| {
             ring.deinit(self.allocator);
-            // No longer destroy(ring) as it's part of rx_ring_storage
+            // 不再销毁 ring，因为它属于 rx_ring_storage 的一部分
         }
     }
     self.allocator.free(self.rx.rx_rings);
@@ -365,14 +366,14 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             self.sessions.getTcpCtrl(session).rcv_nxt,
             tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK,
         );
-        // FIN consumes one sequence number; advance snd_nxt so the client's
-        // ACK (ack_num == our_old_snd_nxt + 1) is accepted without RST.
+        // FIN 消耗一个序列号；推进 snd_nxt，以便客户端的
+        // ACK（ack_num == 我方旧 snd_nxt + 1）会被接受而不会触发 RST。
         self.sessions.getTcpCtrl(session).snd_nxt +%= 1;
         session.snd_nxt = self.sessions.getTcpCtrl(session).snd_nxt;
 
         const close_timeout_ns = @as(u64, self.cfg.timers.tcp_msl_ms) * 2 * 1_000_000;
         _ = self.timer.schedule(self.last_now_ns + close_timeout_ns, .{ .tcp_close_timeout = session.pcb_id }) catch {
-            // If timer scheduling fails (e.g. capacity full), close immediately rather than leaking the session forever in TIME_WAIT
+            // 若定时器调度失败（例如容量已满），立即关闭，避免会话永久停留在 TIME_WAIT 而泄漏
             closeTimedOutTcpSession(self, session);
             return;
         };

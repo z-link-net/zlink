@@ -1,3 +1,4 @@
+//! TX 与统计相关单元测试。
 const support = @import("engine_test_support.zig");
 const std = support.std;
 const types = support.types;
@@ -138,8 +139,8 @@ test "engine: engine stats expose reassembly drops on overlapping ipv4 fragments
     try ingestOneForTest(&engine, frag1[0..]);
     try ingestOneForTest(&engine, frag2[0..]);
 
-    // The fragments have zeroed IP checksum and no OL_RX_CSUM_OK flag,
-    // so the engine drops them before reassembly.  Check rx_dropped_checksum_fail.
+    // 这些分片的 IP 校验和为零且没有 OL_RX_CSUM_OK 标志，
+    // 因此 engine 会在重组前丢弃它们。检查 rx_dropped_checksum_fail。
     const stats = engine.getStats();
     try testing.expect(stats.rx_dropped_checksum_fail >= 1);
 }
@@ -177,10 +178,10 @@ test "engine: engine stats expose tcp flow cache hits and misses" {
 
     const stats = engine.getStats();
     try testing.expect(stats.tcp_flow_cache_misses >= 1);
-    // The first post-handshake frame is a cache miss (inserts into both last_flow and
-    // the hash cache).  The *second* identical frame matches last_flow_conn first
-    // (tcp_last_flow_hits), which fires before the hash cache lookup.  Either a
-    // last_flow hit or a cache hit proves the session lookup shortcut is working.
+    // 握手后的第一帧是缓存未命中（同时插入 last_flow 与
+    // 哈希缓存）。第二个完全相同的帧会先匹配 last_flow_conn
+    // （tcp_last_flow_hits），它在哈希缓存查找之前触发。无论
+    // last_flow 命中还是缓存命中，都能证明会话查找捷径有效。
     try testing.expect(stats.tcp_flow_cache_hits >= 1 or stats.tcp_last_flow_hits >= 1);
 }
 

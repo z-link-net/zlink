@@ -1,4 +1,4 @@
-/// Engine 运行时状态分配与初始化逻辑
+//! Engine 运行时状态分配与初始化逻辑。
 /// Engine runtime state allocation and initialization logic
 const std = @import("std");
 const builtin = @import("builtin");
@@ -240,7 +240,7 @@ pub fn initWithFullIntoFromShared(
     out.shared_session_lookup_ctx = shared_session_lookup_ctx;
 }
 
-/// P0-1: ARP pending_queue 释放回调 thunk，适配 Pool.free 签名
+/// ARP pending_queue 释放回调 thunk，适配 Pool.free 签名（P0-1）
 fn arpPendingFreeThunk(ctx: *anyopaque, pkt: *buffer_mod.PacketBuf) void {
     const pool: *pool_mod.Pool = @ptrCast(@alignCast(ctx));
     pool.free(pkt);

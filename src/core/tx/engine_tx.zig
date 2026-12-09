@@ -1,5 +1,4 @@
-/// Engine TX 路径实现
-/// Engine TX path implementation
+//! Engine TX 路径实现。
 ///
 /// 该模块封装 writeNextTx 的内部帧序列化逻辑。
 ///
@@ -29,8 +28,8 @@ pub const TxFrameMeta = event_mod.TxFrameMeta;
 pub const EventL3Proto = event_mod.EventL3Proto;
 pub const EventL4Proto = event_mod.EventL4Proto;
 
-// Lent TX places the source payload in the headroom of the same UMEM chunk
-// used for the frame. Moving it behind the headers can overlap the source.
+// 借出 TX 把源载荷放在与帧相同的 UMEM 块头部空间。
+// 将其移到头部之后可能与源数据重叠。
 fn copyPayload(dst: []u8, src: []const u8) void {
     if (dst.ptr == src.ptr) return;
     if (@intFromPtr(dst.ptr) < @intFromPtr(src.ptr)) {

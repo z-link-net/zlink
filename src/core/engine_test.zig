@@ -1,6 +1,6 @@
-//! engine test aggregator.
-//! Split by domain to keep each file within the size ratchet; shared imports and
-//! helpers live in engine_test_support.zig.
+//! engine 单元测试聚合器。
+//! 按领域拆分以让各文件保持在行数棘轮内；共享导入与
+//! 辅助函数位于 engine_test_support.zig。
 test "engine: test suite" {
     _ = @import("engine_test_support.zig");
     _ = @import("engine_test_l2l3.zig");

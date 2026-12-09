@@ -1,5 +1,4 @@
-/// ARP协议模块
-/// ARP (Address Resolution Protocol) module
+//! ARP 协议模块。
 ///
 /// 功能说明：
 /// - IP地址到MAC地址的解析
@@ -702,7 +701,7 @@ test "arp: arp header parse" {
     try testing.expectEqual(@as(u8, 4), hdr.plen);
     try testing.expectEqual(ARP_OP_REQUEST, hdr.oper);
 
-    // Ethernet/IPv4 field lengths must be checked before reading SPA/SHA.
+    // 读取 SPA/SHA 之前必须检查以太网/IPv4 字段长度。
     const header = mem.slice(&buf);
     for ([_]usize{ 1, 2, 4, 5 }) |offset| {
         const original = header[offset];

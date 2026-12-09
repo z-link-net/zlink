@@ -1,5 +1,4 @@
-/// SPSC (Single Producer Single Consumer) 无锁环形队列
-/// Single Producer Single Consumer lock-free ring buffer
+//! 单生产者单消费者无锁环形队列。
 ///
 /// 功能说明：
 /// - 单生产者/单消费者的高性能无锁队列

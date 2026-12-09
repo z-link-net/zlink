@@ -1,4 +1,4 @@
-//! RFC 6675 SACK Scoreboard 空洞精确检索引擎
+//! RFC 6675 SACK Scoreboard 空洞精确检索引擎。
 //!
 //! 基于区间合并与二分检索实现高吞吐、大窗口（High-BDP）下的 SACK 记分板。
 //! 将丢包检测与空洞定位复杂度从 O(N) 全链表扫描彻底降低至 O(log N)，
@@ -321,7 +321,7 @@ pub const Scoreboard = struct {
         return c;
     }
 
-    /// RFC 6675/6937 Packet In Flight (Pipe)：
+    /// RFC 6675/6937 在途数据包（Pipe）：
     ///   (snd_nxt - snd_una) - SACKed_bytes - lost_bytes
     /// .retransmitted 段计入在途。结果饱和到 0，防止统计窗口未满时的中间态下溢。
     pub fn flightSize(self: *const Scoreboard, snd_una: u32, snd_nxt: u32) u32 {

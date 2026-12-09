@@ -1,5 +1,4 @@
-/// 会话表公共模块
-/// Session table common module
+//! 会话表公共模块。
 ///
 /// 功能说明：
 /// - 定义会话表的核心通用数据结构和常量
@@ -38,8 +37,8 @@ pub const PortMap = struct {
 
     /// 初始化端口映射
     pub fn init(allocator: std.mem.Allocator, size: u32) !PortMap {
-        // A port is a u16: allocate the complete domain so distinct ports
-        // cannot alias, regardless of the configured listener capacity.
+        // 端口是 u16：分配完整域，使不同端口
+        // 无论监听器容量如何配置都不会别名。
         _ = size;
         const port_count: u32 = @as(u32, std.math.maxInt(core.Port)) + 1;
         const buckets = try allocator.alloc(u32, port_count);
@@ -236,7 +235,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         shards: []Shard,
         /// 空闲链表头指针（复用已释放的槽位）
         free_head: u32,
-        /// 已使用槽位上界（high-water mark）。P0-TASK10 2026-09-09:
+        /// 已使用槽位上界（高水位标记）。历史任务10 2026-09-09:
         /// 原实现在 init 时把 all 槽位串进自由链表 + 全量 memset cold，
         /// 导致 max_sessions 个槽位的物理页在启动瞬间全部提交
         /// （16384 槽 ≈ 16MB/engine；131072 槽 ≈ 500MB/engine）。
@@ -249,7 +248,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         /// 初始化协议表
         pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !Self {
-            // P0-TASK10: 仅预留虚拟地址空间，不触碰物理页。
+            // 历史任务10: 仅预留虚拟地址空间，不触碰物理页。
             // allocator.alloc 不写内存 → 惰性按需提交（Linux demand paging）。
             const hot = try allocator.alloc(THot, max_sessions);
             const cold = try allocator.alloc(TCold, max_sessions);
@@ -301,7 +300,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         }
 
         /// 从空闲链表（复用槽）或高水位光标（新增槽）分配会话槽位。
-        /// P0-TASK10: 高水位槽首次 alloc 时才初始化热数据字段并触碰 cold 页，
+        /// 高水位槽首次 alloc 时才初始化热数据字段并触碰 cold 页，（历史任务 10）
         /// 使物理内存与真实会话数成正比，消除启动即全量提交。
         pub fn alloc(self: *Self) !u32 {
             const idx = self.takeFreeSlot() orelse return core.Error.NoMem;
@@ -327,7 +326,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
         }
 
         /// 初始化（或重置）热数据槽位为待用状态。
-        /// P0-TASK10: 高水位槽的物理页此前从未触碰，内存为 undefined，
+        /// 高水位槽的物理页此前从未触碰，内存为 undefined，（历史任务 10）
         /// 必须用字段默认值整体重置（.= .{}），否则垃圾数据会污染
         /// last_rx_ns/pcb_id/generation/state 等非显式设置字段。
         fn initHotOnAlloc(self: *Self, idx: u32) void {

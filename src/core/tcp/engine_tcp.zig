@@ -1,5 +1,4 @@
-/// Engine TCP 处理实现
-/// Engine TCP handling implementation
+//! Engine TCP 处理实现。
 ///
 /// 该模块封装 TCP 协议处理的核心逻辑，与 Engine 主文件分离。
 /// 所有函数均为包内可见（非 pub），由 engine.zig 调用。
@@ -133,8 +132,8 @@ pub const TcpParsedMeta = struct {
     payload_len: u16,
     /// 流哈希值（用于连接查找加速）
     flow_hash: u32,
-    /// TCP options retained by the batch parser so timestamp/SACK packets do
-    /// not get reclassified as the no-options hot path.
+    /// 批量解析器保留的 TCP 选项，使带时间戳/SACK 的数据包
+    /// 不会被重新归类为无选项热路径。
     sack_permitted: bool = false,
     sack_blocks: [4]tcp_mod.SackBlock = [_]tcp_mod.SackBlock{.{ .left = 0, .right = 0 }} ** 4,
     sack_blocks_len: u8 = 0,
@@ -183,7 +182,7 @@ pub fn handleTcpRx(
         .ipv6 => .ipv6,
     };
 
-    // ── Slow-path trace：受 debug_mode 保护，避免在极速数据面每包产生两次 clock_gettime 系统调用 ──
+    // ── 慢路径追踪：受 debug_mode 保护，避免在极速数据面每包产生两次 clock_gettime 系统调用 ──
     const slow_t0 = if (debug_mode) perfNowNs(self.platform) else 0;
     var slow_conn_id: u64 = 0;
     var slow_tcp_state: u8 = 0;
@@ -203,7 +202,7 @@ pub fn handleTcpRx(
     var fast_session: ?*session_table_mod.Session = provided_session;
 
     if (meta) |m| {
-        // Fast path candidate from Engine
+        // 来自 Engine 的快路径候选
         if (fast_session == null) {
             if (m.flow_hash == self.perf_probe.last_flow_hash) {
                 fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
@@ -220,9 +219,9 @@ pub fn handleTcpRx(
             }
         }
 
-        // Engine fast-parser provides TCP offsets/fields on top of an L2 frame.
-        // Materialize a TcpView from metadata and keep buf anchored at TCP header,
-        // so downstream paths can consume payload_offset exactly once.
+        // Engine 快解析器在 L2 帧之上提供 TCP 偏移/字段。
+        // 根据元数据物化 TcpView，并让 buf 锚定在 TCP 头部，
+        // 这样下游路径可以只消费一次 payload_offset。
         buf.data_off += 14 + 20;
         buf.data_len = m.hlen + m.payload_len;
         tcp = .{
@@ -254,9 +253,9 @@ pub fn handleTcpRx(
         };
     } else {
         const parse_t0 = probeNow(self.platform, debug_mode);
-        // NOTE 2026-08-25: the generic slow path (processFrame ipv4 generic)
-        // already advances data_off to the TCP header before calling
-        // handleTcpRx, so tcp_mod.parse reads the correct header here.
+        // 注意 2026-08-25：通用慢路径（processFrame ipv4 generic）
+        // 在调用 handleTcpRx 之前已经把 data_off 推进到 TCP 头部，
+        // 因此这里的 tcp_mod.parse 会读取正确的头部。
         tcp = try tcp_mod.parse(buf);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_parse_ns, parse_t0);
     }
@@ -283,7 +282,7 @@ pub fn handleTcpRx(
         self.dos_protector.incrementHalfOpen();
     }
 
-    // 更新 slow trace 变量——tcp 解析完成，可获取 flags 和 payload_len
+    // 更新慢路径追踪变量——tcp 解析完成，可获取 flags 和 payload_len
     slow_tcp_flags = tcp.flags;
     slow_packet_len = tcp.payload_len;
     slow_reason = "tcp_parsed";
@@ -352,7 +351,7 @@ pub fn handleTcpRx(
             if (family == .ipv4) {
                 self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
             }
-            // 更新 slow trace——fast path matched session
+            // 更新慢路径追踪——快路径已匹配会话
             slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
             slow_tcp_state = @intFromEnum(session.tcp_state);
             slow_reason = "fast_path";
@@ -374,15 +373,15 @@ pub fn handleTcpRx(
         }
 
         if (ack_only_candidate) {
-            // P0 fix: Don't drop pure ACKs that may be completing the 3-way handshake
-            // on a listener port. These ACKs must reach the SYN cookie verification path
-            // to create the pending accept entry before data packets arrive.
+            // P0 fix: 不要丢弃可能正在监听端口上完成三次握手的纯 ACK。
+            // 这些 ACK 必须到达 SYN cookie 校验路径，
+            // 以便在数据包到达之前创建待处理 accept 表项。
             const has_listener_for_port = self.sessions.findTcpListenerUnified(tcp.hdr.dst_port, family) != null;
             if (!has_listener_for_port) {
                 self.pool.free(buf);
                 return;
             }
-            // else: let this ACK fall through to SYN cookie verification path
+            // 否则：让该 ACK 落入 SYN cookie 校验路径
         }
     }
 
@@ -403,9 +402,9 @@ pub fn handleTcpRx(
             self.perf_probe.tcp_syn_rx_tx_meta_build_calls += 1;
         }
         if (result.event_type == .accept_ready) {
-            // TCP_TW_REUSE: If a new SYN arrives for a tuple currently occupied by a
-            // terminating or TIME_WAIT session, clean up the old session immediately so
-            // the new connection can establish cleanly without port collision.
+            // TCP_TW_REUSE：若某个四元组被正在终止或处于 TIME_WAIT 的会话占用时
+            // 收到新 SYN，立即清理旧会话，
+            // 使新连接能干净建立而不发生端口冲突。
             if (self.cfg.timers.tcp_tw_reuse and family == .ipv4) {
                 if (self.sessions.findTcpConnForPacketFamily(dst_ip, tcp.hdr.dst_port, src_ip, tcp.hdr.src_port, family, null)) |old_s| {
                     if (old_s.tcp_state == .time_wait or old_s.tcp_state == .closed or old_s.tcp_state == .fin_wait_1 or old_s.tcp_state == .fin_wait_2 or old_s.tcp_state == .last_ack or old_s.tcp_state == .closing) {
@@ -498,7 +497,7 @@ pub fn handleTcpRx(
                 if (family == .ipv4) {
                     self.rx.tcp_rx_flow_cache.insert(src_ip, dst_ip, tcp.hdr.src_port, tcp.hdr.dst_port, conn);
                 }
-                // 更新 slow trace——SYN path matched conn
+                // 更新慢路径追踪——SYN 路径已匹配连接
                 slow_conn_id = @as(u64, conn.slot) | (@as(u64, conn.generation) << 32);
                 slow_tcp_state = @intFromEnum(session.tcp_state);
                 slow_reason = "syn_matched";
@@ -581,9 +580,9 @@ pub fn handleTcpRx(
         probeAdd(self.platform, debug_mode, &self.perf_probe.session_lookup_ns, lookup_t0);
     }
 
-    // A listener match on the third handshake ACK is only a classification
-    // result. Let it reach SYN-cookie verification below; only SYN itself is
-    // handled by the listener fast path above.
+    // 第三次握手 ACK 上的监听器匹配只是一个分类
+    // 结果。让它进入下方的 SYN-cookie 校验；只有 SYN 本身
+    // 由上面的监听器快路径处理。
     if (result.event_type == .accept_ready and (tcp.flags & tcp_mod.TCP_FLAG_SYN) != 0) {
         self.pool.free(buf);
         return;
@@ -644,8 +643,8 @@ pub fn handleTcpRx(
                 });
             }
             if (syn_cookie_ok) {
-                // P0 fix: when data arrives before accept() (e.g. HTTP GET in same RX batch as 3-way handshake),
-                // create the zlink connection inline and deliver the data directly.
+                // P0 fix: 当数据在 accept() 之前到达时（例如 HTTP GET 与三次握手在同一 RX 批次中），
+                // 就地创建 zlink 连接并直接投递数据。
                 if (has_payload) {
                     const listener_ctrl = self.sessions.getTcpCtrl(listener_session_found);
                     _ = listener_ctrl.removePendingAccept(
@@ -721,7 +720,7 @@ pub fn handleTcpRx(
 
                         if (outcome.event_type) |ev_typ| {
                             if (ev_typ == .recv_ready and !tcp_ctrl.is_accepted) {
-                                // Connection has not been accepted yet; payload is buffered in queue
+                                // 连接尚未被 accept；载荷已缓存在队列中
                             } else {
                                 pushEventBestEffort(self, .{
                                     .typ = ev_typ,
@@ -802,8 +801,8 @@ pub fn handleTcpRx(
                 return;
             }
 
-            // [REFACTOR] Converge listener flow: if port has a listener but no accepted connection
-            // has been taken via accept(), we drop the packet instead of pushing a "naked payload" event.
+            // [REFACTOR] 统一监听器流程：若端口有监听器但尚未通过 accept()
+            // 取出已接受的连接，则丢弃数据包，而不是推送“裸载荷”事件。
             if (debug_mode and probeEnabled()) {
                 std.log.debug("ZLINK listener packet dropped before conn match tcp_state? flags=0x{x} has_ack={} payload_len={} listener_port={}", .{
                     tcp.flags,

@@ -1,4 +1,4 @@
-/// ZLink - 轻量化协议栈核心库
+//! ZLink 轻量化协议栈核心库。
 /// Lightweight protocol stack core library
 /// ═══════════════════════════════════════════════════════════
 /// 项目定位：
@@ -123,7 +123,9 @@ pub const engine_session_api = @import("core/engine_session_api.zig");
 /// 不要按 core 模块名 engine_session_api 引用，否则内部文件重命名会破坏跨仓契约。
 pub const setPendingTx = engine_session_api.setPendingTx;
 
-// ─── 共享引擎类型 (Phase 2+) — 由 zlstack 共享引擎使用 ─────────────────
+// ============================================================================
+// 共享引擎类型 (Phase 2+) — 由 zlstack 共享引擎使用
+// ============================================================================
 /// 共享流缓存查找结果，包含连接句柄及其所属 shard
 pub const SharedFlowResult = engine.SharedFlowResult;
 /// 跨 shard 流缓存查找回调

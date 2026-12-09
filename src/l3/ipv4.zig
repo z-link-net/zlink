@@ -1,5 +1,4 @@
-/// IPv4网络层模块
-/// IPv4 network layer module
+//! IPv4 网络层模块。
 ///
 /// 功能说明：
 /// - 解析和构建IPv4数据包头
@@ -39,7 +38,7 @@ pub const IPV4_HDR_MAX_SIZE: u16 = 60;
 pub const Ipv4Hdr = packed struct {
     /// 版本(4bit) + 头长度(4bit)
     ver_ihl: u8,
-    /// DSCP(6bit) + ECN(2bit)
+    /// DSCP（6 位）+ ECN（2 位）
     dscp_ecn: u8,
     /// 总长度 (包括头和数据)
     total_len: u16,
@@ -112,7 +111,7 @@ pub fn ecnField(hdr: *const Ipv4Hdr) core.EcnField {
 /// 参数 hdr: IP头指针
 /// 返回: 是否为分片
 pub fn isFragmented(hdr: *const Ipv4Hdr) bool {
-    // parse() already stores fields in native endianness.
+    // parse() 已按本机字节序存储字段。
     const flags = hdr.flags_frag;
     const more_fragments = (flags & 0x2000) != 0;
     const fragment_offset = (flags & 0x1FFF) * 8;
@@ -258,7 +257,7 @@ pub fn writeRaw(out: *[IPV4_HDR_MIN_SIZE]u8, hdr: Ipv4Hdr, use_offload: bool) vo
 /// 传入时校验和字段应已置零
 pub fn computeChecksumBytes(bytes: []const u8) u16 {
     if (bytes.len == 20) {
-        // FAST-PATH: Standard 20-byte IPv4 header (no loop, unrolled 32-bit reads)
+        // FAST-PATH：标准 20 字节 IPv4 头部（无循环，展开的 32 位读取）
         const w0 = std.mem.readInt(u32, bytes[0..4], .big);
         const w1 = std.mem.readInt(u32, bytes[4..8], .big);
         const w2 = std.mem.readInt(u32, bytes[8..12], .big);

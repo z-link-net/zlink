@@ -1,3 +1,4 @@
+//! 引擎会话发送路径。
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");
@@ -242,7 +243,7 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
         const l3_proto = sessionL3Proto(session);
         const frame_len = send_impl.frameLen(l3_proto, .tcp, payload_len);
 
-        // P0-TASK7 2026-09-09: 用户态 TSO（软件 GSO 分段）。
+        // 历史任务7 2026-09-09: 用户态 TSO（软件 GSO 分段）。
         // offload_tx_tso 开启且逻辑发送超过 MSS 时，将 payload 切分为 MSS 帧
         // 批量入队（一次 send 调用 = N 个 TX ring 描述符）。单帧仍保持
         // ≤ MSS ≤ inline cap，后端逐帧投递；语义等价 TCP 分段，且首次
@@ -282,8 +283,8 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
                     .dst_mac = tcp_ctrl.dst_mac,
                 }, conn, session, data[sent .. sent + seg_len]) catch |err| {
                     if (sent == 0) return err;
-                    // Earlier frames have already advanced snd_nxt. Return
-                    // their committed prefix so only the suffix is retried.
+                    // 较早的帧已经推进了 snd_nxt。返回其已提交的前缀，
+                    // 以便只重试剩余后缀。
                     self.stats.tcp_tso_sends += 1;
                     self.stats.tcp_tso_segments += @intCast((sent + seg_cap - 1) / seg_cap);
                     conn_cc.onPacketSent(@intCast(sent), self.last_now_ns);
@@ -367,18 +368,18 @@ pub fn send(self: anytype, conn: ConnHandle, data: []const u8) types.Error!usize
     return types.Error.NotFound;
 }
 
-/// P0-TASK15: build a TCP/UDP frame directly into a caller-provided external
-/// buffer (a shared UMEM lend chunk), advancing protocol state without pushing
-/// to the local TX ring. The caller submits the external buffer to the
-/// physical QueueOwner for zero-copy DMA (`is_inside` fast path).
+/// 直接构建 TCP/UDP 帧到调用方提供的外部（历史任务 15）
+/// 缓冲区（共享 UMEM 借出块），推进协议状态而不推入
+/// 本地 TX 环。调用方将外部缓冲区提交给
+/// 物理 QueueOwner 进行零拷贝 DMA（`is_inside` 快路径）。
 ///
-/// Retransmission safety: TCP frames are mirrored into a pool-backed packet
-/// that is enqueued into the session rtx list. The external chunk is returned
-/// to the lend pool once the TX completes, so rtx must reference an owned
-/// copy. Only single-frame (non-TSO) sends are supported; larger payloads
-/// return NoMem so the caller can fall back to the regular copy path.
+/// 重传安全：TCP 帧会被镜像到由池支撑的数据包中，
+/// 并入队到会话 rtx 列表。外部块在 TX 完成后
+/// 归还到借出池，因此 rtx 必须引用一个自有
+/// 副本。仅支持单帧（非 TSO）发送；更大的载荷
+/// 返回 NoMem，以便调用方回退到常规拷贝路径。
 ///
-/// Returns the total frame length (>= payload + headers) on success.
+/// 成功时返回总帧长（>= 载荷 + 各头部）。
 pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []const u8) types.Error!usize {
     self.perf_probe.engine_send_calls += 1;
     if (payload.len == 0) return types.Error.Invalid;
@@ -398,9 +399,9 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
             self.stats.stage_send_wouldblock += 1;
             return types.Error.WouldBlock;
         }
-        // A lent descriptor owns one chunk. Returning a shorter frame as
-        // success would discard its unsent suffix when the chunk is returned.
-        // Let the caller use the ordinary copy path for split sends instead.
+        // 借出的描述符拥有一个块。若把更短的帧当作成功返回，
+        // 归还块时会丢弃尚未发送的后缀。
+        // 因此分片发送应让调用方改用普通拷贝路径。
         if (chunk_size < payload.len) return types.Error.NotSupported;
         if (!conn_cc.canSend(self.last_now_ns)) {
             self.stats.stage_send_wouldblock += 1;
@@ -409,8 +410,8 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
 
         const payload_len: u16 = @intCast(chunk_size);
         const l3_proto = sessionL3Proto(session);
-        // TSO needs frame segmentation; the external lend path only supports
-        // one contiguous frame, so fall back to the copy path.
+        // TSO 需要分段；外部借出路径只支持单个连续帧，
+        // 因此回退到拷贝路径。
         // ZL-04: 外部缓冲路径同样受协商 MSS 约束
         const ext_seg_cap: u16 = if (tcp_ctrl.snd_mss > 0)
             @min(helpers.tsoSegmentPayload(self.cfg), tcp_ctrl.snd_mss)
@@ -438,17 +439,17 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
             .tcp_ack_num = tcp_ctrl.rcv_nxt,
             .dst_mac = tcp_ctrl.dst_mac,
         };
-        // Reserve the pool mirror for retransmission before building the
-        // external frame. TCP state must not advance without it: on completion
-        // the chunk is returned to the lend pool and may be overwritten.
+        // 构建外部帧之前先预留用于重传的池镜像。
+        // 没有它 TCP 状态不能推进：完成时
+        // 该块会归还到借出池并可能被覆盖。
         const mirror = self.allocPacket(frame_len) catch {
             self.stats.pool_alloc_failures += 1;
             return types.Error.NoMem;
         };
         var mirror_owned = true;
         errdefer if (mirror_owned) self.getPool().free(mirror);
-        // Allocation must precede serialization: the source can overlap this
-        // output chunk, so a later allocation failure cannot safely retry it.
+        // 分配必须先于序列化：源数据可能与本输出块重叠，
+        // 因此稍后分配失败时无法安全重试。
         _ = try tx_impl.serializeTx(out_buf[0..frame_len], meta, payload[0..payload_len], self.cfg, &self.arp_cache);
         mirror.data_off = 0;
         mirror.data_len = frame_len;
@@ -462,9 +463,9 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
 
         const is_first = tcp_ctrl.rtx_list == null;
         tcp_rtx.enqueueRtx(tcp_ctrl, mirror, meta.tcp_seq_num, self.getPool(), self.last_now_ns);
-        // enqueueRtx retains its own reference. The external frame does not
-        // enter the normal TX ring, so no completion will release the
-        // allocator's original reference on our behalf.
+        // enqueueRtx 会保留自己的引用。外部帧不会进入
+        // 常规 TX 环，因此不会有完成事件替我们释放
+        // 分配器的原始引用。
         mirror_owned = false;
         self.getPool().free(mirror);
         tcp_ctrl.snd_nxt +%= payload_len;
@@ -486,8 +487,8 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
             .l4_proto = meta.l4_proto,
             .writable_bytes = payload_len,
         }) catch {
-            // The external frame and RTX mirror are already committed. The
-            // event queue accounts the drop; retrying would duplicate data.
+            // 外部帧和 RTX 镜像已经提交。事件队列会
+            // 记录该丢弃；重试会导致数据重复。
             swallowed.note(.event_push);
         };
         conn_cc.onPacketSent(@intCast(chunk_size), self.last_now_ns);
@@ -520,8 +521,8 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
     return types.Error.NotFound;
 }
 
-/// Select the IPv4 neighbor for UDP. A matching explicit route wins when
-/// at least as specific as the configured connected network.
+/// 为 UDP 选择 IPv4 邻居。当匹配的显式路由
+/// 至少与已配置的直连网络一样精确时，优先采用该路由。
 pub fn udpNextHop(self: anytype, dst_ip: types.Ipv4Addr) types.Error!types.Ipv4Addr {
     const mask = self.cfg.iface.netmask;
     const inverse = ~mask;
@@ -536,8 +537,8 @@ pub fn udpNextHop(self: anytype, dst_ip: types.Ipv4Addr) types.Error!types.Ipv4A
     if (self.cfg.iface.gw) |gateway| {
         if (gateway != 0) return gateway;
     }
-    // Preserve the historic direct lookup for configurations without a
-    // gateway or routing entry (including the default zero netmask).
+    // 对没有网关或路由项（包括默认零掩码）的配置，
+    // 保留历史的直接查找行为。
     return dst_ip;
 }
 

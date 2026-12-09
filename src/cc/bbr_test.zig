@@ -1,4 +1,4 @@
-//! BBR 拥塞控制与 Packet Pacing 单元测试套件
+//! BBR 拥塞控制与 Packet Pacing 单元测试套件。
 
 const std = @import("std");
 const testing = std.testing;

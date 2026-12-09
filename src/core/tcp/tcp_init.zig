@@ -1,3 +1,4 @@
+//! TCP 初始化辅助。
 const std = @import("std");
 const types = @import("../types.zig");
 const session_table_mod = @import("../../session/table.zig");

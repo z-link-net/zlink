@@ -1,5 +1,4 @@
-/// 内存池模块
-/// Memory pool module for buffer management
+//! 缓冲区内存池模块。
 ///
 /// 功能说明：
 /// - 高效的缓冲区内存池管理
@@ -391,10 +390,10 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
         pub fn available(self: *const Self) u32 {
             if (!self.initialized) return @intCast(self.buffers.len);
             const capacity: u32 = @intCast(self.buffers.len);
-            // Diagnostics must not bring down the daemon when a concurrent
-            // owner exposes a transient accounting mismatch.  A negative
-            // availability is reported as zero; allocation/free accounting
-            // remains visible through total_allocs/total_frees.
+            // 并发所有者暴露瞬时记账不一致时，诊断不能
+            // 让守护进程崩溃。负的可用量按零上报；
+            // 分配/释放记账仍可通过
+            // total_allocs/total_frees 观察。
             return if (self.allocated_count >= capacity)
                 0
             else
@@ -533,18 +532,18 @@ pub const Pool = struct {
         return true;
     }
 
-    /// Validate both PacketBuf metadata identity and its complete data range.
-    /// A pointer into a slab allocation is not sufficient: metadata must be
-    /// the exact slot metadata, buf_addr the exact slot data start, and the
-    /// requested range must remain inside that slot.
+    /// 同时校验 PacketBuf 元数据身份及其完整数据范围。
+    /// 仅指向 slab 分配的指针并不充分：元数据必须是
+    /// 精确的槽元数据，buf_addr 必须是精确的槽数据起点，
+    /// 且请求范围必须保持在该槽内。
     pub fn validatePacketData(self: *const Pool, buf: *const buffer.Buffer) bool {
         return validateDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf) or
             validateDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf) or
             validateDataInSlab(BUFFER_SIZE_256, &self.slab_256, buf);
     }
 
-    /// Legacy ownership check retained for ABI paths that validate only the
-    /// backing data pointer. App recv paths must use validatePacketData.
+    /// 为仅校验后备数据指针的 ABI 路径保留的旧所有权检查。
+    /// App 接收路径必须使用 validatePacketData。
     pub fn ownsPacketData(self: *const Pool, buf: *const buffer.Buffer) bool {
         return ownsDataInSlab(BUFFER_SIZE_2048, &self.slab_2048, buf) or
             ownsDataInSlab(BUFFER_SIZE_512, &self.slab_512, buf) or

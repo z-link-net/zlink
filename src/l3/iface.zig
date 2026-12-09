@@ -1,5 +1,4 @@
-/// 网络接口定义模块
-/// Network interface definition module
+//! 网络接口定义模块。
 ///
 /// 功能说明：
 /// - 定义网络接口结构体

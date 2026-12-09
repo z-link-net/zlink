@@ -1,5 +1,4 @@
-/// ZLink 性能探针测试
-/// ZLink performance probe tests
+//! ZLink 性能探针测试。
 ///
 /// 目标：
 /// - 仅覆盖当前稳定 API 的真实调用路径
@@ -131,27 +130,29 @@ fn runProbe(
     };
 }
 
-// ─── 以太网帧解析 ──────────────────────────────────────────────────────────────
+// ============================================================================
+// 以太网帧解析
+// ============================================================================
 
 // 性能探针：以太网帧解析基线
 test "perf: ethernet frame parse" {
     // 构造一个合法的以太网帧缓冲区（head=0，len=64）
     var raw: [64]u8 = [_]u8{0} ** 64;
-    // dst MAC
+    // 目的 MAC
     raw[0] = 0x00;
     raw[1] = 0x11;
     raw[2] = 0x22;
     raw[3] = 0x33;
     raw[4] = 0x44;
     raw[5] = 0x55;
-    // src MAC
+    // 源 MAC
     raw[6] = 0x66;
     raw[7] = 0x77;
     raw[8] = 0x88;
     raw[9] = 0x99;
     raw[10] = 0xAA;
     raw[11] = 0xBB;
-    // ethertype IPv4 (big-endian)
+    // 以太类型 IPv4（大端）
     raw[12] = 0x08;
     raw[13] = 0x00;
 
@@ -174,7 +175,9 @@ test "perf: ethernet frame parse" {
     try std.testing.expect(result.iterations > 0);
 }
 
-// ─── IPv4 头解析 ───────────────────────────────────────────────────────────────
+// ============================================================================
+// IPv4 头解析
+// ============================================================================
 
 // 性能探针：IPv4 头解析基线
 test "perf: ipv4 header parse" {
@@ -218,7 +221,9 @@ test "perf: ipv4 header parse" {
     try std.testing.expect(result.iterations > 0);
 }
 
-// ─── TCP 头写入 + 解析往返 ───────────────────────────────────────────────────────
+// ============================================================================
+// TCP 头写入 + 解析往返
+// ============================================================================
 
 test "perf: tcp write+parse roundtrip" {
     var storage: [128]u8 = undefined;
@@ -252,7 +257,9 @@ test "perf: tcp write+parse roundtrip" {
     try std.testing.expect(result.iterations > 0);
 }
 
-// ─── Session 表查找 ───────────────────────────────────────────────────────────
+// ============================================================================
+// Session 表查找
+// ============================================================================
 
 // 性能探针：Session 表按端口查找
 test "perf: session table lookup by port" {
@@ -360,7 +367,9 @@ test "perf: route table lookup large" {
     try runRouteLookupBenchmark("RouteTable lookup (large)", 4096, 500_000);
 }
 
-// ─── 内存拷贝基准（参照基线） ──────────────────────────────────────────────────
+// ============================================================================
+// 内存拷贝基准（参照基线）
+// ============================================================================
 
 test "perf: memcpy 64 bytes baseline" {
     const size = 64;
@@ -403,25 +412,25 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
         tcp_ctrl.rcv_wnd = 65535;
         tcp_ctrl.snd_una = 1;
         tcp_ctrl.snd_nxt = 1;
-        // Exercise the SACK-enabled fast path (FP_MASK_STABLE_SACK): modern OS stacks
-        // always negotiate SACK in the handshake; this is the production-representative path.
+        // 走启用 SACK 的快路径（FP_MASK_STABLE_SACK）：现代 OS 协议栈
+        // 在握手中总会协商 SACK；这是具有生产代表性的路径。
         tcp_ctrl.sack_permitted = true;
         server.sessions.bindTcpConnTuple(session, 0xC0A80102, 0xC0A80101, 12345);
         zlink.engine_tcp.updateFastPathMask(session, tcp_ctrl);
         zlink.engine_tcp.buildAckTemplate(&server, session, .ipv4);
     }
 
-    // Pre-allocate a large chunk of payload to avoid overhead
+    // 预分配大块载荷以避免开销
     var payload: [1400]u8 = [_]u8{'X'} ** 1400;
 
     const iterations = 100_000;
     const total_bytes = iterations * payload.len;
 
-    // To prevent pool exhaustion, we must drain the SPSC ring.
-    // We can simulate an application reading from the ring continuously.
+    // 为避免内存池耗尽，必须排空 SPSC 环。
+    // 我们可以模拟应用持续从环中读取。
     server.resetPerfProbe();
 
-    // Pre-allocate and pre-build packets to remove build overhead from timing
+    // 预分配并预构建数据包，从计时中移除构建开销
     const prebuilt_count = 4096;
     var prebuilt_pkts = try testing.allocator.alloc(*zlink.buffer.PacketBuf, prebuilt_count);
     defer testing.allocator.free(prebuilt_pkts);
@@ -468,7 +477,7 @@ test "perf: tcp rx throughput (spsc_ring + ooo assembly)" {
     const orig_data_len = prebuilt_pkts[0].data_len;
     var i: usize = 0;
 
-    // Start timing BOTH pure stack and full flow
+    // 同时开始计时纯协议栈与完整流程
     var ingest_total_ns: u64 = 0;
     const start_ns = PerfTimer.nowNs();
 
@@ -852,7 +861,9 @@ test "perf: tcp rx multi-conn stress" {
     std.debug.print("  throughput : {d} pkts/s\n", .{(total_iterations * 1_000_000_000) / total_ns});
 }
 
-// ─── UDP RX Throughput ───────────────────────────────────────────────────────
+// ============================================================================
+// UDP RX 吞吐量
+// ============================================================================
 
 test "perf: udp rx throughput" {
     var server = try zlink.Engine.init(std.testing.allocator, zlink.defaultConfig());

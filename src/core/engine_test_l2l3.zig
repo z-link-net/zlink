@@ -1,3 +1,4 @@
+//! L2/L3 协议处理单元测试。
 const support = @import("engine_test_support.zig");
 const std = support.std;
 const types = support.types;
@@ -391,10 +392,10 @@ test "engine: engine ingestFrame responds to icmpv6 neighbor solicitation with n
     frame[55] = 0; // Code: 0
     frame[56] = 0; // Checksum placeholder
     frame[57] = 0;
-    // bytes 58..62: reserved (0)
-    // bytes 62..78: target address (my_ipv6)
+    // 字节 58..62：保留（0）
+    // 字节 62..78：目标地址（my_ipv6）
     @memcpy(frame[62..78], &my_ipv6);
-    // bytes 78..86: Option 1 Source Link-Layer Address Option
+    // 字节 78..86：选项 1 源链路层地址选项
     frame[78] = 1; // Option Type 1
     frame[79] = 1; // Option Len 1 (8 bytes)
     @memcpy(frame[80..86], &peer_mac);
@@ -700,7 +701,7 @@ test "engine: engine ingestFrame keeps recv_ready for payload-bearing tcp ack" {
     const conn = try engine.accept(listener);
     _ = engine.pollEvent();
 
-    // After accept, rcv_nxt = 2 (SYN seq=1 + 1).  Subsequent packets must use seq=2.
+    // accept 之后 rcv_nxt = 2（SYN seq=1 + 1）。后续数据包必须使用 seq=2。
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
@@ -811,8 +812,8 @@ test "engine: engine ingestFrame ignores ack-only tcp packet for an existing con
     const conn = try engine.accept(listener);
     _ = engine.pollEvent();
 
-    // After accept, rcv_nxt = 2. This ACK (seq=2) completes the three-way handshake
-    // (syn_received -> established), producing a .connected event.
+    // accept 之后 rcv_nxt = 2。这个 ACK（seq=2）完成三次握手
+    // （syn_received -> established），产生 .connected 事件。
     const frame = [_]u8{
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
         0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
@@ -859,7 +860,7 @@ test "engine: engine ingestFrame can classify tcp fin for an existing connection
 
     try ingestOneForTest(&engine, frame[0..]);
 
-    // FIN|ACK on an established accepted connection emits the terminal event.
+    // 已建立且已 accept 的连接收到 FIN|ACK 时发出终止事件。
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.closed, ev.typ);
     try testing.expect(ev.conn != null);
@@ -942,9 +943,9 @@ test "engine: engine ingestFrame accepts minimal ARP ethernet frame" {
 
     try ingestOneForTest(&engine, frame[0..]);
 
-    // ARP frames are processed internally (cache update, potential reply) but
-    // may not increment rx_frames if the frame is too short (<60B Ethernet min).
-    // Just verify the engine doesn't crash and stats exist.
+    // ARP 帧在内部处理（更新缓存、可能回复），但
+    // 若帧太短（小于 60 字节以太网最小值），可能不会增加 rx_frames。
+    // 仅验证 engine 不崩溃且统计存在。
     try testing.expect(engine.pollEvent() == null);
     const arp_stats = engine.getStats();
     _ = arp_stats;
@@ -999,8 +1000,8 @@ test "engine: ARP validates sender and replies to address probes without learnin
     try ingestOneForTest(&engine, &frame);
     try testing.expect(engine.getArpCache().getNoLru(0xc0000202) != null);
 
-    // A full TX ring retains its previous packet but must release each new
-    // reply as well as the received frame.
+    // 满的 TX 环会保留其原有数据包，但必须释放每个新
+    // 应答以及收到的帧。
     std.mem.writeInt(u16, frame[20..22], 1, .big);
     try ingestOneForTest(&engine, &frame);
     const available = engine.getPool().available();

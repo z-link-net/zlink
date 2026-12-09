@@ -1,5 +1,4 @@
-/// Engine 单元测试
-/// Engine unit tests
+//! Engine 单元测试公共支持。
 ///
 /// 该文件包含 Engine 的所有测试用例。
 /// 测试通过公开的 API 访问 Engine 功能。

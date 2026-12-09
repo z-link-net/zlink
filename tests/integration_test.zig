@@ -1,5 +1,4 @@
-/// ZLink 集成测试
-/// ZLink integration tests
+//! ZLink 集成测试。
 ///
 /// 目标：
 /// - 围绕当前 Engine 主边界验证最小闭环行为
@@ -415,8 +414,8 @@ test "integration: tcp bare payload drops on unaccepted listener" {
     try ingestOne(&server, client_tx[0..syn_frame_len]);
     try testing.expect(server.pollEvent() == null);
 
-    // DONT accept the connection on the server.
-    // Instead, let the client get a SYN-ACK manually (we force server to send it)
+    // 不要在服务端 accept 该连接。
+    // 而是让客户端手动获得 SYN-ACK（我们强制服务端发送它）
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
     try testing.expect(syn_ack_frame_len > 0);
@@ -444,12 +443,12 @@ test "integration: tcp bare payload drops on unaccepted listener" {
     );
     std.mem.writeInt(u16, ack_payload_frame[50..52], tcp_checksum, .big);
 
-    // Server has a listener, but NO accepted conn.
-    // We send an ACK+Payload packet to the server.
+    // 服务端有监听器，但没有已 accept 的连接。
+    // 我们向服务端发送 ACK+Payload 数据包。
     try ingestOne(&server, ack_payload_frame[0 .. 14 + 20 + 20 + payload.len]);
 
-    // Expect NO events to be generated. The packet should be silently dropped
-    // or just update pending state, but NOT emit naked recv_ready.
+    // 预期不产生任何事件。数据包应被静默丢弃
+    // 或仅更新待处理状态，但绝不发出裸 recv_ready。
     const unexpected_ev = server.pollEvent();
     if (unexpected_ev != null) {
         std.debug.print("UNEXPECTED EVENT: {any}\n", .{unexpected_ev});
@@ -525,7 +524,7 @@ test "integration: tcp state machine basic transitions" {
     seedArp(&client, 0xC0A80101, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 });
     seedArp(&server, 0xC0A80102, [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02 });
 
-    // Server: LISTEN
+    // 服务端：LISTEN
     const listener = try server.listen(80);
     if (server.sessions.findTcpListenerByLocalPortFamily(80, .ipv4)) |session| {
         try testing.expectEqual(zlink.TcpState.listen, session.tcp_state);
@@ -533,7 +532,7 @@ test "integration: tcp state machine basic transitions" {
         return error.TestUnexpectedResult;
     }
 
-    // Client: SYN_SENT
+    // 客户端：SYN_SENT
     const conn = try client.connect(0xC0A80101, 80);
     if (client.sessions.getByConnHandle(conn)) |session| {
         try testing.expectEqual(zlink.TcpState.syn_sent, session.tcp_state);
@@ -544,14 +543,14 @@ test "integration: tcp state machine basic transitions" {
     var client_tx: [1518]u8 = undefined;
     const syn_frame_len = try client.writeNextTx(&client_tx);
 
-    // Server recv SYN -> sends SYN-ACK
+    // 服务端收到 SYN -> 发送 SYN-ACK
     try ingestOne(&server, client_tx[0..syn_frame_len]);
     try testing.expect(server.pollEvent() == null);
 
     var server_tx: [1518]u8 = undefined;
     const syn_ack_frame_len = try server.writeNextTx(&server_tx);
 
-    // Client recv SYN-ACK -> ESTABLISHED
+    // 客户端收到 SYN-ACK -> ESTABLISHED
     try ingestOne(&client, server_tx[0..syn_ack_frame_len]);
     if (client.sessions.getByConnHandle(conn)) |session| {
         try testing.expectEqual(zlink.TcpState.established, session.tcp_state);
@@ -560,11 +559,11 @@ test "integration: tcp state machine basic transitions" {
     const connect_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.connected, connect_ev.typ);
 
-    // The client engine also queued its local ACK; the test injects the
-    // wire-derived cookie ACK below, so discard the engine-generated one.
+    // 客户端引擎也排队了本地 ACK；测试会在下面注入
+    // 来自网络的 cookie ACK，因此丢弃引擎生成的 ACK。
     _ = try client.writeNextTx(&client_tx);
 
-    // Server verifies ACK, then exposes an already established passive connection.
+    // 服务端校验 ACK，然后暴露一个已建立的被动连接。
     const ack_frame = try makeIpv4HandshakeAck(client_tx[0..syn_frame_len], server_tx[0..syn_ack_frame_len], "");
     try ingestOne(&server, ack_frame[0..54]);
     const accept_ready_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
@@ -578,9 +577,11 @@ test "integration: tcp state machine basic transitions" {
         return error.TestUnexpectedResult;
     }
 
-    // --- CLOSING PHASE ---
+    // ============================================================================
+    // 关闭阶段
+    // ============================================================================
 
-    // Client initiates close -> FIN_WAIT_1
+    // 客户端发起关闭 -> FIN_WAIT_1
     try client.close(conn);
     if (client.sessions.getByConnHandle(conn)) |session| {
         try testing.expectEqual(zlink.TcpState.fin_wait_1, session.tcp_state);
@@ -588,7 +589,7 @@ test "integration: tcp state machine basic transitions" {
 
     const fin_frame_len = try client.writeNextTx(&client_tx);
 
-    // Server recv FIN -> CLOSE_WAIT
+    // 服务端收到 FIN -> CLOSE_WAIT
     try ingestOne(&server, client_tx[0..fin_frame_len]);
     if (server.sessions.getByConnHandle(server_conn)) |session| {
         try testing.expectEqual(zlink.TcpState.close_wait, session.tcp_state);
@@ -596,21 +597,21 @@ test "integration: tcp state machine basic transitions" {
     const close_ev = server.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.closed, close_ev.typ);
 
-    // Server sends ACK for FIN -> Client enters FIN_WAIT_2
+    // 服务端为 FIN 发送 ACK -> 客户端进入 FIN_WAIT_2
     const fin_ack_len = try server.writeNextTx(&server_tx);
     try ingestOne(&client, server_tx[0..fin_ack_len]);
     if (client.sessions.getByConnHandle(conn)) |session| {
         try testing.expectEqual(zlink.TcpState.fin_wait_2, session.tcp_state);
     }
 
-    // Server calls close -> LAST_ACK
+    // 服务端调用 close -> LAST_ACK
     try server.close(server_conn);
     if (server.sessions.getByConnHandle(server_conn)) |session| {
         try testing.expectEqual(zlink.TcpState.last_ack, session.tcp_state);
     }
     const srv_fin_len = try server.writeNextTx(&server_tx);
 
-    // Client recv FIN -> TIME_WAIT
+    // 客户端收到 FIN -> TIME_WAIT
     try ingestOne(&client, server_tx[0..srv_fin_len]);
     if (client.sessions.getByConnHandle(conn)) |session| {
         try testing.expectEqual(zlink.TcpState.time_wait, session.tcp_state);
@@ -618,10 +619,10 @@ test "integration: tcp state machine basic transitions" {
     const cli_close_ev = client.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.closed, cli_close_ev.typ);
 
-    // Client sends ACK for FIN
+    // 客户端为 FIN 发送 ACK
     const last_ack_len = try client.writeNextTx(&client_tx);
 
-    // Server recv ACK -> CLOSED
+    // 服务端收到 ACK -> CLOSED
     try ingestOne(&server, client_tx[0..last_ack_len]);
     try testing.expectEqual(null, server.sessions.getByConnHandle(server_conn)); // Handle is invalidated and cleaned up
 }
@@ -1111,14 +1112,14 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     var server = try zlink.Engine.init(testing.allocator, zlink.defaultConfig());
     defer server.deinit();
 
-    // Server listens
+    // 服务端监听
     _ = try server.listen(8080);
 
-    // Create a mock established connection
+    // 创建一个模拟的已建立连接
     const conn = try server.createAcceptedTcp(8080);
     try server.setTcpRecvNext(conn, 1000);
 
-    // Send seq=2000 (length=4)
+    // 发送 seq=2000（长度=4）
     const pkt2000 = try makeIpv4TcpFrameEx(
         .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
         .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
@@ -1134,7 +1135,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     try ingestOne(&server, pkt2000[0..58]);
     try testing.expect(server.pollEvent() == null); // No event, buffered
 
-    // Send seq=1004 (length=996) to fill gap
+    // 发送 seq=1004（长度=996）以填补空洞
     var large_payload: [996]u8 = [_]u8{'A'} ** 996;
     const pkt1004 = try makeIpv4TcpFrameLarge(
         .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
@@ -1151,7 +1152,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     try ingestOne(&server, pkt1004[0..1050]);
     try testing.expect(server.pollEvent() == null); // Still a gap at 1000
 
-    // Send seq=1000 (length=4) to close gap
+    // 发送 seq=1000（长度=4）以闭合空洞
     const pkt1000 = try makeIpv4TcpFrameEx(
         .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 },
         .{ 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb },
@@ -1166,7 +1167,7 @@ test "integration: tcp ooo assembly and spsc ring delivery" {
     );
     try ingestOne(&server, pkt1000[0..58]);
 
-    // Should trigger recv_ready with 4 + 996 = 1000 bytes, plus the 2000 seq (4 bytes), total 1004!
+    // 应触发 recv_ready，包含 4 + 996 = 1000 字节，加上 seq=2000 的 4 字节，共 1004！
     const ev_ready = server.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(zlink.EventType.recv_ready, ev_ready.typ);
     try testing.expectEqual(@as(u32, 1004), ev_ready.readable_bytes);
@@ -1234,7 +1235,7 @@ test "integration: tcp syn flood defense" {
     var prng = std.Random.DefaultPrng.init(0);
     const rng = prng.random();
 
-    // Send 10,000 SYNs from random IPs (100,000 takes too long in zig test -O Debug)
+    // 从随机 IP 发送 10,000 个 SYN（100,000 个在 zig test -O Debug 下太慢）
     var i: u32 = 0;
     while (i < 10000) : (i += 1) {
         const src_ip = rng.int(u32);
@@ -1254,14 +1255,14 @@ test "integration: tcp syn flood defense" {
         );
         try ingestOne(&server, syn_frame[0..54]);
 
-        // Discard the accept_ready event
+        // 丢弃 accept_ready 事件
         _ = server.pollEvent();
 
-        // Drain tx_ring periodically so pool doesn't run out of memory
+        // 周期性排空 tx_ring，避免池内存耗尽
         var tmp_tx: [1024]*zlink.buffer.PacketBuf = undefined;
         const n = server.flushTx(&tmp_tx);
 
-        // Check one SYN-ACK packet on the last iteration
+        // 在最后一次迭代检查一个 SYN-ACK 数据包
         if (i == 9999 and n > 0) {
             const syn_ack_pkt = tmp_tx[0];
             const eth = try zlink.ethernet.parse(syn_ack_pkt);
@@ -1282,10 +1283,10 @@ test "integration: tcp syn flood defense" {
         }
     }
 
-    // Verify no sessions were allocated
+    // 验证没有分配任何会话
     const allocated_sessions = server.countActiveNonListenerSessions();
     try testing.expectEqual(@as(u32, 0), allocated_sessions);
 
-    // Verify tx_frames is 10,000
+    // 验证 tx_frames 为 10,000
     try testing.expectEqual(@as(u64, 10000), server.stats.tx_frames);
 }

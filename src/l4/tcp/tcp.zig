@@ -1,5 +1,4 @@
-/// TCP传输层模块
-/// TCP transport layer module
+//! TCP 传输层模块。
 ///
 /// 功能说明：
 /// - 解析和构建TCP段

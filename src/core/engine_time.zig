@@ -1,5 +1,4 @@
-/// Engine 时间管理实现
-/// Engine time management implementation
+//! Engine 时间管理实现。
 ///
 /// 该模块封装 advance / nextDeadline / scheduleCustomDeadline 的逻辑。
 ///
@@ -40,10 +39,10 @@ pub fn poll(timer: *timer_mod.Timer, now_ns: u64) AdvanceResult {
     return pollBounded(timer, now_ns, 16);
 }
 
-/// Bounded timer polling for callers that must yield between protocol stages.
-/// The timer wheel still advances to `now_ns`; only the number of fired entries
-/// materialized into this round is capped. Remaining fired entries stay queued
-/// for the next poll, preserving timer ownership and event ordering.
+/// 为需要在协议阶段之间让出的调用方提供有界定时器轮询。
+/// 时间轮仍会推进到 `now_ns`；只有本轮物化的到期条目数量
+/// 受到限制。其余到期条目继续排队等待下次轮询，
+/// 从而保持定时器所有权与事件顺序。
 pub fn pollBounded(timer: *timer_mod.Timer, now_ns: u64, timer_budget: usize) AdvanceResult {
     // 不使用 `AdvanceResult{ .new_deadline = undefined }` 初始化，否则 Zig 会生成 memset
     // 清零整个 AdvanceResult（约 1-2 KB，含 [16]Event 与 [16]timer_mod.Event 数组）。

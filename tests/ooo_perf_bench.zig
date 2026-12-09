@@ -1,5 +1,4 @@
-/// TCP 乱序（Out-of-Order）性能基准测试
-///
+//! TCP 乱序（Out-of-Order）性能基准测试。
 /// 比较三种乱序重组模式的性能：
 /// - Linked List（链表模式，O(N) 复杂度）
 /// - Fast Slots（快速槽位模式，O(1) 复杂度）

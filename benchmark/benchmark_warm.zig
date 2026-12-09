@@ -313,7 +313,7 @@ test "benchmark_warm: warm_udp_tx" {
 
 fn buildTcpFrame(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, seq: u32, ack: u32) [64]u8 {
     var frame: [64]u8 = [_]u8{0} ** 64;
-    // Ethernet
+    // 以太网
     frame[12] = 0x08;
     frame[13] = 0x00;
     // IPv4

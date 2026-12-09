@@ -1,4 +1,4 @@
-/// Engine 协议栈顶层门面（Facade）
+//! Engine 协议栈顶层门面（Facade）。
 /// Protocol stack top-level facade
 const std = @import("std");
 const builtin = @import("builtin");
@@ -196,7 +196,7 @@ pub const Engine = struct {
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
-    /// Owner-thread-only global ARP probe throttle, in monotonic nanoseconds.
+    /// 仅限属主线程的全局 ARP 探测节流，单位为单调纳秒。
     arp_probe_next_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
     dos_protector: dos_protection.DosProtector = .{ .config = .{} },
@@ -438,9 +438,9 @@ pub const Engine = struct {
         }
         try self.pushEvent(.{ .typ = .recv_ready, .l3_proto = .ipv6, .l4_proto = .icmpv6, .readable_bytes = buf.data_len });
     }
-    /// Queue at most one ARP probe per engine per 100 ms. This owner-thread
-    /// primitive does not retain a UDP datagram or publish neighbour updates.
-    /// The caller must drive TX and route replies before enabling it.
+    /// 每个 engine 每 100 ms 最多排队一个 ARP 探测。这个仅限属主线程的
+    /// 原语不会保留 UDP 数据报，也不会发布邻居更新。
+    /// 调用方必须先驱动 TX 并路由应答，然后才能启用它。
     pub fn requestArp(self: *Engine, target: types.Ipv4Addr, now_ns: u64) types.Error!bool {
         if (target == 0 or target == 0xffffffff) return types.Error.Invalid;
         if (now_ns < self.arp_probe_next_ns) return false;
@@ -482,8 +482,8 @@ pub const Engine = struct {
             curr = next;
         }
     }
-    // sendIcmpUnreachable: removed dead code (was empty stub, never called).
-    // If ICMP Unreachable support is needed in the future, implement in engine_icmp.zig.
+    // sendIcmpUnreachable：已删除死代码（原为空桩，从未被调用）。
+    // 将来若需要 ICMP Unreachable 支持，请在 engine_icmp.zig 中实现。
 
     // MARK: - 时间推进
     pub fn advance(self: *Engine, now_ns: u64) types.Error!void {
@@ -671,7 +671,7 @@ pub const Engine = struct {
     pub fn getDefaultRouter(self: *const Engine) ?icmpv6_mod.DefaultRouter {
         return self.ndp_cache.getDefaultRouter(self.last_now_ns);
     }
-    /// Returns true if the engine was configured with a local IPv6 address.
+    /// 当 engine 配置了本地 IPv6 地址时返回 true。
     pub fn hasIpv6(self: *const Engine) bool {
         return self.cfg.ipv6_addr != null;
     }

@@ -1,5 +1,4 @@
-/// NewReno 拥塞控制模块
-/// NewReno congestion control module
+//! NewReno 拥塞控制模块。
 ///
 /// 功能说明：
 /// - 实现 TCP NewReno 拥塞控制算法

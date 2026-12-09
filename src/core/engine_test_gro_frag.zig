@@ -1,3 +1,4 @@
+//! GRO 与分片相关单元测试。
 const support = @import("engine_test_support.zig");
 const std = support.std;
 const types = support.types;
@@ -578,7 +579,7 @@ test "engine: engine connect syn carries mss and window scale options" {
     try testing.expectEqualSlices(u8, &[_]u8{ 0x02, 0x04, 0x05, 0xB4 }, frame_buf[opt_off .. opt_off + 4]);
     try testing.expectEqual(@as(u8, 0x03), frame_buf[opt_off + 5]); // WS kind
     try testing.expectEqual(engine.cfg.tcp.rcv_wscale, frame_buf[opt_off + 7]);
-    // data offset = (20 + 12) / 4 = 8 words
+    // 数据偏移 = (20 + 12) / 4 = 8 个字
     try testing.expectEqual(@as(u8, 8), frame_buf[14 + 20 + 12] >> 4);
 }
 
@@ -1046,7 +1047,7 @@ test "engine: UDP off-link destination uses gateway MAC but preserves destinatio
     try testing.expectEqualSlices(u8, &gateway_mac, frame[0..6]);
     try testing.expectEqual(@as(u32, 0x01010101), std.mem.readInt(u32, frame[30..34], .big));
 
-    // A reused UDP template must follow a changed gateway neighbor MAC.
+    // 复用的 UDP 模板必须跟随已变更的网关邻居 MAC。
     const replacement_mac = [_]u8{ 2, 9, 10, 11, 12, 13 };
     engine.getArpCache().insertPermanent(0x0a460002, replacement_mac);
     try testing.expectEqual(@as(usize, 1), try engine.sendTo(conn, 0x01010101, 53, "y"));
@@ -1056,7 +1057,7 @@ test "engine: UDP off-link destination uses gateway MAC but preserves destinatio
     try testing.expectError(types.Error.ArpIncomplete, engine.sendTo(conn, 0x01010101, 53, "z"));
     try testing.expectEqual(@as(usize, 0), flushTxCountForTest(&engine));
 
-    // An explicit default route can select a different next-hop gateway.
+    // 显式默认路由可能选择不同的下一跳网关。
     const route_mac = [_]u8{ 2, 20, 21, 22, 23, 24 };
     try engine.routes.addRoute(0, 0, 0x0a460004, 0, 1);
     engine.getArpCache().insertPermanent(0x0a460004, route_mac);

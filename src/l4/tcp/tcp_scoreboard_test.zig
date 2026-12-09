@@ -1,4 +1,4 @@
-//! RFC 6675 SACK Scoreboard 与 RFC 2883 DSACK 单元测试套件
+//! RFC 6675 SACK Scoreboard 与 RFC 2883 DSACK 单元测试套件。
 
 const std = @import("std");
 const testing = std.testing;

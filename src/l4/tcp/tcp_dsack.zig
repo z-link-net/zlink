@@ -1,4 +1,4 @@
-//! RFC 2883 DSACK (Duplicate SACK) 伪重传识别与拥塞撤销模块
+//! RFC 2883 DSACK (Duplicate SACK) 伪重传识别与拥塞撤销模块。
 //!
 //! 解析对端回传的重复确认，识别由于网络乱序引发的“伪快速重传”，
 //! 联动执行拥塞窗口撤销 (Congestion Window Undo) 并自适应调节乱序门限。

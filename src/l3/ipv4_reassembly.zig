@@ -1,5 +1,4 @@
-/// IPv4 分片重组模块
-/// IPv4 fragmentation reassembly module
+//! IPv4 分片重组模块。
 ///
 /// 功能说明：
 /// - 支持 IPv4 数据包分片重组
@@ -213,7 +212,7 @@ pub const ReassemblyBuffer = struct {
             .overlap => {
                 self.noteDrop(.overlap);
                 pool.free(pkt);
-                // DO NOT drop the entire entry to prevent DoS vector
+                // 不要丢弃整个表项，以避免 DoS 向量
                 return null;
             },
         }
@@ -425,21 +424,21 @@ test "ipv4_reassembly: ipv4 reassembly drops overlap and allows clean retry" {
     var reassembly = ReassemblyBuffer.init(testing.allocator, 1024, 30 * std.time.ns_per_s);
     defer reassembly.deinit(&pool);
 
-    // 'a' is 16 bytes long, offset 0
+    // 'a' 长 16 字节，偏移 0
     const a = try makeIpv4Fragment(&pool, 0xC0A80101, 0xC0A80102, 0x2233, 6, 0, true, "ABCDEFGHIJKLMNOP");
-    // 'b' is 12 bytes long, offset 8. It overlaps with the second half of 'a'.
-    // Use more=true so it doesn't set total_len (avoiding conflicting_tail later).
+    // 'b' 长 12 字节，偏移 8。它与 'a' 的后半部分重叠。
+    // 使用 more=true，使其不设置 total_len（避免后续 conflicting_tail）。
     const b = try makeIpv4Fragment(&pool, 0xC0A80101, 0xC0A80102, 0x2233, 6, 8, true, "IJKLMNOPQRST");
 
-    // 'a' inserted successfully
+    // 'a' 插入成功
     try testing.expect((try reassembly.addFragment(a, 1, &pool)) == null);
-    // 'b' is an overlap, it drops the fragment but keeps the entry.
+    // 'b' 是重叠片段，会丢弃该分片但保留表项。
     try testing.expect((try reassembly.addFragment(b, 2, &pool)) == null);
 
-    // Now we send 'c' (offset 8, len 8) but with more=true, pretending it's the middle fragment?
-    // Wait, the test is "drops overlap and allows clean retry". 
-    // If 'b' dropped, the entry is still there. We can send a non-overlapping tail fragment.
-    // Let's send 'd' (offset 16, len 8) as the tail to complete the packet.
+    // 现在发送 'c'（偏移 8，长度 8）但带 more=true，假装它是中间分片？
+    // 等等，测试目标是“丢弃重叠并允许干净重试”。
+    // 若 'b' 被丢弃，表项仍在。我们可以发送不重叠的尾部分片。
+    // 发送 'd'（偏移 16，长度 8）作为尾部以完成数据包。
     const d = try makeIpv4Fragment(&pool, 0xC0A80101, 0xC0A80102, 0x2233, 6, 16, false, "QRSTUVWX");
 
     const full = (try reassembly.addFragment(d, 4, &pool)) orelse return error.TestUnexpectedResult;

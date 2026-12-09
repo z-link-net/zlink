@@ -1,5 +1,4 @@
-/// Engine 会话公开 API 实现下沉
-/// Engine session public API implementation extraction
+//! Engine 会话公开 API 实现下沉。
 ///
 /// 说明：
 /// - 该模块承载 Engine 的会话/发送/接收/关闭相关实现体

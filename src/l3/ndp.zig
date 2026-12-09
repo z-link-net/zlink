@@ -1,5 +1,4 @@
-/// 用户态 ICMPv6 邻居发现协议 (NDP) 与状态机引擎
-/// User-Space ICMPv6 Neighbor Discovery Protocol (RFC 4861 / RFC 4291 / RFC 2464)
+//! 用户态 ICMPv6 邻居发现协议（NDP）与状态机引擎。
 ///
 /// 功能说明：
 /// - RFC 4861 邻居不可达检测 (NUD) 完整五状态机：INCOMPLETE, REACHABLE, STALE, DELAY, PROBE

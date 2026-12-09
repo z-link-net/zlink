@@ -1,5 +1,4 @@
-/// Engine 会话统计函数
-/// Engine session statistics functions
+//! Engine 会话统计函数。
 ///
 /// 该模块封装从 SessionTable 查询各种活跃会话数量的函数。
 /// 所有函数为纯查询函数，不修改任何状态。

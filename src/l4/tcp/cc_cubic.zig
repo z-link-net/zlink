@@ -1,5 +1,4 @@
-/// CUBIC 拥塞控制模块 (RFC 8312)
-/// CUBIC congestion control module (RFC 8312 for TCP)
+//! CUBIC 拥塞控制模块（RFC 8312）。
 ///
 /// 功能说明：
 /// - 实现 TCP CUBIC 拥塞控制算法 (Linux/主流现代内核默认拥塞控制)

@@ -1,4 +1,4 @@
-/// Engine 单帧接收处理与协议分发（回退与通用路径）
+//! Engine 单帧接收处理与协议分发。
 /// Engine per-frame RX processing and protocol dispatch (fallback & generic path)
 const std = @import("std");
 const types = @import("../types.zig");
@@ -97,10 +97,10 @@ pub fn validateIcmpv6Checksum(self: anytype, l4_buf: *buffer_mod.PacketBuf, src_
     return types.Error.Invalid;
 }
 
-/// RX error logging is attacker-reachable: a flood of malformed frames or bad
-/// checksums must not turn into a log flood. Budget is per IO thread and per
-/// one-second window; the counters live in thread-local storage so the hot path
-/// never touches a shared cache line.
+/// RX 错误日志可被攻击者触发：大量畸形帧或错误校验和
+/// 不能演变成日志洪泛。预算按 IO 线程和每秒窗口
+/// 计算；计数器存放在线程本地存储中，使热路径
+/// 永远不会触碰共享缓存行。
 threadlocal var rx_warn_window_ns: u64 = 0;
 threadlocal var rx_warn_window_lines: u32 = 0;
 
@@ -148,7 +148,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
 
     const data_ptr = l2_buf.buf_addr + l2_buf.data_off;
 
-    // Stage 0: AVX-512 Hardware Fast Path (Optional)
+    // 阶段 0：AVX-512 硬件快路径（可选）
     if (l2_buf.data_len >= 64) {
         if (FastParser.parseTcpIpv4AVX512(data_ptr, self.sessions.hash_seed)) |res| {
             const l3_t0 = self.probeNow(debug_mode);
@@ -163,7 +163,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
     }
 
     if (l2_buf.data_len >= 54) {
-        // Stage 1: Generic Unified Fast Path
+        // 阶段 1：通用统一快路径
         const eth_type = std.mem.readInt(u16, data_ptr[12..14], .big);
         if (eth_type == 0x0800) { // IPv4
             const ip_ver_ihl = data_ptr[14];
@@ -532,9 +532,9 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 return;
             };
 
-            // Never learn from an invalid or inconsistent Ethernet sender.
-            // Sender IP zero is valid only for an address-conflict probe; it
-            // may elicit a reply but must never create a neighbor mapping.
+            // 绝不从无效或不一致的以太网发送方学习。
+            // 发送方 IP 为零仅对地址冲突探测有效；它可以
+            // 触发回复，但绝不能创建邻居映射。
             const valid_mac = (arp_hdr.sha[0] & 1) == 0 and
                 !std.mem.allEqual(u8, &arp_hdr.sha, 0) and
                 std.mem.eql(u8, &arp_hdr.sha, &eth_view.hdr.src);

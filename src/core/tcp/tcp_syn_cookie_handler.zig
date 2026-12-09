@@ -1,4 +1,4 @@
-//! TCP SYN Cookie 处理（从 engine_tcp.zig 拆分）
+//! TCP SYN Cookie 处理。
 //! 包含 SYN-ACK 生成（IPv4/IPv6）、SYN Cookie 验证、Payload 克隆。
 //! 这些函数在 TCP 连接建立阶段使用，与数据传输路径分离。
 const std = @import("std");
@@ -18,7 +18,7 @@ pub const TcpCtx = tcp_types.TcpCtx;
 pub fn clonePayloadToStableBuffer(pool: *pool_mod.Pool, pkt: *buffer_mod.PacketBuf) !*buffer_mod.PacketBuf {
     const payload = pkt.buf_addr[pkt.data_off .. pkt.data_off + pkt.data_len];
     // 使用 pool.owner_core 而非 0，确保克隆缓冲区的 owner_core 与所属 shard 一致。
-    // 若使用 0，releaseZcBuffer 会错误路由到 shard 0 的 pool 释放，导致 free out of bounds。
+    // 若使用 0，releaseZcBuffer 会错误路由到 shard 0 的 pool 释放，导致越界释放。
     const stable = try pool.alloc(pool.owner_core, pkt.data_len);
     errdefer pool.free(stable);
     try buffer_mod.copyFrom(stable, payload);

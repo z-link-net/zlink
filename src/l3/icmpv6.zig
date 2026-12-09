@@ -1,5 +1,4 @@
-/// ICMPv6协议模块
-/// ICMPv6 protocol module
+//! ICMPv6 协议模块。
 ///
 /// 功能说明：
 /// - 实现ICMPv6消息处理
@@ -1338,7 +1337,7 @@ test "icmpv6: icmpv6 destination unreachable and time exceeded build and parse" 
     const dst_ip = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
     const invoking_pkt = "original-failing-ipv6-packet";
 
-    // 1. Destination Unreachable (Code 4: Port Unreachable)
+    // 1. 目的不可达（代码 4：端口不可达）
     try buildDestUnreach(src_ip, dst_ip, ICMPV6_CODE_PORT_UNREACH, invoking_pkt, &buf);
     try testing.expectEqual(@as(u16, 0xFFFF), checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)));
 
@@ -1347,7 +1346,7 @@ test "icmpv6: icmpv6 destination unreachable and time exceeded build and parse" 
     try testing.expectEqual(ICMPV6_CODE_PORT_UNREACH, unreach.hdr.code);
     try testing.expectEqual(@as(u32, 0), unreach.unused);
 
-    // 2. Time Exceeded (Code 0: Hop Limit Exceeded)
+    // 2. 超时（代码 0：跳数限制超限）
     buf.data_off = 256;
     buf.data_len = 0;
     try buildTimeExceeded(src_ip, dst_ip, ICMPV6_CODE_HOP_LIMIT_EXCEEDED, invoking_pkt, &buf);
@@ -1382,7 +1381,7 @@ test "icmpv6: icmpv6 neighbor advert and solicit with ipv6 checksum" {
     const target = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     const mac = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
 
-    // NA with checksum
+    // 带校验和的 NA
     try buildNeighborAdvertWithIpv6(src_ip, dst_ip, target, mac, false, true, &buf);
     try testing.expectEqual(@as(u16, 0xFFFF), checksumIpv6(src_ip, dst_ip, mem.sliceConst(&buf)));
 
@@ -1390,7 +1389,7 @@ test "icmpv6: icmpv6 neighbor advert and solicit with ipv6 checksum" {
     try testing.expectEqual(ICMPV6_NEIGHBOR_ADVERT, na.hdr.msg_type);
     try testing.expectEqualSlices(u8, &target, &na.target_addr);
 
-    // NS with checksum
+    // 带校验和的 NS
     buf.data_off = 256;
     buf.data_len = 0;
     try buildNeighborSolicitWithIpv6(src_ip, dst_ip, target, mac, &buf);

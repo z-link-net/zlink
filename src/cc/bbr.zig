@@ -1,4 +1,4 @@
-//! BBR (Bottleneck Bandwidth and Round-trip propagation time) 拥塞控制算法实现
+//! BBR (Bottleneck Bandwidth and Round-trip propagation time) 拥塞控制算法实现。
 //!
 //! 实现 RFC draft-cardwell-iccrg-bbr-congestion-control-02
 //! 基于 BDP = BtlBw * RTprop 模型解耦丢包与拥塞判断，
@@ -353,7 +353,7 @@ pub const Bbr = struct {
         const bdp_128: u128 = (@as(u128, btlbw) * @as(u128, min_rtt)) / @as(u128, std.time.ns_per_s);
         const bdp: u64 = @as(u64, @intCast(@min(bdp_128, @as(u128, std.math.maxInt(u32)))));
 
-        // Target CWND = BDP * cwnd_gain
+        // 目标 CWND = BDP * cwnd_gain
         if (self.mode != .probe_rtt) {
             const float_bdp: f32 = @floatFromInt(bdp);
             var target_cwnd = @as(u32, @intFromFloat(float_bdp * self.cwnd_gain));

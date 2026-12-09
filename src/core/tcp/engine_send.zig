@@ -1,5 +1,4 @@
-/// Engine TX enqueue 策略
-/// Engine TX enqueue strategy
+//! Engine TX 入队策略。
 ///
 /// 该模块封装发送路径的核心策略逻辑。
 /// 包括帧元数据构建、TCP 重传队列管理等。

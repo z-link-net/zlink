@@ -1,4 +1,4 @@
-/// ICMPv6 NDP 状态机与邻居缓存单元测试
+//! ICMPv6 NDP 状态机与邻居缓存单元测试。
 /// Tests for RFC 4861 NDP State Machine and Solicited-Node Multicast
 
 const std = @import("std");

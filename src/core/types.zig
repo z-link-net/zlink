@@ -1,3 +1,4 @@
+//! 基础类型定义。
 const std = @import("std");
 const builtin = @import("builtin");
 

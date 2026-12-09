@@ -1,5 +1,4 @@
-/// 批处理模块 - 性能优化
-/// Batch processing module - performance optimization
+//! 批处理模块：性能优化。
 ///
 /// 功能说明：
 /// - 批量处理数据包，减少函数调用开销

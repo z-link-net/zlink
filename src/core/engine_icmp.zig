@@ -1,5 +1,4 @@
-/// Engine ICMP 处理实现
-/// Engine ICMP handling implementation
+//! Engine ICMP 处理实现。
 ///
 /// 该模块封装 ICMP 协议处理的核心逻辑，与 Engine 主文件分离。
 /// 所有函数均为包内可见（非 pub），由 engine.zig 调用。

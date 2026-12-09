@@ -1,5 +1,4 @@
-/// TCP 重传管理模块
-/// TCP retransmission management module
+//! TCP 重传管理模块。
 ///
 /// 功能说明：
 /// - 管理 TCP 发送报文的重传队列

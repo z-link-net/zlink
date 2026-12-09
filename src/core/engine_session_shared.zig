@@ -1,3 +1,4 @@
+//! 引擎会话共享辅助函数。
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");

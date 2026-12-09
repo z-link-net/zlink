@@ -1,5 +1,4 @@
-/// IPv6 分片重组模块
-/// IPv6 fragmentation reassembly module
+//! IPv6 分片重组模块。
 ///
 /// 功能说明：
 /// - 支持 IPv6 分片扩展头（Fragment Header）重组
@@ -302,7 +301,7 @@ pub const ReassemblyBuffer = struct {
             },
             .overlap => {
                 pool.free(pkt);
-                // DO NOT drop the entire entry to prevent DoS vector
+                // 不要丢弃整个表项，以避免 DoS 向量
                 return null;
             },
         }

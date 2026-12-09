@@ -1,5 +1,4 @@
-/// IPv6网络层模块
-/// IPv6 network layer module
+//! IPv6 网络层模块。
 ///
 /// 功能说明：
 /// - 解析和构建IPv6数据包头
@@ -402,7 +401,7 @@ pub fn addrType(addr: core.Ipv6Addr) []const u8 {
 test "ipv6: ipv6 header version" {
     const testing = std.testing;
 
-    // buildHeader returns native byte order
+    // buildHeader 返回本机字节序
     const hdr = buildHeader([_]u8{0} ** 16, [_]u8{0} ** 16, IPV6_NEXT_TCP, 0);
 
     try testing.expectEqual(@as(u8, 6), version(&hdr));
@@ -555,29 +554,29 @@ test "ipv6: ipv6 parse checks minimal limits and structural faults" {
         .seq = 0,
     };
 
-    // EdgeCase 1: Insufficient buffer len
+    // 边界情况 1：缓冲区长度不足
     _ = try mem.prepend(&buf, IPV6_HDR_SIZE - 1);
     try testing.expectError(core.Error.Invalid, parse(&buf));
 
-    // Reset buffer
+    // 重置缓冲区
     buf.data_off = storage.len;
     buf.data_len = 0;
 
-    // EdgeCase 2: Validate payload_len overflow (requires > buf.data_len bound)
+    // 边界情况 2：校验 payload_len 溢出（要求超过 buf.data_len 边界）
     const src: core.Ipv6Addr = [_]u8{0} ** 16;
     const dst: core.Ipv6Addr = [_]u8{0} ** 16;
     const hdr = buildHeader(src, dst, IPV6_NEXT_UDP, 5000); // 5000 is way bigger than storage
     try write(&buf, hdr);
 
-    // Parsing successfully extracts the header, payload_len validation is deferred to upper layers
+    // 解析成功提取头部，payload_len 校验推迟到上层
     const view = try parse(&buf);
     try testing.expectEqual(@as(u16, 5000), view.payload_len);
 
-    // Reset buffer
+    // 重置缓冲区
     buf.data_off = storage.len;
     buf.data_len = 0;
 
-    // EdgeCase 3: Ensure 0 payload_len cleanly passes and correctly interprets an empty packet payload slice
+    // 边界情况 3：确保 0 payload_len 干净通过，并正确解释空数据包载荷切片
     const hdr_zero = buildHeader(src, dst, IPV6_NEXT_UDP, 0);
     try write(&buf, hdr_zero);
     const parsed_zero = try parse(&buf);

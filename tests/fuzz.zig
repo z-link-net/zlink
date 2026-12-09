@@ -1,5 +1,4 @@
-/// ZLink 模糊测试（Fuzz Testing）
-///
+//! ZLink 模糊测试（Fuzz Testing）。
 /// 使用 libFuzzer 进行模糊测试，通过随机变异的网络报文
 /// 和 API 调用序列来发现引擎中的崩溃、断言失败或内存错误。
 ///
@@ -66,14 +65,18 @@ fn buildStructuredTcpFrame(rnd: std.Random, out: []u8) usize {
     if (out.len < 54) return 0;
     @memset(out, 0);
 
-    // ---- Ethernet (14B) ----
+    // ============================================================================
+    // 以太网（14B）
+    // ============================================================================
     const mac = [6]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
     @memcpy(out[0..6], &mac);
     @memcpy(out[6..12], &mac);
     out[12] = 0x08;
     out[13] = 0x00; // ethertype IPv4
 
-    // ---- IPv4 固定头 (20B) @14 ----
+    // ============================================================================
+    // IPv4 固定头 (20B) @14
+    // ============================================================================
     const ip: usize = 14;
     out[ip + 0] = (4 << 4) | 5; // ver=4, ihl=5
     out[ip + 1] = rnd.int(u8) & 0x3f; // dscp/ecn
@@ -83,7 +86,9 @@ fn buildStructuredTcpFrame(rnd: std.Random, out: []u8) usize {
     @memcpy(out[ip + 16 .. ip + 20], &[_]u8{ 192, 168, 1, 2 });
     putU16be(out, ip + 4, rnd.int(u16)); // id
 
-    // ---- TCP 基础头 (20B) @34 ----
+    // ============================================================================
+    // TCP 基础头 (20B) @34
+    // ============================================================================
     const tcp: usize = 34;
     putU16be(out, tcp + 0, rnd.int(u16)); // src port
     // dst port：70% 命中监听端口 80，让帧真正进入 TCP 会话/选项解析
@@ -92,7 +97,9 @@ fn buildStructuredTcpFrame(rnd: std.Random, out: []u8) usize {
     putU32be(out, tcp + 4, rnd.int(u32)); // seq
     putU32be(out, tcp + 8, rnd.int(u32)); // ack
 
-    // ---- TCP options @54，最大 40B（data_offset<=15）----
+    // ============================================================================
+    // TCP options @54，最大 40B（data_offset<=15）
+    // ============================================================================
     const opt_start = tcp + 20; // 54
     const max_opt: usize = 40;
     var oi: usize = 0;
@@ -173,7 +180,9 @@ fn buildStructuredTcpFrame(rnd: std.Random, out: []u8) usize {
     putU16be(out, tcp + 12, (offset_words << 12) | flags);
     putU16be(out, tcp + 14, rnd.int(u16)); // window
 
-    // ---- 载荷 + IP total_len + 分片标志 ----
+    // ============================================================================
+    // 载荷 + IP total_len + 分片标志
+    // ============================================================================
     const want_payload = rnd.uintLessThan(usize, 1200);
     var frame_len = hdr_end + want_payload;
     if (frame_len > out.len) frame_len = out.len;

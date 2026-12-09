@@ -1,5 +1,4 @@
-/// Engine TX 兼容层
-/// Engine TX compatibility layer
+//! Engine TX 兼容层。
 ///
 /// 该模块为上层应用提供 TX Ring 数据读取和统计查询的兼容接口。
 /// 将 Engine 内部的 TX Ring、队列、会话表等状态汇总为统一的输出格式。
@@ -121,10 +120,10 @@ fn getStatsImpl(engine: anytype, comptime include_bucket_stats: bool) @TypeOf(en
     return stats;
 }
 
-/// Fast periodic-diagnostics variant. Collision-chain and bucket-depth
-/// metrics are omitted because they scan every session hash bucket plus both
-/// levels of the group-associative sets. Explicit management/statistics
-/// queries continue to use getStats().
+/// 快速周期诊断变体。省略冲突链与桶深度
+/// 指标，因为它们要扫描每个会话哈希桶以及
+/// 分组相联集合的两级。显式的管理/统计
+/// 查询仍使用 getStats()。
 pub fn getStatsFast(engine: anytype) @TypeOf(engine.stats) {
     return getStatsImpl(engine, false);
 }

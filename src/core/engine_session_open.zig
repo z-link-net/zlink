@@ -1,3 +1,4 @@
+//! 引擎会话建连与监听管理。
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");
@@ -183,11 +184,11 @@ pub fn connect(self: anytype, remote_ip: types.Ipv4Addr, remote_port: types.Port
     const conn = try self.sessions.connectTcpHandle(remote_ip, remote_port);
     const session = self.sessions.getByConnHandle(conn) orelse return types.Error.NotFound;
 
-    // Unbind the old wildcard local IP (0.0.0.0) key
+    // 解绑旧的通配本地 IP（0.0.0.0）键
     const h_old = self.sessions.tcp.hashKey(session.key, self.sessions.hash_seed);
     self.sessions.tcp.unbind(session, h_old);
 
-    // Bind with the correct interface IP
+    // 使用正确的接口 IP 绑定
     self.sessions.bindTcpConnTuple(session, self.cfg.iface.ip, remote_ip, remote_port);
 
     if (self.arp_cache.getNoLru(remote_ip)) |entry| {

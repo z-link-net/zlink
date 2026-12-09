@@ -1,5 +1,4 @@
-/// 网络校验和计算模块
-/// Network checksum calculation module
+//! 网络校验和计算模块。
 ///
 /// 功能说明：
 /// - IPv4 伪首部校验和计算

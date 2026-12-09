@@ -1,5 +1,4 @@
-/// Deadline 管理模块 —— 时间推进边界
-/// Deadline and time-advance boundary
+//! Deadline 管理模块：时间推进边界。
 ///
 /// 说明：
 /// - 协议核心库应被外部时间驱动，而不是自带 runtime loop

@@ -1,3 +1,4 @@
+//! 会话管理单元测试。
 const support = @import("engine_test_support.zig");
 const std = support.std;
 const types = support.types;
@@ -46,7 +47,7 @@ test "engine: engine advance processes scheduled custom deadlines" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    // Use ms-scale values (timer tick resolution is 1ms = 1,000,000ns)
+    // 使用毫秒级数值（定时器 tick 分辨率为 1ms = 1,000,000ns）
     try engine.scheduleCustomDeadline(100_000_000, 7);
     try testing.expectEqual(@as(?u64, 100_000_000), engine.nextDeadline());
 
@@ -76,8 +77,8 @@ test "engine: engine accept can allocate a connection from a listener" {
     const conn = try engine.accept(listener);
     try testing.expect(conn.isValid());
 
-    // simulateInboundHandshake generates an accept_ready event; accept does not
-    // produce a connected event (handshake completion requires the third ACK).
+    // simulateInboundHandshake 会产生 accept_ready 事件；accept 本身
+    // 不会产生 connected 事件（握手完成需要第三个 ACK）。
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.accept_ready, ev.typ);
     try testing.expect(ev.listener != null);
@@ -104,8 +105,8 @@ test "engine: engine abort clears state and emits reset event" {
 
     try engine.abort(conn);
 
-    // abort sends RST directly to tx_ring (not via setPendingTx),
-    // so pending_tx is not updated. Check the reset event instead.
+    // abort 直接把 RST 送入 tx_ring（不经过 setPendingTx），
+    // 因此 pending_tx 不会更新。应改为检查 reset 事件。
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(EventType.reset, ev.typ);
     try testing.expect(ev.conn != null);
@@ -126,8 +127,8 @@ test "engine: engine listen6 allocates ipv6 listener handle" {
     const listener = try engine.listen6(8080);
     try testing.expect(listener.isValid());
 
-    // listen/listen6 only allocate a listener handle; accept_ready is produced
-    // by an inbound SYN, not by listen itself.
+    // listen/listen6 只分配监听句柄；accept_ready 由
+    // 入向 SYN 产生，而不是由 listen 本身产生。
     try testing.expect(engine.pollEvent() == null);
 }
 
@@ -144,7 +145,7 @@ test "engine: engine accept preserves ipv6 listener family" {
     const listener = try engine.listen6(8080);
     _ = engine.pollEvent();
 
-    // Send an IPv6 SYN to match the IPv6 listener
+    // 发送 IPv6 SYN 以匹配 IPv6 监听器
     try simulateInboundHandshakeV6(&engine, 8080);
     const conn = try engine.accept(listener);
     try testing.expect(conn.isValid());
@@ -167,7 +168,7 @@ test "engine: engine get and set sock opt" {
     _ = engine.pollEvent();
 
     var opt = try engine.getSockOpt(conn);
-    // sock_opts are zero-initialized; recv_buf_size defaults to 0
+    // sock_opts 已零初始化；recv_buf_size 默认为 0
     try testing.expectEqual(@as(u32, 0), opt.recv_buf_size);
     try testing.expectEqual(false, opt.keepalive);
 
@@ -225,8 +226,8 @@ test "engine: engine send serializes tcp payload into tx frame" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    // connect pushes a SYN into tx_ring. Drain it first so the subsequent
-    // send's data frame comes out via writeNextTx.
+    // connect 会把 SYN 推入 tx_ring。先将其排空，这样后续
+    // send 的数据帧会通过 writeNextTx 输出。
     var drain: [1518]u8 = undefined;
     _ = try engine.writeNextTx(drain[0..]);
 
@@ -284,8 +285,8 @@ test "engine: engine sendExternal builds tcp frame into external buffer without 
     _ = @import("../l4/tcp/tcp_rtx.zig").ackRtx(ctrl, ctrl.snd_nxt, engine.getPool(), engine.last_now_ns);
     try testing.expectEqual(available_before_ack + 2, pool.available256() + pool.available512() + pool.available2048());
 
-    // A borrowed descriptor must never be reported as fully sent when its
-    // payload exceeds the current TCP window. The caller can copy/retry it.
+    // 当载荷超过当前 TCP 窗口时，绝不能把借用的描述符报告为已全部发送。
+    // 调用方可以复制/重试它。
     const seq_before_split = ctrl.snd_nxt;
     ctrl.snd_wnd = 3;
     try testing.expectError(error.NotSupported, engine.sendExternal(conn, chunk[0..], "payload"));
@@ -299,7 +300,7 @@ test "engine: engine send creates pending tx metadata and send_ready event" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    // Insert ARP entry so connect can produce a valid SYN frame
+    // 插入 ARP 表项，使 connect 能产生有效的 SYN 帧
     engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
@@ -307,7 +308,7 @@ test "engine: engine send creates pending tx metadata and send_ready event" {
     const sent = try engine.send(conn, "payload");
     try testing.expectEqual(@as(usize, 7), sent);
 
-    // connect set pending_tx to SYN meta; send overwrites it to ACK meta
+    // connect 将 pending_tx 设为 SYN 元数据；send 会将其覆盖为 ACK 元数据
     const meta = engine.peekTx() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u16, 14 + 20 + 20 + 7), meta.frame_len);
     try testing.expectEqual(@as(u16, 7), meta.payload_len);
@@ -316,7 +317,7 @@ test "engine: engine send creates pending tx metadata and send_ready event" {
     try testing.expectEqual(EventL4Proto.tcp, meta.l4_proto.?);
     try testing.expect(meta.src_port >= 49152);
     try testing.expectEqual(@as(types.Port, 443), meta.dst_port);
-    // send uses ACK | PSH flags for data segments
+    // send 对数据段使用 ACK | PSH 标志
     try testing.expectEqual(tcp_mod.TCP_FLAG_ACK | tcp_mod.TCP_FLAG_PSH, meta.tcp_flags);
 
     const ev = engine.pollEvent() orelse return error.TestUnexpectedResult;
@@ -369,9 +370,9 @@ test "engine: engine send enforces injected cwnd limit on tcp payload" {
     const conn = try engine.connect(0xC0A80102, 443);
     _ = engine.pollEvent();
 
-    // With cwnd limit=1, sending 2 bytes sends min(2, cwnd=1) = 1 byte
+    // cwnd 限制为 1 时，发送 2 字节实际发送 min(2, cwnd=1) = 1 字节
     try testing.expectEqual(@as(usize, 1), try engine.send(conn, "ab"));
-    // With cwnd fully consumed (inflight=1, cwnd=1), next send returns WouldBlock
+    // cwnd 已耗尽（inflight=1，cwnd=1）时，下一次 send 返回 WouldBlock
     try testing.expectError(types.Error.WouldBlock, engine.send(conn, "a"));
 }
 
@@ -563,7 +564,7 @@ test "engine: engine listen allocates listener handle" {
     const listener = try engine.listen(8080);
     try testing.expect(listener.isValid());
 
-    // listen only allocates a listener handle; no event is produced
+    // listen 只分配监听句柄；不会产生事件
     try testing.expect(engine.pollEvent() == null);
 }
 
@@ -574,13 +575,13 @@ test "engine: engine connect allocates connection handle" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    // Insert ARP entry so connect can produce a valid SYN frame
+    // 插入 ARP 表项，使 connect 能产生有效的 SYN 帧
     engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
     const conn = try engine.connect(0xC0A80102, 443);
     try testing.expect(conn.isValid());
 
-    // connect queues SYN via setPendingTx(..., null) which does not push events.
-    // (finalizeQueuedTx only pushes send_ready when conn is non-null.)
+    // connect 通过 setPendingTx(..., null) 排队 SYN，这不会推送事件。
+    // （finalizeQueuedTx 仅在 conn 非空时推送 send_ready。）
     try testing.expect(engine.pollEvent() == null);
 }
 
@@ -1013,7 +1014,7 @@ test "engine: engine sendBuf queues tcp payload and preserves caller payload byt
 
     try engine.sendBuf(conn, pkt);
 
-    // simulateInboundHandshake produces a SYN-ACK in tx_ring. Drain it first.
+    // simulateInboundHandshake 会在 tx_ring 中产生 SYN-ACK。先将其排空。
     var drain: [1518]u8 = undefined;
     _ = try engine.writeNextTx(drain[0..]);
 
@@ -1106,8 +1107,8 @@ test "engine: engine tx ring applies backpressure when configured depth is full"
     try testing.expect(stats.pool_available_2048 > 0);
     try testing.expect(stats.pool_available_512 > 0);
     try testing.expect(stats.pool_available_256 > 0);
-    // A rejected frame has one owner, the caller. Releasing it twice would
-    // incorrectly increase a size class's available count.
+    // 被拒绝的帧只有一个所有者，即调用方。重复释放会
+    // 错误地增加某个大小类的可用计数。
     try testing.expectEqual(before_rejected.pool_available_256 + cache_before_rejected, stats.pool_available_256 + engine.tx.tx_buf_cache_count);
     try testing.expectEqual(before_rejected.pool_available_512, stats.pool_available_512);
 }

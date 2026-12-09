@@ -1,5 +1,4 @@
-/// 会话表模块
-/// Session table module
+//! 会话表模块。
 ///
 /// 功能说明：
 /// - 统一的会话管理入口，整合 TCP/UDP 会话表
@@ -332,9 +331,9 @@ pub const SessionTable = struct {
         var self = SessionTable{
             .allocator = allocator,
             .platform = platform,
-            // A fixed seed lets an attacker precompute collisions against the
-            // session tables. Honour the configured seed, otherwise draw one
-            // from the platform RNG (getrandom by default).
+            // 固定种子会让攻击者能预先计算针对
+            // 会话表的冲突。遵循已配置的种子，否则从
+            // 平台 RNG（默认 getrandom）抽取一个。
             .hash_seed = cfg.hash_seed orelse blk: {
                 var seed = [_]u8{0} ** 16;
                 platform.random(platform.ctx, &seed);
@@ -547,7 +546,7 @@ pub const SessionTable = struct {
         if (remote_ip6) |ip6| {
             if (self.findTcpConnByTuple6(local_port, ip6, remote_port)) |s| return s;
 
-            // Priority 1.5 for IPv6: local_ip = 0
+            // IPv6 的优先级 1.5：local_ip = 0
             if (self.findTcpConnByTuple6(local_port, [_]u8{0} ** 16, remote_port)) |s| return s;
         }
         return self.findTcpWildcardConnByLocalPortFamily(local_port, family);
@@ -1254,7 +1253,7 @@ test "table: IPv6 port maps preserve aliased listener and wildcard ports" {
     var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
-    // These ports shared a bucket in the old capacity-sized PortMap.
+    // 这些端口在旧版按容量定大小的 PortMap 中共用一个桶。
     const low: core.Port = 80;
     const high: core.Port = 144;
 
@@ -1279,7 +1278,7 @@ test "table: IPv6 port maps preserve aliased listener and wildcard ports" {
     try testing.expectEqual(low_udp_session, table.findUdpByLocalPort6(low).?);
     try testing.expectEqual(high_udp_session, table.findUdpByLocalPort6(high).?);
 
-    // Removing one aliased key must not erase the other key's mapping.
+    // 删除一个别名键不得抹掉另一个键的映射。
     table.close(high_listener_session.socket_id);
     table.close(high_wildcard_session.socket_id);
     table.closeUdp(high_udp_session.slot_index - table.udpSlotBase() - 1);
@@ -1378,7 +1377,7 @@ test "session table lookup stats reconciliation: hits + misses == total lookups"
     var table = try SessionTable.init(testing.allocator, cfg);
     defer table.deinit();
 
-    // 1. Establish 3 known sessions and 2 listeners
+    // 1. 建立 3 个已知会话和 2 个监听器
     const conn1 = try table.connectTcpHandle(0x0a000001, 80);
     const conn2 = try table.connectTcpHandle(0x0a000002, 443);
     const remote_ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -1391,13 +1390,13 @@ test "session table lookup stats reconciliation: hits + misses == total lookups"
     _ = try table.createTcpListenerHandle(8080);
     _ = try table.createTcpListenerHandleV6(9090);
 
-    // Initial counter assertions
+    // 初始计数器断言
     var expected_lookup_hits: u64 = 0;
     var expected_lookup_misses: u64 = 0;
     var expected_listener_hits: u64 = 0;
     var expected_listener_misses: u64 = 0;
 
-    // 2. Perform 5 exact lookups (3 hits, 2 misses)
+    // 2. 执行 5 次精确查找（3 次命中，2 次未命中）
     _ = table.findTcpConnByTupleUnified(s1.key.local_port, 80, .ipv4, 0x0a000001, null);
     expected_lookup_hits += 1;
 
@@ -1414,7 +1413,7 @@ test "session table lookup stats reconciliation: hits + misses == total lookups"
     _ = table.findTcpConnByTupleUnified(54321, 9999, .ipv6, 0, dummy_ip6); // miss
     expected_lookup_misses += 1;
 
-    // 3. Perform 4 listener lookups (2 hits, 2 misses)
+    // 3. 执行 4 次监听器查找（2 次命中，2 次未命中）
     _ = table.findTcpListenerUnified(8080, .ipv4); // hit
     expected_listener_hits += 1;
 
@@ -1427,7 +1426,7 @@ test "session table lookup stats reconciliation: hits + misses == total lookups"
     _ = table.findTcpListenerUnified(7070, .ipv6); // miss
     expected_listener_misses += 1;
 
-    // Exact reconciliation verification
+    // 精确对账验证
     const actual_hits = table.getLookupHits();
     const actual_misses = table.getLookupMisses();
     const actual_l_hits = table.getListenerLookupHits();

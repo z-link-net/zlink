@@ -1,5 +1,4 @@
-/// TCP 乱序数据队列模块
-/// TCP out-of-order data queue module
+//! TCP 乱序数据队列模块。
 ///
 /// 功能说明：
 /// - 管理接收到的 TCP 乱序报文
@@ -191,10 +190,10 @@ fn processFastSlots(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, 
     const diff = seq -% session.rcv_nxt;
     if (diff == 0) {
         queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
-            // pushOwned does not take ownership when the queue is full.
-            // The stable clone is no longer visible to the caller after this
-            // function returns, so release it on the failed direct-delivery
-            // path rather than leaking one slab entry per full queue.
+            // pushOwned 在队列满时不取得所有权。
+            // 该函数返回后，稳定克隆对调用方不再可见，
+            // 因此应在直接投递失败路径上释放它，
+            // 而不是每次队列满时泄漏一个 slab 表项。
             pool.free(pkt);
             return 0;
         };
@@ -228,10 +227,10 @@ fn processBitmap(session: *table_mod.TcpSession, pkt: *buffer_mod.PacketBuf, seq
 
     if (diff == 0) {
         queue.pushOwned(.{ .pkt = pkt, .src_ip = 0, .src_port = 0 }) catch {
-            // pushOwned does not take ownership when the queue is full.
-            // The stable clone is no longer visible to the caller after this
-            // function returns, so release it on the failed direct-delivery
-            // path rather than leaking one slab entry per full queue.
+            // pushOwned 在队列满时不取得所有权。
+            // 该函数返回后，稳定克隆对调用方不再可见，
+            // 因此应在直接投递失败路径上释放它，
+            // 而不是每次队列满时泄漏一个 slab 表项。
             pool.free(pkt);
             return 0;
         };

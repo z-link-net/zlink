@@ -1,5 +1,4 @@
-/// 层级时间轮定时器模块
-/// Hierarchical timer wheel module
+//! 层级时间轮定时器模块。
 ///
 /// 功能说明：
 /// - 实现经典的层级时间轮算法 (Hashed and Hierarchical Timing Wheels)
@@ -8,10 +7,10 @@
 /// - 基于逻辑 tick 推进，支持级联 (cascade) 降级
 ///
 /// 层级结构：
-/// - Level 0: 256 ticks, 每 tick 触发一次
-/// - Level 1: 65536 ticks (256 * 256)
-/// - Level 2: 16,777,216 ticks
-/// - Level 3: 4,294,967,296 ticks
+/// - Level 0：256 个 tick，每 tick 触发一次
+/// - Level 1：65536 个 tick（256 * 256）
+/// - Level 2：16,777,216 个 tick
+/// - Level 3：4,294,967,296 个 tick
 ///
 /// 算法：
 /// - 定时器插入：根据到期时间与当前时间的差值，选择对应层级和槽位
@@ -68,7 +67,7 @@ pub const TimerWheel = struct {
 
         // P0-FIX 2026-08-02: L0 提前命中风暴修复（见上）已消除 early_requeue=1.88M。
         // P0-FIX 2026-08-02 (2): 去掉 L1/L2/L3 的 "-1" 槽位修正，恢复标准
-        // hierarchical timing wheel 语义。原 "-1" 是为绕过旧 L0 bug（slot<=current
+        // 层级时间轮语义。原 "-1" 是为绕过旧 L0 bug（slot<=current
         // 误判）打的补丁，但它在 cascade 时产生回弹：
         //   - add() 把 node 放 L1 slot (expires>>8)-1（提前一个窗口 65536 ticks）
         //   - cascade 发生时 diff = expires - current 仍可能 >= 65536
@@ -139,7 +138,7 @@ pub const TimerWheel = struct {
         }
     }
 
-    /// P0-FIX 2026-08-02: fast-forward 兜底——重新遍历全部 4 层槽位。
+    /// fast-forward 兜底——重新遍历全部 4 层槽位（P0-FIX 2026-08-02）。
     /// 原 fast-forward（current_tick 直接跳到 now_tick）会把所有尚未触发的
     /// node 遗留在上层 wheel：cascade 只在 index0==255 时发生，跳过的 tick
     /// 使该槽位永远不再被 cascade → node 永远在 wheel 里（in_wheel=1），
@@ -173,7 +172,7 @@ pub const TimerWheel = struct {
 
     /// 级联降级：将上层（Level 1/2/3）某槽位的所有定时器重新插入到下层
     /// 当 Level 0 转完一圈（index == WHEEL_MASK）时递归触发
-    /// P0-FIX 2026-08-02: cascade 时逐层下降（level → level-1），而不是重新
+    /// cascade 时逐层下降（level → level-1），而不是重新（P0-FIX 2026-08-02）
     /// add()。标准语义下，cascade 发生时 node 的剩余时间必然落在 level-1 的
     /// 粒度内（L1 槽覆盖 256 ticks → 降到 L0；L2 槽覆盖 65536 → 降到 L1）。
     /// 原实现调 add() 按 diff 重新分层，配合 "-1" 槽位修正会引发回弹（见 add）。

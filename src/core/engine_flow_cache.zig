@@ -1,4 +1,4 @@
-/// Engine RX 流查找缓存
+//! Engine RX 流查找缓存。
 /// Engine RX flow lookup cache
 const std = @import("std");
 const types = @import("types.zig");

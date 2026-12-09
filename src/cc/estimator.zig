@@ -1,4 +1,4 @@
-//! BBR 链路核心状态估计器 (Bandwidth & RTprop Estimator)
+//! BBR 链路核心状态估计器（Bandwidth & RTprop Estimator）。
 //!
 //! 包含：
 //! - 10 轮 RTT 最大交付速率 (Max BtlBw) 窗口滤波器

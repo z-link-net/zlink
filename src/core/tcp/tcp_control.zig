@@ -1,5 +1,5 @@
-//! TCP control-path helpers: ACK/control packet construction, PAWS, state transitions,
-//! session lookup, and acknowledgement enqueueing.
+//! TCP 控制路径辅助：ACK/控制包构建、PAWS、状态转换。
+//! 同时负责会话查找与确认入队。
 
 const std = @import("std");
 const builtin = @import("builtin");

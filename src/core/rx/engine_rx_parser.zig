@@ -1,4 +1,4 @@
-/// Engine 高级硬件加速与通用 TCP 解析器
+//! Engine 硬件加速与通用 TCP 解析器。
 /// Engine hardware-accelerated and generic TCP parser
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,5 +1,4 @@
-/// DoS 防护模块
-/// DoS protection module
+//! DoS 防护模块。
 ///
 /// 提供 DoS 攻击防护功能。
 ///

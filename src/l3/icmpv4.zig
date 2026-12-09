@@ -1,5 +1,4 @@
-/// ICMPv4 协议模块
-/// ICMPv4 protocol module
+//! ICMPv4 协议模块。
 ///
 /// 功能说明：
 /// - 解析和构建 ICMPv4 消息

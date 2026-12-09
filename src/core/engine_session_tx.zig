@@ -1,3 +1,4 @@
+//! 引擎会话 TX 帧排队与收尾。
 const std = @import("std");
 const types = @import("types.zig");
 const handles = @import("handles.zig");
@@ -39,8 +40,8 @@ const pushEvent = @import("engine_session_event.zig").pushEvent;
 fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: TxFrameMeta, conn: ?ConnHandle, session_opt: ?*tcp_table.TcpSessionEntry) types.Error!void {
     const t0 = probeNow(self);
     if (!self.tx.tx_ring.push(buf)) {
-        // The queueTxFrameWithSession caller still owns this buffer until
-        // push succeeds; its errdefer performs the single release.
+        // 在 push 成功之前，queueTxFrameWithSession 的调用方仍拥有该缓冲区；
+        // 其 errdefer 负责唯一一次释放。
         self.stats.tx_dropped_queue_full += 1;
         self.stats.stage_tx_ring_push_fail += 1;
         probeRecord(self, &self.stats.send_finalize_tx_ns, probeNow(self) - t0);
@@ -107,9 +108,9 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
             .l4_proto = meta.l4_proto,
             .writable_bytes = meta.payload_len,
         }) catch {
-            // TX ring and RTX already own the frame. A notification overflow
-            // cannot turn the committed send into an error: the caller would
-            // otherwise free and retry the same buffer and TCP sequence.
+            // TX 环和 RTX 已经拥有该帧。通知溢出不能把
+            // 已提交的发送变成错误：否则调用方会
+            // 释放并重试同一缓冲区和 TCP 序列号。
             swallowed.note(.event_push);
         };
         probeRecord(self, &self.stats.send_push_event_ns, probeNow(self) - t2);

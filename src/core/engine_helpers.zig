@@ -1,5 +1,4 @@
-/// Engine 配置辅助函数
-/// Engine configuration helper functions
+//! Engine 配置辅助函数。
 ///
 /// 该模块封装从 Config 结构体派生的计算逻辑。
 /// 所有函数均为纯函数，无副作用。
@@ -90,7 +89,7 @@ pub fn synOptionLayout(cfg: Config, v6: bool) SynOptionLayout {
 /// 按布局写出 SYN / SYN-ACK 选项区（dst.len 必须 >= layout.len）
 pub fn writeSynOptions(dst: []u8, layout: SynOptionLayout) void {
     var i: usize = 0;
-    // MSS: Kind=2, Len=4
+    // MSS 选项：Kind=2，Len=4
     dst[i] = 0x02;
     dst[i + 1] = 0x04;
     std.mem.writeInt(u16, dst[i + 2 ..][0..2], layout.mss, .big);
@@ -104,7 +103,7 @@ pub fn writeSynOptions(dst: []u8, layout: SynOptionLayout) void {
         i += 4;
     }
     if (layout.sack) {
-        // SACK-Permitted: Kind=4, Len=2
+        // SACK-Permitted 选项：Kind=4，Len=2
         dst[i] = 0x04;
         dst[i + 1] = 0x02;
         i += 2;

@@ -1,5 +1,4 @@
-/// TCP 状态机模块
-/// TCP state machine module
+//! TCP 状态机模块。
 ///
 /// 功能说明：
 /// - 管理 TCP 连接状态转换

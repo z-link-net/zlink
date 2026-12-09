@@ -1,5 +1,4 @@
-/// TCP 会话表模块
-/// TCP session table module
+//! TCP 会话表模块。
 ///
 /// 功能说明：
 /// - 定义 TCP 会话表的热/冷数据类型（TcpSessionEntry / TcpSession）
@@ -25,7 +24,7 @@ pub const TcpSessionEntry = struct {
     last_rx_ns: u64 = 0,
     /// 句柄索引
     slot_index: types.HandleIndex = 0,
-    /// Socket ID
+    /// 套接字 ID
     socket_id: types.SocketId = 0,
     /// PCB ID（用于定时器查找）
     pcb_id: types.PcbId = 0,
@@ -114,7 +113,7 @@ pub const PendingAccept = struct {
     peer_mac: [6]u8 = [_]u8{0} ** 6,
     /// 收到该 SYN 的 AF_XDP queue id，用于 accept 时设置 session.rx_queue_id
     rx_queue_id: u16 = 0,
-    /// P0-FIX 2026-08-04: 已预建 session 的 conn handle（SYN Cookie 纯 ACK 路径）。
+    /// 已预建 session 的 conn handle（SYN Cookie 纯 ACK 路径）（P0-FIX 2026-08-04）。
     conn_id: @import("../session/types.zig").ConnHandle = .{ .slot = 0, .generation = 0 },
     ecn_enabled: bool = false,
 };
@@ -241,8 +240,8 @@ pub const TcpSession = struct {
     pending_accept_head: u32 = 0,
     /// 等待接受连接环长度
     pending_accept_len: u32 = 0,
-    /// Pending-accept control can be touched by the App control path while
-    /// the protocol worker removes cookie entries.
+    /// 待处理 accept 控制可能被 App 控制路径触碰，
+    /// 同时协议 worker 正在移除 cookie 表项。
     pending_accept_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 待处理连接的本地 IP
     pending_local_ip: u32 = 0,
@@ -347,11 +346,11 @@ pub const TcpSession = struct {
         @memset(std.mem.asBytes(&self.ooo_bitmap_slots), 0);
         self.pending_accept_len = 0;
         self.pending_accept_head = 0;
-        // P0-TASK10-FIX 2026-09-09: 惰性池化后新槽位的 cold 内存此前未被
+        // 历史任务10-FIX 2026-09-09: 惰性池化后新槽位的 cold 内存此前未被
         // 全量清零，必须显式复位 pending_accept_lock，否则 spinlock 初值
         // 为未定义内存，cmpxchgWeak(false,...) 永不成功 → 无限自旋。
         self.pending_accept_lock.store(false, .release);
-        // P0-TASK10-FIX 2026-09-09: 序列号字段必须归零。
+        // 历史任务10-FIX 2026-09-09: 序列号字段必须归零。
         // 原 init @memset(cold,0) 保证了 rcv_nxt/snd_nxt/snd_una 初值为 0，
         // 惰性池化后新槽位为未定义内存；pending-accept 播种逻辑依赖
         // "== 0 表示未初始化"（table.zig createAcceptedTcpHandle 补种），
@@ -379,8 +378,8 @@ pub const TcpSession = struct {
         self.challenge_cnt = 0;
     }
 
-    /// Check whether an equivalent pending accept is already queued without
-    /// mutating the listener queue.
+    /// 在不修改监听器队列的情况下，检查是否已排队
+    /// 等价的待处理 accept。
     pub fn hasPendingAccept(self: *const TcpSession, pending: TablePendingAccept) bool {
         const mutable = @constCast(self);
         mutable.lockPendingAccept();
@@ -396,7 +395,7 @@ pub const TcpSession = struct {
         return false;
     }
 
-    /// Check whether any pending accepts are queued.
+    /// 检查是否排队了任何待处理 accept。
     pub fn hasAnyPendingAccept(self: *const TcpSession) bool {
         const mutable = @constCast(self);
         mutable.lockPendingAccept();
@@ -433,9 +432,9 @@ pub const TcpSession = struct {
         return pending;
     }
 
-    /// 搜索并移除特定的待接受连接信息，使用 swap-with-last 替代 O(n) 前移。
+    /// 搜索并移除特定的待接受连接信息，使用与末尾交换替代 O(n) 前移。
     /// 由于 pending accept 无顺序要求，换尾删除可避免 ~128 次平均 memmove。
-    /// P0-PERF: 重复条目只可能由同一 tuple 的近期重传产生（SYN 路径不再
+    /// 重复条目只可能由同一 tuple 的近期重传产生（SYN 路径不再（P0-PERF）
     /// enqueue pending accept），因此从尾部（最近入队）反向搜索有界窗口即可
     /// O(1) 命中；未命中时回落到全量线性扫描，保证语义不变。
     pub fn removePendingAccept(self: *TcpSession, family: types.AddressFamily, local_ip: u32, remote_ip: u32, remote_ip6: [16]u8, remote_port: u16) bool {
@@ -465,7 +464,7 @@ pub const TcpSession = struct {
                 if (match) return self.removePendingAcceptAt(pool, i);
             }
         }
-        // Fallback: rare case where the stale entry is older than the window.
+        // 回退：过期表项早于窗口的罕见情况。
         var i: u32 = 0;
         while (i < self.pending_accept_len - scan_count) : (i += 1) {
             const idx = (self.pending_accept_head + i) % self.backlogRingCapacity();

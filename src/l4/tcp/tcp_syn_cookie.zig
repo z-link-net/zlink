@@ -1,5 +1,4 @@
-/// TCP SYN Cookie 模块
-/// TCP SYN Cookie module
+//! TCP SYN Cookie 模块。
 ///
 /// 功能说明：
 /// - 使用 SYN Cookie 机制防御 SYN Flood 攻击
@@ -56,15 +55,15 @@ pub const SynCookie = struct {
         return std.mem.readInt(u32, hash_result[0..4], .little);
     }
 
-    /// Stateless passive open: reserve four ISN bits for the peer's WS option.
-    /// The remaining 28 keyed bits still authenticate tuple and time slot.
-    /// 15 means the peer sent no WS (0 is a valid negotiated scale).
+    /// 无状态被动打开：为对端 WS 选项保留四个 ISN 比特。
+    /// 其余 28 个带密钥比特仍用于认证四元组与时间槽。
+    /// 15 表示对端未发送 WS（0 是有效的协商缩放）。
     pub const VerifiedOptions = struct { peer_wscale: ?u8 };
 
     fn encodeOptions(self: *const SynCookie, hash: u32, peer_wscale: ?u8) u32 {
         const code: u8 = if (peer_wscale) |ws| @min(ws, 14) else 15;
-        // Bind the visible option code to the keyed authenticator. Otherwise
-        // an ACK could change the scale by changing only the low four bits.
+        // 将可见的选项代码绑定到带密钥认证器。否则
+        // ACK 只需改变低四位就能改变缩放。
         var hasher = SipHash.init(&self.secret_key);
         var input: [5]u8 = undefined;
         std.mem.writeInt(u32, input[0..4], hash, .little);

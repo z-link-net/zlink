@@ -1,3 +1,4 @@
+//! TCP 快路径判定与接收处理。
 const std = @import("std");
 const types = @import("../types.zig");
 const buffer_mod = @import("../../mem/buffer.zig");
@@ -38,42 +39,42 @@ const rfc5961MayUpdateWindow = tcp_control.rfc5961MayUpdateWindow;
 const clonePayloadToStableBuffer = syn_cookie_handler.clonePayloadToStableBuffer;
 const pushEventBestEffort = tcp_events.pushEventBestEffort;
 
-// Fast Path Mask bit definitions
-// When session.fast_path_mask == FP_MASK_STABLE (or FP_MASK_STABLE_SACK), hot-path is eligible.
-// FP_MASK_STABLE      — no SACK, no timestamps, no rtx queue (baseline connections)
-// FP_MASK_STABLE_SACK — SACK negotiated, but no timestamps, no rtx queue
-// Both masks admit the same hot-path logic; only the SACK-ACK response differs.
+// 快路径掩码位定义
+// 当 session.fast_path_mask == FP_MASK_STABLE（或 FP_MASK_STABLE_SACK）时，可使用热路径。
+// FP_MASK_STABLE      — 无 SACK、无时间戳、无 rtx 队列（基线连接）
+// FP_MASK_STABLE_SACK — 已协商 SACK，但无时间戳、无 rtx 队列
+// 两种掩码都采用相同的热路径逻辑；只有 SACK-ACK 响应不同。
 pub const FP_BIT_ESTABLISHED: u32 = 1 << 0;
 pub const FP_BIT_NO_TS: u32 = 1 << 1;
 pub const FP_BIT_NO_SACK: u32 = 1 << 2;
 pub const FP_BIT_NO_RTX: u32 = 1 << 3;
-/// Classic (no-SACK, no-TS) fast path — all 4 bits set.
+/// 经典（无 SACK、无 TS）快路径 — 全部 4 位都置位。
 pub const FP_MASK_STABLE: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_SACK | FP_BIT_NO_RTX;
-/// SACK-capable (no-TS) fast path — FP_BIT_NO_SACK absent.
-/// Modern OS stacks always negotiate SACK; without this mask they would ALWAYS
-/// fall through to the slow path, causing ~18x throughput regression.
+/// 支持 SACK（无 TS）的快路径 — 缺少 FP_BIT_NO_SACK。
+/// 现代 OS 协议栈总会协商 SACK；若没有该掩码，它们将总是
+/// 落入慢路径，导致约 18 倍吞吐回退。
 pub const FP_MASK_STABLE_SACK: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_RTX;
 
-/// Return true when the session mask qualifies for the no-timestamp hot path
-/// (either classic or SACK-capable variant).
+/// 当会话掩码符合无时间戳热路径条件时返回 true
+/// （经典或支持 SACK 的变体）。
 pub inline fn isFpMaskStableNoTs(mask: u32) bool {
-    // FP_MASK_STABLE (0b1111) and FP_MASK_STABLE_SACK (0b1011) both have
-    // ESTABLISHED + NO_TS + NO_RTX set; they differ only in NO_SACK.
-    // Checking the three common bits is equivalent to accepting both masks.
+    // FP_MASK_STABLE（0b1111）和 FP_MASK_STABLE_SACK（0b1011）都设置了
+    // ESTABLISHED + NO_TS + NO_RTX；它们只在 NO_SACK 上不同。
+    // 检查这三个公共位等价于同时接受两种掩码。
     const COMMON: u32 = FP_BIT_ESTABLISHED | FP_BIT_NO_TS | FP_BIT_NO_RTX;
     return (mask & COMMON) == COMMON;
 }
 
-/// Called after any state change that could affect the fast path.
-/// Cost: 4 compares + 4 bitops — far cheaper than 10+ serial checks per packet.
+/// 在任何可能影响快路径的状态变化之后调用。
+/// 开销：4 次比较 + 4 次位运算 — 远低于每包 10 多次串行检查。
 ///
-/// Header prediction (P0-TASK6 2026-09-09): fast_path_expected mirrors the
-/// authoritative rcv_nxt in the HOT session entry. The data hot path compares
-/// packet seq against this field FIRST (no cold TcpSession load to reject a
-/// retransmit/ooo segment); only after it matches do we pay the cold-line
-/// reads for window/ooo validation. Every rcv_nxt advance in a hot path must
-/// bump fast_path_expected too, otherwise a stale prediction would silently
-/// reject valid in-order segments.
+/// 头部预测（历史任务6 2026-09-09）：fast_path_expected 镜像
+/// 热会话条目中的权威 rcv_nxt。数据热路径会首先将
+/// 数据包 seq 与该字段比较（无需加载冷 TcpSession 就能拒绝
+/// 重传/乱序段）；只有匹配之后才付出冷缓存行
+/// 读取代价来做窗口/乱序校验。热路径中每次推进 rcv_nxt 都必须
+/// 同步推进 fast_path_expected，否则过时的预测会静默
+/// 拒绝有效的按序数据段。
 pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tcp_ctrl: *const session_table_mod.TcpSession) void {
     var mask: u32 = 0;
     if (session.tcp_state == .established) mask |= FP_BIT_ESTABLISHED;
@@ -106,8 +107,8 @@ pub inline fn updateFastPathMask(session: *session_table_mod.TcpSessionEntry, tc
     session.has_ooo = (tcp_ctrl.ooo_bytes > 0 or tcp_ctrl.ooo_list != null);
 }
 
-/// Restore the peer WS encoded in the SYN cookie before interpreting the
-/// third ACK's advertised window. Cookie mode has no retained SYN state.
+/// 在解释第三次 ACK 的通告窗口之前，先恢复 SYN cookie 中
+/// 编码的对端 WS。Cookie 模式不保留 SYN 状态。
 pub fn initPassiveTcpParams(cfg: helpers.Config, v6: bool, ctrl: *session_table_mod.TcpSession, peer_window: u16, peer_wscale: ?u8) void {
     const opt = helpers.synOptionLayout(cfg, v6);
     ctrl.rcv_wscale = if (opt.wscale) |ws| ws else 0;
@@ -171,44 +172,44 @@ pub inline fn updateScaledSendWindow(target: anytype, tcp: tcp_mod.TcpView, rfc5
     if (tcp_mod.seqGt(eff_right, target.snd_hiwat)) target.snd_hiwat = eff_right;
 }
 
-/// ACK-only hot path: single mask check replaces 10+ serial conditions.
-/// Accepts FP_MASK_STABLE (no-SACK) and FP_MASK_STABLE_SACK (SACK-negotiated) so
-/// that modern TCP stacks that always negotiate SACK are not permanently locked out.
+/// 仅 ACK 热路径：单次掩码检查替代 10 多个串行条件。
+/// 接受 FP_MASK_STABLE（无 SACK）与 FP_MASK_STABLE_SACK（已协商 SACK），
+/// 使总会协商 SACK 的现代 TCP 协议栈不会被永久排除。
 pub inline fn isAckOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     _ = self;
     if (!has_ack or has_payload) return false;
-    // Accept both STABLE and STABLE_SACK masks (established + no-TS + no-RTX).
+    // 同时接受 STABLE 和 STABLE_SACK 掩码（established + no-TS + no-RTX）。
     if (!isFpMaskStableNoTs(session.fast_path_mask)) return false;
-    // per-packet volatile fields (can't precompute)
+    // 每包易变字段（无法预计算）
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
-    // NOTE: tcp.sack_permitted is set ONLY on SYN/SYN-ACK options; DATA packets never
-    // carry it, so checking it here would be a no-op in practice — but be safe.
+    // 注意：tcp.sack_permitted 仅在 SYN/SYN-ACK 选项中设置；DATA 数据包从不
+    // 携带它，因此这里检查它实际上没有作用 — 但为了安全仍保留。
     if (tcp.tsval != null or tcp.sack_blocks_len != 0) return false;
     // P1-2: 直接读取热字段 session.snd_una / snd_nxt，完全消除冷区 cache miss
     return tcp_mod.seqLe(session.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, session.snd_nxt);
 }
 
-/// Data hot path: header-prediction seq gate (hot field) + in-order/window validation.
-/// The predicted next RX seq is mirrored in the HOT entry (fast_path_expected) so a
-/// retransmit/OOO segment can be rejected with a single hot-line compare before any
-/// cold TcpSession read; only after the prediction matches do we pay the cold-line
-/// loads for ooo_bytes / snd window. (P0-TASK6 2026-09-09)
+/// 数据热路径：头部预测 seq 门（热字段）+ 按序/窗口校验。
+/// 预测的下一个 RX seq 镜像在热条目（fast_path_expected）中，因此
+/// 重传/乱序段可以在任何冷 TcpSession 读取之前用单次热缓存行比较
+/// 被拒绝；只有预测匹配之后才付出冷缓存行
+/// 读取代价来校验 ooo_bytes / snd 窗口。(历史任务6 2026-09-09)
 ///
-/// Accepts FP_MASK_STABLE (no-SACK) and FP_MASK_STABLE_SACK (SACK-negotiated).
-/// In-order DATA packets never carry SACK-Permitted (Kind=4) options; those appear
-/// only in SYN/SYN-ACK. Checking tcp.sack_permitted here was a semantic error.
+/// 接受 FP_MASK_STABLE（无 SACK）与 FP_MASK_STABLE_SACK（已协商 SACK）。
+/// 按序 DATA 数据包从不携带 SACK-Permitted（Kind=4）选项；它们只出现
+/// 在 SYN/SYN-ACK 中。这里检查 tcp.sack_permitted 曾是语义错误。
 pub inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const session_table_mod.Session, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     _ = self;
     if (!has_ack or !has_payload) return false;
-    // Accept both STABLE and STABLE_SACK masks.
+    // 同时接受 STABLE 和 STABLE_SACK 掩码。
     if (!isFpMaskStableNoTs(session.fast_path_mask)) return false;
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
-    // tcp.sack_permitted is only parsed from SYN options, never from DATA; skip it.
-    // tcp.sack_blocks_len != 0 means the peer's SACK blocks are in this packet (OOO
-    // notification from the remote); reject to walk the SACK scoreboard on slow path.
+    // tcp.sack_permitted 只从 SYN 选项解析，从不由 DATA 解析；跳过它。
+    // tcp.sack_blocks_len != 0 表示本包携带对端的 SACK 块（来自远端的
+    // 乱序通知）；拒绝它以便在慢路径上遍历 SACK scoreboard。
     if (tcp.tsval != null or tcp.sack_blocks_len != 0) return false;
-    // Header prediction: reject out-of-order / retransmitted segments with the HOT
-    // mirrored expected seq only.
+    // 头部预测：仅用热条目中镜像的期望 seq
+    // 拒绝乱序/重传数据段。
     if (tcp.seq_num != session.fast_path_expected) return false;
     // P1-2: 直接读取热字段 session.has_ooo / rcv_nxt / snd_una / snd_nxt，热路径完全不碰冷结构！
     if (session.has_ooo) return false;
@@ -218,21 +219,21 @@ pub inline fn isDataOnlyEstablishedHotPath(self: anytype, session: *const sessio
         tcp_mod.seqLe(session.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, session.snd_nxt);
 }
 
-/// Timestamp DATA hot path: timestamps are common on real TCP clients, but
-/// they cannot use the no-options fast-path mask.  Keep the same strict
-/// in-order and window checks while preserving PAWS validation below; packets
-/// with SACK/OOO or an invalid sequence remain on the general path.
-/// Timestamp DATA hot path: timestamps are common on real TCP clients, but
-/// they cannot use the no-options fast-path mask.  Keep the same strict
-/// in-order and window checks while preserving PAWS validation below; packets
-/// with SACK/OOO or an invalid sequence remain on the general path.
-/// tcp.sack_permitted is never present on DATA packets (SYN-only option).
+/// 时间戳 DATA 快路径：时间戳在真实 TCP 客户端中很常见，但
+/// 它们不能使用无选项快路径掩码。在保留下方 PAWS 校验的同时，
+/// 维持同样严格的有序与窗口检查；带 SACK/OOO 或无效序列号的
+/// 数据包仍走通用路径。
+/// 时间戳 DATA 快路径：时间戳在真实 TCP 客户端中很常见，但
+/// 它们不能使用无选项快路径掩码。在保留下方 PAWS 校验的同时，
+/// 维持同样严格的有序与窗口检查；带 SACK/OOO 或无效序列号的
+/// 数据包仍走通用路径。
+/// tcp.sack_permitted 从不出现在 DATA 数据包上（仅 SYN 选项）。
 pub inline fn isTimestampDataHotPath(session: *const session_table_mod.Session, tcp_ctrl: *const session_table_mod.TcpSession, tcp: tcp_mod.TcpView, has_payload: bool, has_ack: bool) bool {
     if (!has_ack or !has_payload) return false;
     if (session.tcp_state != .established) return false;
     if ((tcp.flags & (tcp_mod.TCP_FLAG_SYN | tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_RST)) != 0) return false;
-    // Require timestamp option; reject if peer is sending SACK blocks (OOO notification).
-    // Do NOT check tcp.sack_permitted — that field is only parsed from SYN options.
+    // 要求时间戳选项；若对端正在发送 SACK 块（乱序通知）则拒绝。
+    // 不要检查 tcp.sack_permitted — 该字段只从 SYN 选项解析。
     if (tcp.tsval == null or tcp.sack_blocks_len != 0) return false;
     if (tcp_ctrl.ooo_bytes != 0) return false;
     return tcp.seq_num == tcp_ctrl.rcv_nxt and
@@ -586,7 +587,7 @@ pub fn processMatchedSession(
         return outcome;
     }
 
-    // P0-TASK6 2026-09-09: 移除遗留 fast_candidate 重复块。该块无条件投递
+    // 历史任务6 2026-09-09: 移除遗留 fast_candidate 重复块。该块无条件投递
     // payload 但不校验 seq==rcv_nxt 也不推进 rcv_nxt，在弱乱序/首次数据段上
     // 会导致数据流错位（交付重复或乱序段且 ACK 不前进）。现在由上方的
     // isDataOnlyEstablishedHotPath（严格 in-order + 头部预测）与 timestamp
@@ -643,7 +644,7 @@ pub fn processMatchedSession(
         const transition = handleSynReceivedAck(session, tcp);
         self.sessions.getTcpCtrl(session).snd_una = tcp.ack_num;
         self.sessions.getTcpCtrl(session).snd_nxt = tcp.ack_num;
-        // Preserve pre-seeded rcv_nxt (tests and pre-accepted conn path may set it explicitly).
+        // 保留预置的 rcv_nxt（测试和预先 accept 的连接路径可能显式设置它）。
         if (self.sessions.getTcpCtrl(session).rcv_nxt == 0) {
             self.sessions.getTcpCtrl(session).rcv_nxt = tcp.seq_num;
         }
@@ -679,10 +680,10 @@ pub fn processMatchedSession(
                 .readable_bytes = 0,
             });
             session_api.releaseSessionTcpBuffers(self, session);
-            // The connection RX queue is indexed by the reusable session slot.
-            // Drain it before closing the session, otherwise queued PacketBufs
-            // survive slot reuse and a later recvPacket() can observe a freed
-            // Engine-pool entry (refcnt=0).
+            // 连接 RX 队列按可复用的会话槽位索引。
+            // 关闭会话前先排空它，否则排队的 PacketBuf
+            // 会在槽位复用后残留，之后 recvPacket() 可能观察到已释放的
+            // Engine 池条目（refcnt=0）。
             deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
@@ -752,8 +753,8 @@ pub fn processMatchedSession(
                 });
             }
         }
-        // DIAG (bounded): payload accepted but no read event produced — the
-        // freeze signature. Log conn/session/tcp state with sequence numbers.
+        // DIAG（有界）：载荷已接收但未产生读事件——
+        // 冻结特征。记录 conn/session/tcp 状态与序列号。
         if (debug_mode and readable == 0 and self.stats.payload_no_readable_log_tick % 64 == 0) {
             const ctrl = self.sessions.getTcpCtrl(session);
             std.log.debug("TCP_DIAG payload_no_readable conn_slot={} gen={} state={any} flags=0x{x} seq={d} ack={d} payload_len={d} delivered={d} rcv_nxt={d} rcv_wnd={d} ooo_bytes={d} l4_diag=conn_rx_cnt={d}", .{
@@ -773,8 +774,8 @@ pub fn processMatchedSession(
     const fin_transition = advanceTcpStateOnFin(session, tcp);
 
     if ((tcp.flags & tcp_mod.TCP_FLAG_FIN) != 0 and (fin_transition.send_ack or session.tcp_state == .close_wait or session.tcp_state == .time_wait or session.tcp_state == .closing)) {
-        // FIN consumes one sequence number; advance rcv_nxt before sending the ACK
-        // so that ack_num == peer_seq + payload_len + 1.
+        // FIN 消耗一个序列号；发送 ACK 之前推进 rcv_nxt，
+        // 使 ack_num == peer_seq + payload_len + 1。
         self.sessions.getTcpCtrl(session).rcv_nxt +%= 1;
         enqueueTemplatedAck(self, session, l3_proto, self.sessions.getTcpCtrl(session).snd_nxt, self.sessions.getTcpCtrl(session).rcv_nxt);
         // 对端发送 FIN 进入 close_wait 状态：启动 close_timeout 定时器（2MSL），

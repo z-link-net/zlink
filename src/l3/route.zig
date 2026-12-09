@@ -1,5 +1,4 @@
-/// IPv4 路由表模块
-/// IPv4 routing table module
+//! IPv4 路由表模块。
 ///
 /// 功能说明：
 /// - 基于 DXR 算法的 24-8 LPM（最长前缀匹配）路由表
@@ -359,7 +358,7 @@ test "route: route table lpm" {
     var rt = try RouteTable.init(testing.allocator);
     defer rt.deinit();
 
-    // Default route
+    // 默认路由
     try rt.addRoute(0x0000_0000, 0, 0xC0A80101, 1, 100);
     // 192.168.1.0/24
     try rt.addRoute(0xC0A8_0100, 24, 0, 1, 10);
@@ -368,22 +367,22 @@ test "route: route table lpm" {
     // 10.0.0.0/8
     try rt.addRoute(0x0A00_0000, 8, 0x0A000001, 3, 10);
 
-    // Test 1: Match /25
+    // 测试 1：匹配 /25
     const r1 = rt.lookup(0xC0A8_0181).?;
     try testing.expectEqual(@as(u8, 25), r1.mask_len);
     try testing.expectEqual(@as(u32, 2), r1.iface_idx);
 
-    // Test 2: Match /24
+    // 测试 2：匹配 /24
     const r2 = rt.lookup(0xC0A8_0105).?;
     try testing.expectEqual(@as(u8, 24), r2.mask_len);
     try testing.expectEqual(@as(u32, 1), r2.iface_idx);
 
-    // Test 3: Match /8
+    // 测试 3：匹配 /8
     const r3 = rt.lookup(0x0A02_0304).?;
     try testing.expectEqual(@as(u8, 8), r3.mask_len);
     try testing.expectEqual(@as(u32, 3), r3.iface_idx);
 
-    // Test 4: Default route
+    // 测试 4：默认路由
     const r4 = rt.lookup(0x0808_0808).?;
     try testing.expectEqual(@as(u8, 0), r4.mask_len);
     try testing.expectEqual(@as(u32, 0xC0A80101), r4.gateway);

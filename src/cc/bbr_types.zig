@@ -1,4 +1,4 @@
-//! BBR (Bottleneck Bandwidth and Round-trip propagation time) 基础类型与常量定义
+//! BBR (Bottleneck Bandwidth and Round-trip propagation time) 基础类型与常量定义。
 //!
 //! 依据 RFC draft-cardwell-iccrg-bbr-congestion-control-02 设计
 

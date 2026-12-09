@@ -1,4 +1,4 @@
-//! TCP 共享类型定义（从 engine_tcp.zig 提取）
+//! TCP 共享类型定义。
 //! 供 engine_tcp.zig 及其子模块共同使用，避免循环依赖。
 const std = @import("std");
 const buffer_mod = @import("../../mem/buffer.zig");

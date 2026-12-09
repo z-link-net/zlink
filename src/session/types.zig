@@ -1,5 +1,4 @@
-/// 会话与句柄类型定义模块
-/// Session and handle type definitions module
+//! 会话与句柄类型定义模块。
 ///
 /// 功能说明：
 /// - 定义协议核心库稳定句柄类型
@@ -254,7 +253,9 @@ pub const Stats = struct {
     udp_flow_cache_hits: u64 = 0,
     udp_flow_cache_misses: u64 = 0,
 
-    // === 逐级诊断计数器 (Pipeline Stage Diagnostics) ===
+    // ============================================================================
+    // 逐级诊断计数器 (Pipeline Stage Diagnostics)
+    // ============================================================================
     // RX → TCP → Deliver → App → Send → TX → Complete
     stage_rx_tcp_input: u64 = 0, // TCP 段进入处理 (有 payload 的 TCP 包)
     stage_rx_tcp_payload: u64 = 0, // TCP 有效载荷包
@@ -274,15 +275,21 @@ pub const Stats = struct {
     stage_tx_ring_push_ok: u64 = 0, // tx_ring.push 成功
     stage_tx_ring_push_fail: u64 = 0, // tx_ring.push 失败 (队列满)
     stage_send_wouldblock: u64 = 0, // engine.send 返回 WouldBlock (cwnd/wnd=0)
-    // === ICMP 差错生成 (ZL-05) ===
+    // ============================================================================
+    // ICMP 差错生成 (ZL-05)
+    // ============================================================================
     icmp_errors_sent: u64 = 0, // 成功入 tx_ring 的 ICMP 差错报文数
     icmp_errors_suppressed: u64 = 0, // 被限速或 RFC 不应答规则抑制的差错数
     icmp_errors_dropped: u64 = 0, // 生成失败（长度/内存）或 tx_ring 满丢弃的差错数
-    // === 用户态 TSO（软件 GSO）统计 (P0-TASK7) ===
+    // ============================================================================
+    // 用户态 TSO（软件 GSO）统计 (历史任务7)
+    // ============================================================================
     tcp_tso_sends: u64 = 0, // 命中 TSO 分段路径的 send 调用次数
     tcp_tso_segments: u64 = 0, // 由此产生的 TX 分段（MSS 帧）总数
 
-    // === TX send 子阶段耗时 (ns) — 由 engine_session_api.send 累计 ===
+    // ============================================================================
+    // TX send 子阶段耗时 (ns) — 由 engine_session_api.send 累计
+    // ============================================================================
     // 原子计数器，支持多线程（多个 IO worker 共享同一 engine）并发累加
     send_session_lookup_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     send_cwnd_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -296,7 +303,9 @@ pub const Stats = struct {
     send_finalize_timer_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     send_push_event_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
-    // === send 耗时分布 (P0-DIST 2026-08-02) ===
+    // ============================================================================
+    // send 耗时分布 (P0-DIST 2026-08-02)
+    // ============================================================================
     send_qt_fast: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     send_qt_med: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     send_qt_slow: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),

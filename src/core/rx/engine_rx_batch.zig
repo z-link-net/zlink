@@ -1,4 +1,4 @@
-/// Engine 批量帧处理流水线（`BATCH_SEGMENT_LIMIT` 报文批处理向量化路径）
+//! Engine 批量帧处理流水线。
 /// Engine batched frame processing pipeline (vectorized batch path)
 const std = @import("std");
 const types = @import("../types.zig");

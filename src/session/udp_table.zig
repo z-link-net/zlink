@@ -1,5 +1,4 @@
-/// UDP 会话表模块
-/// UDP session table module
+//! UDP 会话表模块。
 ///
 /// 功能说明：
 /// - 定义 UDP 会话表的热/冷数据类型（UdpSessionEntry / UdpSession）
@@ -23,9 +22,9 @@ pub const UdpSessionEntry = struct {
     last_rx_ns: u64 = 0,
     /// 句柄索引
     slot_index: types.HandleIndex = 0,
-    /// Socket ID
+    /// 套接字 ID
     socket_id: types.SocketId = 0,
-    /// PCB ID
+    /// PCB 标识
     pcb_id: types.PcbId = 0,
     /// 连接代数（句柄验证）
     conn_generation: types.HandleGeneration = 0,

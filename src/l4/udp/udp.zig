@@ -1,5 +1,4 @@
-/// UDP传输层模块
-/// UDP transport layer module
+//! UDP 传输层模块。
 ///
 /// 功能说明：
 /// - 解析和构建UDP数据报

@@ -1,4 +1,4 @@
-//! 微秒级令牌桶发包节奏器 (Token Bucket Packet Pacer)
+//! 微秒级令牌桶发包节奏器（Token Bucket Packet Pacer）。
 //!
 //! 用于消解 TCP 微突发 (Micro-burst)，平滑数据包发送间隔。
 //! 基于纳秒单调时钟更新令牌桶，支持发包透支与微突发上限保护。

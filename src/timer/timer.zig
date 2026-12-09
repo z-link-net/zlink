@@ -1,5 +1,4 @@
-/// 定时器模块
-/// Timer module for scheduling time-based events
+//! 定时器模块，用于调度基于时间的事件。
 ///
 /// 功能说明：
 /// - 支持定时事件调度
@@ -67,7 +66,7 @@ pub const Timer = struct {
         id: TimerId,
     };
 
-    /// P0-OPT 2026-08-02: TimerId → entry_idx 用直接数组替代 hash map。
+    /// TimerId → entry_idx 用直接数组替代 hash map（P0-OPT 2026-08-02）。
     /// 实测：AutoHashMap(Wyhash) Debug 50us/put、ReleaseFast 4.2us/put；
     /// identity hash 在 churn 模式因 backward-shift 长链更慢（231us/put）。
     /// 直接数组 (timer_id & mask 索引 + generation 校验) 仅 11ns/put。
@@ -88,7 +87,7 @@ pub const Timer = struct {
     next_id: TimerId,
     /// 空闲条目链表头
     free_head: ?u32,
-    /// P0-OPT 2026-08-02: 直接数组替代 hash map (O(1) 无探测)。
+    /// 直接数组替代 hash map (O(1) 无探测)（P0-OPT 2026-08-02）。
     /// id_to_slot[slot] = entry_idx, 0xFFFFFFFF = 空
     /// id_gen[slot] = id >> gen_shift (generation 防 wrap 重用)
     id_to_slot: []u32,
@@ -121,9 +120,9 @@ pub const Timer = struct {
     /// 校准统计——确认 RTO timer 是否"创建-取消"成对，
     /// 被 observability.zig 消费导出。
     diag_cancel_total: u64 = 0,
-    /// Number of cancels that found an active entry after the active counter
-    /// had already reached zero. This is a safety-net signal for a lifecycle
-    /// race; it must remain zero in a correctly serialized owner path.
+    /// 活动计数已归零后，取消操作仍找到活动条目的次数。
+    /// 这是生命周期竞态的安全网信号；
+    /// 在正确串行化的属主路径中它必须保持为零。
     diag_cancel_underflow_guarded: u64 = 0,
     active_count: u32,
 
@@ -252,12 +251,12 @@ pub const Timer = struct {
 
         self.wheel_ctx[entry_idx] = .{ .timer = self, .entry_idx = @intCast(entry_idx) };
         const node = &self.wheel_nodes[entry_idx];
-        // Keep the wheel clock monotonic.  Initialising current_tick from the
-        // first deadline makes an out-of-order second schedule invisible when
-        // it lands in an earlier tick (for example, schedule 2ms then 1ms).
-        // Starting at zero is safe: a far-future first deadline is handled by
-        // fastForward(), while short deadlines advance through the small
-        // number of elapsed ticks normally.
+        // 保持时间轮时钟单调。若用首个截止时间初始化 current_tick，
+        // 后续乱序的第二次调度落在更早的 tick 时会不可见
+        // （例如先调度 2ms 再调度 1ms）。
+        // 从零开始是安全的：很远的首个截止时间由
+        // fastForward() 处理，而较短的截止时间会正常
+        // 经过少量流逝 tick 推进。
         node.expires = nsToTickCeil(deadline_ns);
         node.ctx = &self.wheel_ctx[entry_idx];
         node.next = null;
@@ -487,7 +486,7 @@ pub const Timer = struct {
         };
     }
 
-    /// Diagnostic: 定位 stuck timer 的 wheel node 位置。
+    /// 诊断：定位卡住定时器的 wheel 节点位置。
     pub fn diagStuckNode(self: *const Timer) [5]u64 {
         var res = [_]u64{ 0, 0, 0, 0, 0 };
         if (self.deadline_heap.items.len == 0) return res;
@@ -504,7 +503,7 @@ pub const Timer = struct {
         return res;
     }
 
-    /// Diagnostic:: 定位 stuck node 所在的 wheel level（0-3）。
+    /// 诊断：定位卡住节点所在的 wheel 层级（0-3）。
     /// 遍历 4 层查找 prev 非空（已在 wheel 中）且 id 匹配的 node。
     pub fn diagStuckLevel(self: *const Timer) u8 {
         if (self.deadline_heap.items.len == 0) return 0xFF;

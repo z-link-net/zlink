@@ -1,5 +1,4 @@
-/// Engine 接收路径实现
-/// Engine RX path implementation
+//! Engine 接收路径实现。
 ///
 /// 该模块封装数据包接收路径中的协议匹配与分类逻辑，以及入向批处理流水线入口。
 /// 依赖边界：
@@ -284,8 +283,8 @@ pub fn cleanupUnprocessedBatch(self: anytype, frames: []const *buffer_mod.Packet
     var i = start;
     while (i < frames.len) : (i += 1) {
         var first_occurrence = true;
-        // Processed-prefix entries remain owned by the successful prefix.
-        // Scan from zero so an aliased pointer is never freed as suffix data.
+        // 已处理前缀的条目仍归成功的前缀所有。
+        // 从零开始扫描，避免把别名指针当作后缀数据释放。
         var previous: usize = 0;
         while (previous < i) : (previous += 1) {
             if (frames[previous] == frames[i]) {

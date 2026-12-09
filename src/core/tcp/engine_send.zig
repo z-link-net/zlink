@@ -41,7 +41,7 @@ pub const TxSendCtx = struct {
 };
 
 /// 构建 TCP SYN 帧元数据
-/// Build TCP SYN frame metadata
+/// 构建 TCP SYN 帧元数据
 ///
 /// SYN 必须携带 MSS 选项（RFC 879），否则对端只能按 536 字节缺省值分段；
 /// Window Scale / SACK-Permitted 按配置给出，与 SYN-ACK 使用同一份布局判定。
@@ -75,7 +75,7 @@ pub fn buildTcpSynMeta(
 }
 
 /// 构建 TCP FIN 帧元数据
-/// Build TCP FIN frame metadata
+/// 构建 TCP FIN 帧元数据
 pub fn buildTcpFinMeta(
     l3_proto: EventL3Proto,
     src_port: types.Port,
@@ -102,7 +102,7 @@ pub fn buildTcpFinMeta(
 }
 
 /// 构建 TCP RST 帧元数据
-/// Build TCP RST frame metadata
+/// 构建 TCP RST 帧元数据
 pub fn buildTcpRstMeta(
     l3_proto: EventL3Proto,
     src_port: types.Port,
@@ -129,7 +129,7 @@ pub fn buildTcpRstMeta(
 }
 
 /// 构建 UDP 帧元数据
-/// Build UDP frame metadata
+/// 构建 UDP 帧元数据
 pub fn buildUdpMeta(
     l3_proto: EventL3Proto,
     src_port: types.Port,
@@ -157,7 +157,7 @@ pub fn buildUdpMeta(
 }
 
 /// 检查 TCP 发送窗口是否允许发送
-/// Check if TCP send window allows sending
+/// 检查 TCP 发送窗口是否允许发送
 pub fn canSendTcp(
     session: *const session_table_mod.Session,
     data_len: usize,
@@ -186,7 +186,7 @@ pub fn canSendTcpPaced(
 }
 
 /// 计算 IP 头长度
-/// Calculate IP header length
+/// 计算 IP 头长度
 pub fn ipHeaderLen(l3_proto: EventL3Proto) u16 {
     return switch (l3_proto) {
         .ipv4 => ipv4_mod.IPV4_HDR_MIN_SIZE,
@@ -196,7 +196,7 @@ pub fn ipHeaderLen(l3_proto: EventL3Proto) u16 {
 }
 
 /// 计算 L4 头长度
-/// Calculate L4 header length
+/// 计算 L4 头长度
 pub fn l4HeaderLen(l4_proto: EventL4Proto) u16 {
     return switch (l4_proto) {
         .tcp => 20,
@@ -206,13 +206,13 @@ pub fn l4HeaderLen(l4_proto: EventL4Proto) u16 {
 }
 
 /// 计算帧总长度
-/// Calculate total frame length
+/// 计算总帧长度
 pub fn frameLen(l3_proto: EventL3Proto, l4_proto: EventL4Proto, payload_len: u16) u16 {
     return ethernet.ETH_HDR_SIZE + ipHeaderLen(l3_proto) + l4HeaderLen(l4_proto) + payload_len;
 }
 
 /// 检查是否超过内联负载上限
-/// Check if payload exceeds inline capacity
+/// 检查负载是否超过内联容量
 pub fn exceedsInlineCap(cfg: Config, payload_len: u16) bool {
     return payload_len > helpers.txInlinePayloadCap(cfg);
 }

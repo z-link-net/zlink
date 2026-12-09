@@ -15,7 +15,7 @@ pub const Deadline = deadline_mod.Deadline;
 pub const ConnHandle = handles.ConnHandle;
 
 /// 推进协议时间
-/// Advance protocol time
+/// 推进协议时间
 pub fn advance(engine: anytype, now_ns: u64) types.Error!void {
     return advanceBounded(engine, now_ns, 16);
 }

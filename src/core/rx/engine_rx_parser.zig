@@ -1,5 +1,5 @@
 //! Engine 硬件加速与通用 TCP 解析器。
-/// Engine hardware-accelerated and generic TCP parser
+/// 引擎硬件加速与通用 TCP 解析器
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../types.zig");

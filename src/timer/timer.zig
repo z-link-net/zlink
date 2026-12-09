@@ -10,7 +10,7 @@ const session = @import("../session/types.zig");
 const wheel_mod = @import("wheel.zig");
 
 /// 定时器ID类型
-/// Timer ID type
+/// 定时器 ID 类型
 pub const TimerId = u32;
 
 /// 默认定时器容量（用于 init()，实际上限由 initWithCapacity 传入）
@@ -25,7 +25,7 @@ pub const MAX_TIMERS = 65536;
 pub const TIMER_FIRED_MASK: u32 = MAX_TIMERS - 1;
 
 /// 定时器事件类型
-/// Timer event type
+/// 定时器事件类型
 pub const Event = union(enum) {
     /// TCP重传事件
     tcp_retransmit: session.PcbId,
@@ -44,7 +44,7 @@ pub const Event = union(enum) {
 };
 
 /// 定时器条目
-/// Timer entry
+/// 定时器条目
 pub const TimerEntry = struct {
     /// 定时器ID
     id: TimerId,
@@ -59,7 +59,7 @@ pub const TimerEntry = struct {
 };
 
 /// 定时器结构
-/// Timer structure
+/// 定时器结构
 pub const Timer = struct {
     const DeadlineHeapItem = struct {
         deadline_ns: u64,
@@ -197,7 +197,7 @@ pub const Timer = struct {
     }
 
     /// 释放定时器资源
-    /// Deinitialize timer
+    /// 反初始化定时器
     pub fn deinit(self: *Timer) void {
         self.deadline_heap.deinit(self.allocator);
         self.allocator.free(self.id_gen);
@@ -209,7 +209,7 @@ pub const Timer = struct {
     }
 
     /// 调度定时事件
-    /// Schedule a timer event
+    /// 调度定时器事件
     /// 参数 deadline_ns: 截止时间 (纳秒时间戳)
     /// 参数 ev: 事件类型
     /// 返回: 定时器ID
@@ -290,7 +290,7 @@ pub const Timer = struct {
     }
 
     /// 取消定时器
-    /// Cancel a timer
+    /// 取消定时器
     /// 参数 id: 定时器ID
     pub fn cancel(self: *Timer, id: TimerId) void {
         self.diag_cancel_total +%= 1;
@@ -326,7 +326,7 @@ pub const Timer = struct {
     }
 
     /// 轮询到期事件（批处理优化版）
-    /// Poll expired events (batch optimized)
+    /// 轮询过期事件（批量优化）
     /// 参数 now_ns: 当前时间 (纳秒时间戳)
     /// 参数 out: 输出事件数组
     /// 返回: 到期事件数量
@@ -335,7 +335,7 @@ pub const Timer = struct {
     }
 
     /// 批量轮询到期事件
-    /// Batch poll expired events
+    /// 批量轮询过期事件
     /// 核心优化：
     /// - 一次推进时间轮，批量处理所有到期事件
     /// - 使用位运算替代模运算
@@ -409,7 +409,7 @@ pub const Timer = struct {
     }
 
     /// 获取下一个到期时间
-    /// Get next deadline
+    /// 获取下一个截止时间
     pub fn nextDeadline(self: *Timer) ?u64 {
         if (self.wheel_next_deadline_dirty) {
             self.refreshNextDeadlineFromHeap();
@@ -668,7 +668,7 @@ pub const Timer = struct {
     }
 
     /// 查找空闲条目
-    /// Find a free entry
+    /// 查找空闲条目
     fn findFreeEntry(self: *Timer) ?u32 {
         if (self.free_head) |head| {
             if (head >= self.capacity) {

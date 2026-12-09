@@ -1,5 +1,5 @@
 //! Engine 批量帧处理流水线。
-/// Engine batched frame processing pipeline (vectorized batch path)
+/// 引擎批量帧处理流水线（向量化批路径）
 const std = @import("std");
 const types = @import("../types.zig");
 const batch_mod = @import("../batch.zig");

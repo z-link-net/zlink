@@ -30,19 +30,19 @@ pub const EventQueueCtx = struct {
 };
 
 /// 检查事件队列是否已满
-/// Check if event queue is full
+/// 检查事件队列是否已满
 pub fn isFull(ctx: *const EventQueueCtx) bool {
     return ctx.count.* >= ctx.max_capacity;
 }
 
 /// 获取当前事件数量
-/// Get current event count
+/// 获取当前事件数
 pub fn count(ctx: *const EventQueueCtx) usize {
     return ctx.count.*;
 }
 
 /// 入队一个事件（使用位运算优化）
-/// Push an event to the queue (bitwise optimized)
+/// 向队列压入事件（位运算优化）
 pub fn push(ctx: *EventQueueCtx, ev: Event) types.Error!void {
     if (ctx.count.* >= ctx.max_capacity) return types.Error.NoMem;
     const tail = (ctx.head.* + ctx.count.*) & (ctx.events.len - 1);
@@ -51,7 +51,7 @@ pub fn push(ctx: *EventQueueCtx, ev: Event) types.Error!void {
 }
 
 /// 出队一个事件（使用位运算优化）
-/// Pop an event from the queue (bitwise optimized)
+/// 从队列弹出事件（位运算优化）
 pub fn pop(ctx: *EventQueueCtx) ?Event {
     if (ctx.count.* == 0) return null;
     const ev = ctx.events[ctx.head.*];
@@ -61,7 +61,7 @@ pub fn pop(ctx: *EventQueueCtx) ?Event {
 }
 
 /// 批量出队事件（优化版：减少函数调用开销）
-/// Pop multiple events from the queue (optimized)
+/// 从队列弹出多个事件（优化）
 pub fn popBatch(ctx: *EventQueueCtx, out: []Event) usize {
     const available = ctx.count.*;
     const to_pop = @min(available, out.len);
@@ -75,14 +75,14 @@ pub fn popBatch(ctx: *EventQueueCtx, out: []Event) usize {
 }
 
 /// 清空事件队列
-/// Clear all events from the queue
+/// 清空队列中所有事件
 pub fn clear(ctx: *EventQueueCtx) void {
     ctx.head.* = 0;
     ctx.count.* = 0;
 }
 
 /// 计算事件队列容量
-/// Calculate event queue capacity from config
+/// 根据配置计算事件队列容量
 pub fn capacityFromConfig(cfg: Config) usize {
     return engine_helpers.eventCapacity(cfg);
 }

@@ -1,5 +1,5 @@
 //! Engine 性能探针结构。
-/// Engine performance probe structure
+/// 引擎性能探针结构
 const handles = @import("handles.zig");
 pub const ConnHandle = handles.ConnHandle;
 

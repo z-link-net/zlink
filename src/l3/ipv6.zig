@@ -24,11 +24,11 @@ const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 
 /// IPv6头长度
-/// IPv6 header length
+/// IPv6 头长度
 pub const IPV6_HDR_SIZE: u16 = 40;
 
 /// IPv6扩展头类型
-/// IPv6 extension header types
+/// IPv6 扩展头类型
 pub const IPV6_NEXT_HOPBYHOP: u8 = 0;
 pub const IPV6_NEXT_TCP: u8 = 6;
 pub const IPV6_NEXT_UDP: u8 = 17;
@@ -41,7 +41,7 @@ pub const IPV6_NEXT_NONE: u8 = 59;
 pub const IPV6_NEXT_DSTOPTS: u8 = 60;
 
 /// IPv6头结构（所有字段保存为本地字节序）
-/// IPv6 header structure (all fields stored in native byte order)
+/// IPv6 头结构（所有字段为主机字节序）
 ///
 /// 注意：不能使用 packed struct，因为 [16]u8 数组没有 bit-packed 表示。
 /// 序列化（write）和反序列化（parse）时进行显式字节序转换。
@@ -63,7 +63,7 @@ pub const Ipv6Hdr = struct {
 };
 
 /// IPv6解析结果
-/// IPv6 parse result
+/// IPv6 解析结果
 pub const Ipv6View = struct {
     /// IPv6 头
     hdr: Ipv6Hdr,
@@ -129,13 +129,13 @@ pub const ExtHdrResult = struct {
 pub const IPV6_MAX_EXT_HOPS: u8 = 8;
 
 /// 获取IPv6版本
-/// Get IPv6 version (hdr fields in native byte order)
+/// 获取 IPv6 版本（头字段为主机字节序）
 pub fn version(hdr: *const Ipv6Hdr) u8 {
     return @as(u8, @truncate(hdr.ver_tc_flow0 >> 12));
 }
 
 /// 获取流量类别
-/// Get traffic class
+/// 获取流量类别
 pub fn trafficClass(hdr: *const Ipv6Hdr) u8 {
     return @as(u8, @truncate((hdr.ver_tc_flow0 >> 4) & 0xFF));
 }
@@ -156,13 +156,13 @@ pub fn ecnField(hdr: *const Ipv6Hdr) core.EcnField {
 }
 
 /// 获取流标签
-/// Get flow label
+/// 获取流标签
 pub fn flowLabel(hdr: *const Ipv6Hdr) u32 {
     return (@as(u32, hdr.ver_tc_flow0 & 0x0FFF) << 16) | @as(u32, hdr.flow_label);
 }
 
 /// 解析IPv6头
-/// Parse IPv6 header from buffer
+/// 从缓冲区解析 IPv6 头
 /// 返回 Ipv6Hdr 中所有多字节字段均为本地字节序
 pub fn parse(buf: *mem.Buffer) core.Error!Ipv6View {
     if (buf.data_len < IPV6_HDR_SIZE) return core.Error.Invalid;
@@ -295,7 +295,7 @@ pub fn parseWithExtensions(buf: *mem.Buffer) core.Error!Ipv6ExtView {
 }
 
 /// 写入IPv6头
-/// Write IPv6 header to buffer
+/// 将 IPv6 头写入缓冲区
 /// 参数 hdr: 所有多字节字段为本地字节序
 pub fn write(buf: *mem.Buffer, hdr: Ipv6Hdr) core.Error!void {
     const hdr_space = try mem.prepend(buf, IPV6_HDR_SIZE);
@@ -311,7 +311,7 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv6Hdr) core.Error!void {
 }
 
 /// 直接写入 IPv6 头到字节切片（前向写入，无 Buffer 依赖）
-/// Write IPv6 header directly to a raw byte slice for forward-write pattern.
+/// 为前向写模式直接将 IPv6 头写入原始字节切片。
 pub fn writeRaw(out: *[IPV6_HDR_SIZE]u8, hdr: Ipv6Hdr) void {
     std.mem.writeInt(u16, out[0..2], hdr.ver_tc_flow0, .big);
     std.mem.writeInt(u16, out[2..4], hdr.flow_label, .big);
@@ -323,7 +323,7 @@ pub fn writeRaw(out: *[IPV6_HDR_SIZE]u8, hdr: Ipv6Hdr) void {
 }
 
 /// 构建基本IPv6头（返回本地字节序）
-/// Build basic IPv6 header (returns native byte order)
+/// 构建基础 IPv6 头（返回主机字节序）
 pub fn buildHeader(src: core.Ipv6Addr, dst: core.Ipv6Addr, next_header: u8, payload_len: u16) Ipv6Hdr {
     return Ipv6Hdr{
         .ver_tc_flow0 = 0x6000, // version=6, tc=0, flow0=0 (native)
@@ -351,25 +351,25 @@ pub fn buildHeaderWithTc(src: core.Ipv6Addr, dst: core.Ipv6Addr, next_header: u8
 }
 
 /// 检查是否为链路本地地址
-/// Check if address is link-local
+/// 检查地址是否为链路本地
 pub fn isLinkLocal(addr: core.Ipv6Addr) bool {
     return addr[0] == 0xFE and (addr[1] & 0xC0) == 0x80;
 }
 
 /// 检查是否为唯一本地地址
-/// Check if address is unique local
+/// 检查地址是否为唯一本地
 pub fn isUniqueLocal(addr: core.Ipv6Addr) bool {
     return addr[0] == 0xFC or addr[0] == 0xFD;
 }
 
 /// 检查是否为多播地址
-/// Check if address is multicast
+/// 检查地址是否为组播
 pub fn isMulticast(addr: core.Ipv6Addr) bool {
     return addr[0] == 0xFF;
 }
 
 /// 检查是否为回环地址
-/// Check if address is loopback
+/// 检查地址是否为环回
 pub fn isLoopback(addr: core.Ipv6Addr) bool {
     var i: usize = 0;
     while (i < 15) : (i += 1) {
@@ -379,7 +379,7 @@ pub fn isLoopback(addr: core.Ipv6Addr) bool {
 }
 
 /// 检查是否为未指定地址
-/// Check if address is unspecified
+/// 检查地址是否为未指定
 pub fn isUnspecified(addr: core.Ipv6Addr) bool {
     for (addr) |byte| {
         if (byte != 0) return false;
@@ -388,7 +388,7 @@ pub fn isUnspecified(addr: core.Ipv6Addr) bool {
 }
 
 /// 获取IPv6地址类型字符串
-/// Get IPv6 address type string
+/// 获取 IPv6 地址类型字符串
 pub fn addrType(addr: core.Ipv6Addr) []const u8 {
     if (isUnspecified(addr)) return "unspecified";
     if (isLoopback(addr)) return "loopback";

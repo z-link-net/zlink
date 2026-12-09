@@ -13,18 +13,18 @@ const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 
 /// 以太网类型常量
-/// Ethernet type constants
+/// 以太网类型常量
 pub const ETHER_TYPE_IPV4: u16 = 0x0800;
 pub const ETHER_TYPE_ARP: u16 = 0x0806;
 pub const ETHER_TYPE_VLAN: u16 = 0x8100;
 pub const ETHER_TYPE_IPV6: u16 = 0x86DD;
 
 /// 以太网帧头大小
-/// Ethernet header size
+/// 以太网头大小
 pub const ETH_HDR_SIZE: u16 = 14;
 
 /// 以太网帧头结构
-/// Ethernet header structure
+/// 以太网头结构
 ///
 /// 注意：不使用 packed struct + [6]u8，
 /// Zig 不允许对无 bit-packed 表示的数组类型做 packed 布局。
@@ -38,7 +38,7 @@ pub const EthHdr = struct {
 };
 
 /// 以太网帧解析结果
-/// Ethernet frame parse result
+/// 以太网帧解析结果
 pub const EthView = struct {
     /// 以太网头
     hdr: EthHdr,
@@ -49,7 +49,7 @@ pub const EthView = struct {
 };
 
 /// 解析以太网帧头
-/// Parse ethernet header from buffer
+/// 从缓冲区解析以太网头
 /// 参数 buf: 缓冲区指针
 /// 返回: 解析结果 EthView，包含帧头、负载偏移和长度
 pub fn parse(buf: *mem.Buffer) core.Error!EthView {
@@ -76,7 +76,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!EthView {
 }
 
 /// 写入以太网帧头
-/// Write ethernet header to buffer
+/// 将以太网头写入缓冲区
 /// 参数 buf: 缓冲区指针
 /// 参数 hdr: 以太网帧头结构
 pub fn write(buf: *mem.Buffer, hdr: EthHdr) core.Error!void {
@@ -88,7 +88,7 @@ pub fn write(buf: *mem.Buffer, hdr: EthHdr) core.Error!void {
 }
 
 /// 构建以太网帧
-/// Build ethernet frame
+/// 构建以太网帧
 /// 参数 buf: 缓冲区指针
 /// 参数 dst: 目标 MAC 地址
 /// 参数 src: 源 MAC 地址
@@ -107,7 +107,7 @@ pub fn build(buf: *mem.Buffer, dst: core.MacAddr, src: core.MacAddr, ether_type:
 }
 
 /// 检查是否为广播 MAC 地址
-/// Check if MAC address is broadcast
+/// 检查 MAC 地址是否为广播
 pub fn isBroadcast(mac: core.MacAddr) bool {
     return mac[0] == 0xFF and
         mac[1] == 0xFF and
@@ -118,13 +118,13 @@ pub fn isBroadcast(mac: core.MacAddr) bool {
 }
 
 /// 检查是否为多播 MAC 地址
-/// Check if MAC address is multicast
+/// 检查 MAC 地址是否为组播
 pub fn isMulticast(mac: core.MacAddr) bool {
     return (mac[0] & 0x01) != 0;
 }
 
 /// 检查是否为单播 MAC 地址
-/// Check if MAC address is unicast
+/// 检查 MAC 地址是否为单播
 pub fn isUnicast(mac: core.MacAddr) bool {
     return !isBroadcast(mac) and !isMulticast(mac);
 }

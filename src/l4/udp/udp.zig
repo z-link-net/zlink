@@ -18,11 +18,11 @@ const ipv6 = @import("../../l3/ipv6.zig");
 const checksum_mod = @import("../checksum.zig");
 
 /// UDP头长度
-/// UDP header length
+/// UDP 头长度
 pub const UDP_HDR_SIZE: u16 = 8;
 
 /// UDP头结构
-/// UDP header structure
+/// UDP 头结构
 pub const UdpHdr = packed struct {
     /// 源端口
     src_port: u16,
@@ -35,7 +35,7 @@ pub const UdpHdr = packed struct {
 };
 
 /// UDP解析结果
-/// UDP parse result
+/// UDP 解析结果
 pub const UdpView = struct {
     /// UDP 头
     hdr: UdpHdr,
@@ -46,7 +46,7 @@ pub const UdpView = struct {
 };
 
 /// 解析UDP头
-/// Parse UDP header from buffer
+/// 从缓冲区解析 UDP 头
 ///
 /// 逐字节读取，避免 @alignCast 对未对齐缓冲区的 panic。
 /// 返回的 UdpView.hdr 中所有字段均为本地字节序。
@@ -78,7 +78,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!UdpView {
 }
 
 /// 写入UDP头
-/// Write UDP header to buffer
+/// 将 UDP 头写入缓冲区
 ///
 /// 参数 hdr: 所有字段为本地字节序。
 /// 逐字段写入，避免 packed struct 对齐问题。
@@ -92,13 +92,13 @@ pub fn write(buf: *mem.Buffer, hdr: UdpHdr) core.Error!void {
 }
 
 /// 折叠校验和
-/// Fold checksum to 16 bits
+/// 折叠校验和至 16 位
 fn foldChecksum(sum: u32) u16 {
     return checksum_mod.fold(sum);
 }
 
 /// 计算IPv4伪首部校验和
-/// Calculate IPv4 pseudo header checksum
+/// 计算 IPv4 伪头校验和
 /// 参数 src_ip: 源 IPv4 地址
 /// 参数 dst_ip: 目标 IPv4 地址
 /// 参数 length: UDP 数据报长度（含头）
@@ -109,7 +109,7 @@ pub fn checksumIpv4(src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, length: u16, p
 }
 
 /// 计算IPv6伪首部校验和
-/// Calculate IPv6 pseudo header checksum
+/// 计算 IPv6 伪头校验和
 /// 参数 src_ip: 源 IPv6 地址
 /// 参数 dst_ip: 目标 IPv6 地址
 /// 参数 length: UDP 数据报长度（含头）

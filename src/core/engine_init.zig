@@ -1,5 +1,5 @@
 //! Engine 运行时状态分配与初始化逻辑。
-/// Engine runtime state allocation and initialization logic
+/// 引擎运行时状态分配与初始化逻辑
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");

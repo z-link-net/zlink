@@ -11,7 +11,7 @@ const tcp_mod = @import("tcp.zig");
 const session_types = @import("../../session/types.zig");
 
 /// TCP 状态转换结果
-/// TCP state transition result
+/// TCP 状态转移结果
 pub const StateTransition = struct {
     new_state: session_types.TcpState,
     send_syn: bool = false,
@@ -68,7 +68,7 @@ pub fn transition(state: session_types.TcpState, input: Input) StateTransition {
 }
 
 /// 处理 TCP SYN 包（服务端监听状态）
-/// Handle TCP SYN packet (server listening state)
+/// 处理 TCP SYN 报文（服务端监听状态）
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -96,7 +96,7 @@ pub fn handleListen(state: session_types.TcpState, flags: u8) StateTransition {
 }
 
 /// 处理 TCP SYN_SENT 状态（客户端）
-/// Handle TCP SYN_SENT state (client)
+/// 处理 TCP SYN_SENT 状态（客户端）
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -139,7 +139,7 @@ pub fn handleSynSent(state: session_types.TcpState, flags: u8) StateTransition {
 }
 
 /// 处理 TCP SYN_RECEIVED 状态
-/// Handle TCP SYN_RECEIVED state
+/// 处理 TCP SYN_RECEIVED 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -174,7 +174,7 @@ pub fn handleSynReceived(state: session_types.TcpState, flags: u8) StateTransiti
 }
 
 /// 处理 TCP ESTABLISHED 状态
-/// Handle TCP ESTABLISHED state
+/// 处理 TCP ESTABLISHED 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -217,7 +217,7 @@ pub fn handleEstablished(state: session_types.TcpState, flags: u8, close_request
 }
 
 /// 处理 TCP FIN_WAIT_1 状态
-/// Handle TCP FIN_WAIT_1 state
+/// 处理 TCP FIN_WAIT_1 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -258,7 +258,7 @@ pub fn handleFinWait1(state: session_types.TcpState, flags: u8) StateTransition 
 }
 
 /// 处理 TCP FIN_WAIT_2 状态
-/// Handle TCP FIN_WAIT_2 state
+/// 处理 TCP FIN_WAIT_2 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -286,7 +286,7 @@ pub fn handleFinWait2(state: session_types.TcpState, flags: u8) StateTransition 
 }
 
 /// 处理 TCP CLOSE_WAIT 状态
-/// Handle TCP CLOSE_WAIT state
+/// 处理 TCP CLOSE_WAIT 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -314,7 +314,7 @@ pub fn handleCloseWait(state: session_types.TcpState, close_requested: bool) Sta
 }
 
 /// 处理 TCP CLOSING 状态
-/// Handle TCP CLOSING state
+/// 处理 TCP CLOSING 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态
@@ -341,7 +341,7 @@ pub fn handleClosing(state: session_types.TcpState, flags: u8) StateTransition {
 }
 
 /// 处理 TCP LAST_ACK 状态
-/// Handle TCP LAST_ACK state
+/// 处理 TCP LAST_ACK 状态
 ///
 /// 参数：
 /// - state: 当前 TCP 状态

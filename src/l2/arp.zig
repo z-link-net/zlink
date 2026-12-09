@@ -21,24 +21,24 @@ const iface_mod = @import("../l3/iface.zig");
 const ethernet = @import("ethernet.zig");
 
 /// ARP操作码
-/// ARP operation codes
+/// ARP 操作码
 pub const ARP_OP_REQUEST: u16 = 1;
 pub const ARP_OP_REPLY: u16 = 2;
 
 /// ARP缓存最大条目数
-/// Maximum ARP cache entries
+/// ARP 缓存最大条目数
 pub const ARP_CACHE_SIZE = 1024;
 
 /// ARP缓存超时时间 (纳秒, 30秒)
-/// ARP cache timeout (nanoseconds, 30 seconds)
+/// ARP 缓存超时（纳秒，30 秒）
 pub const ARP_CACHE_TIMEOUT_NS = 30 * 1000 * 1000 * 1000;
 
 /// pending_queue 最大挂起包数，防止无界增长耗尽 packet pool
-/// Maximum pending packets per ARP entry to prevent unbounded growth
+/// 每个 ARP 条目最大挂起报文数（防止无限增长）
 pub const MAX_PENDING_PACKETS: u8 = 64;
 
 /// ARP 状态
-/// ARP state
+/// ARP 状态
 pub const ArpState = enum {
     /// 未完成：已发出请求，等待响应
     incomplete,
@@ -53,7 +53,7 @@ pub const ArpState = enum {
 };
 
 /// ARP 缓存条目
-/// ARP cache entry
+/// ARP 缓存条目
 pub const ArpEntry = struct {
     /// IP 地址
     ip: core.Ipv4Addr,
@@ -78,7 +78,7 @@ pub const ArpEntry = struct {
 };
 
 /// ARP头结构
-/// ARP header structure
+/// ARP 头结构
 pub const ArpHdr = extern struct {
     /// 硬件类型 (1=以太网)
     htype: u16,
@@ -101,9 +101,9 @@ pub const ArpHdr = extern struct {
 };
 
 /// ARP缓存
-/// ARP cache
+/// ARP 缓存
 /// pending_queue 释放回调类型
-/// Callback type for freeing pending PacketBuf when an ARP entry is evicted/expired/removed
+/// ARP 条目被逐出/过期/移除时释放挂起 PacketBuf 的回调类型
 pub const PendingFreeFn = *const fn (ctx: *anyopaque, pkt: *mem.PacketBuf) void;
 
 pub const ArpCache = struct {
@@ -297,7 +297,7 @@ pub const ArpCache = struct {
     }
 
     /// 只读查找（不更新 LRU），TX 热路径使用
-    /// Read-only lookup without LRU promotion, for use in hot TX path.
+    /// 不进行 LRU 提升的只读查找，用于热 TX 路径。
     pub fn getNoLru(self: *const ArpCache, ip: core.Ipv4Addr) ?*const ArpEntry {
         const h = self.hash(ip);
         var curr = self.buckets[h];
@@ -595,7 +595,7 @@ pub const ArpCache = struct {
 };
 
 /// 解析ARP头
-/// Parse ARP header from buffer
+/// 从缓冲区解析 ARP 头
 pub fn parse(buf: *mem.PacketBuf) core.Error!ArpHdr {
     if (buf.data_len < 28) return core.Error.Invalid;
 
@@ -630,7 +630,7 @@ pub fn parse(buf: *mem.PacketBuf) core.Error!ArpHdr {
 }
 
 /// 写入ARP请求
-/// Write ARP request to buffer
+/// 将 ARP 请求写入缓冲区
 pub fn writeRequest(buf: *mem.Buffer, iface: iface_mod.Iface, target_ip: core.Ipv4Addr) core.Error!void {
     const hdr_space = try mem.prepend(buf, 28);
 
@@ -649,7 +649,7 @@ pub fn writeRequest(buf: *mem.Buffer, iface: iface_mod.Iface, target_ip: core.Ip
 }
 
 /// 写入ARP响应
-/// Write ARP reply to buffer
+/// 将 ARP 应答写入缓冲区
 pub fn writeReply(buf: *mem.Buffer, iface: iface_mod.Iface, target_mac: core.MacAddr, target_ip: core.Ipv4Addr) core.Error!void {
     const hdr_space = try mem.prepend(buf, 28);
 

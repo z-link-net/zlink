@@ -28,7 +28,7 @@ pub fn readU16Be(bytes: []const u8) u16 {
 }
 
 /// 内部通用的校验和累加器
-/// Internal generic checksum accumulator
+/// 内部通用校验和累加器
 fn sumPayload(payload: []const u8) u32 {
     var sum: u32 = 0;
     var i: usize = 0;

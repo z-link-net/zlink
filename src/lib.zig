@@ -1,5 +1,5 @@
 //! ZLink 轻量化协议栈核心库。
-/// Lightweight protocol stack core library
+/// 轻量协议栈核心库
 /// ═══════════════════════════════════════════════════════════
 /// 项目定位：
 ///   zlink 是一个事件驱动的 L2-L4 协议处理引擎，负责：
@@ -93,7 +93,7 @@ pub const timer = @import("timer/timer.zig");
 
 /// ═══════════════════════════════════════════════════════════
 /// 会话类型 (STABLE)
-/// Session types
+/// 会话类型
 /// ═══════════════════════════════════════════════════════════
 pub const session_types = @import("session/types.zig");
 pub const TcpState = session_types.TcpState;

@@ -29,15 +29,15 @@ const ipv6 = @import("../../l3/ipv6.zig");
 const checksum_mod = @import("../checksum.zig");
 
 /// TCP头最小长度
-/// TCP header minimum length
+/// TCP 头最小长度
 pub const TCP_HDR_MIN_SIZE: u16 = 20;
 
 /// TCP头最大长度
-/// TCP header maximum length
+/// TCP 头最大长度
 pub const TCP_HDR_MAX_SIZE: u16 = 60;
 
 /// TCP标志位
-/// TCP flags
+/// TCP 标志
 pub const TCP_FLAG_FIN: u8 = 0x01;
 pub const TCP_FLAG_SYN: u8 = 0x02;
 pub const TCP_FLAG_RST: u8 = 0x04;
@@ -48,7 +48,7 @@ pub const TCP_FLAG_ECE: u8 = 0x40;
 pub const TCP_FLAG_CWR: u8 = 0x80;
 
 /// TCP头结构
-/// TCP header structure
+/// TCP 头结构
 pub const TcpHdr = packed struct {
     src_port: u16,
     dst_port: u16,
@@ -61,7 +61,7 @@ pub const TcpHdr = packed struct {
 };
 
 /// TCP解析结果
-/// TCP parse result
+/// TCP 解析结果
 pub const SackBlock = struct {
     left: u32,
     right: u32,
@@ -167,7 +167,7 @@ fn parseOptions(view: *TcpView) void {
 }
 
 /// 构造 RFC 2018 SACK 选项（至多 4 个块）
-/// Build RFC 2018 SACK option
+/// 构建 RFC 2018 SACK 选项
 pub fn buildSackOption(blocks: []const SackBlock, out: []u8) usize {
     if (blocks.len == 0) return 0;
     const num_blocks: usize = @min(blocks.len, 4);
@@ -203,33 +203,33 @@ pub fn buildSackOptionAligned(blocks: []const SackBlock, out: []u8) usize {
 }
 
 /// 获取数据偏移(字节)，输入字段为网络字节序
-/// Get data offset in bytes from a wire-order data_offset_flags value
+/// 从线序 data_offset_flags 值获取数据偏移（字节）
 pub fn dataOffsetBytesWire(data_offset_flags_wire: u16) u8 {
     const offset_words = @as(u8, @truncate(std.mem.bigToNative(u16, data_offset_flags_wire) >> 12)) & 0x0F;
     return offset_words * 4;
 }
 
 /// 获取数据偏移(字节)，输入字段为本地字节序
-/// Get data offset in bytes from a native-order data_offset_flags value
+/// 从主机字节序的 data_offset_flags 值获取数据偏移（字节）
 pub fn dataOffsetBytesNative(data_offset_flags_native: u16) u8 {
     const offset_words = @as(u8, @truncate(data_offset_flags_native >> 12)) & 0x0F;
     return offset_words * 4;
 }
 
 /// 获取标志位（网络字节序输入）
-/// Get flags from wire-order data_offset_flags
+/// 从线序 data_offset_flags 获取标志
 pub fn flagsFromWire(data_offset_flags_wire: u16) u8 {
     return @as(u8, @truncate(std.mem.bigToNative(u16, data_offset_flags_wire))) & 0xFF;
 }
 
 /// 获取标志位（字段为网络字节序）
-/// Get flags (hdr.data_offset_flags in network byte order)
+/// 获取标志（hdr.data_offset_flags 为网络字节序）
 pub fn flags(hdr: *const TcpHdr) u8 {
     return flagsFromWire(hdr.data_offset_flags);
 }
 
 /// 解析TCP头
-/// Parse TCP header from buffer
+/// 从缓冲区解析 TCP 头
 ///
 /// 逐字节读取，避免 @alignCast 对未对齐输入的 panic
 /// TcpView 中不包含 hdr 字段（没有安全引用）；所有信息通过 TcpView 的显式字段访问
@@ -287,7 +287,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!TcpView {
 }
 
 /// 写入TCP头
-/// Write TCP header to buffer
+/// 将 TCP 头写入缓冲区
 ///
 /// 参数 hdr: 所有多字节字段均为本地字节序。
 /// 逐字段写入以避免 packed 结构体对齐问题。
@@ -308,7 +308,7 @@ pub fn write(buf: *mem.Buffer, hdr: TcpHdr) core.Error!void {
 }
 
 /// 写入带选项的 TCP 头
-/// Write TCP header with options to buffer
+/// 将带选项的 TCP 头写入缓冲区
 pub fn writeWithOptions(buf: *mem.Buffer, hdr: TcpHdr, options: []const u8) core.Error!void {
     const offset_bytes = dataOffsetBytesNative(hdr.data_offset_flags);
     if (offset_bytes < TCP_HDR_MIN_SIZE or 20 + options.len > offset_bytes) return core.Error.Invalid;
@@ -331,25 +331,25 @@ pub fn writeWithOptions(buf: *mem.Buffer, hdr: TcpHdr, options: []const u8) core
 }
 
 /// 构建TCP头数据偏移和标志字段
-/// Build TCP header data offset and flags field
+/// 构建 TCP 头数据偏移与标志字段
 pub fn buildOffsetFlags(data_offset_words: u8, tcp_flags: u8) u16 {
     return (@as(u16, data_offset_words & 0x0F) << 12) | @as(u16, tcp_flags);
 }
 
 /// 折叠校验和
-/// Fold checksum to 16 bits
+/// 折叠校验和至 16 位
 fn foldChecksum(sum: u32) u16 {
     return checksum_mod.fold(sum);
 }
 
 /// 计算IPv4伪首部校验和
-/// Calculate IPv4 pseudo header checksum
+/// 计算 IPv4 伪头校验和
 pub fn checksumIpv4(src_ip: core.Ipv4Addr, dst_ip: core.Ipv4Addr, length: u16, payload: []const u8) u16 {
     return checksum_mod.checksumIpv4(@intFromEnum(core.Proto.tcp), src_ip, dst_ip, length, payload);
 }
 
 /// 计算IPv6伪首部校验和
-/// Calculate IPv6 pseudo header checksum
+/// 计算 IPv6 伪头校验和
 pub fn checksumIpv6(src_ip: core.Ipv6Addr, dst_ip: core.Ipv6Addr, length: u16, payload: []const u8) u16 {
     return checksum_mod.checksumIpv6(ipv6.IPV6_NEXT_TCP, src_ip, dst_ip, length, payload);
 }

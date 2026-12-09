@@ -1,5 +1,5 @@
 //! Engine 协议栈顶层门面（Facade）。
-/// Protocol stack top-level facade
+/// 协议栈顶层门面
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");

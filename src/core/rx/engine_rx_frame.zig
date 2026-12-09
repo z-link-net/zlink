@@ -1,5 +1,5 @@
 //! Engine 单帧接收处理与协议分发。
-/// Engine per-frame RX processing and protocol dispatch (fallback & generic path)
+/// 引擎逐帧 RX 处理与协议分发（回退与通用路径）
 const std = @import("std");
 const types = @import("../types.zig");
 const buffer_mod = @import("../../mem/buffer.zig");

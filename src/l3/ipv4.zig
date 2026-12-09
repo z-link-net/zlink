@@ -26,15 +26,15 @@ const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 
 /// IPv4头最小长度
-/// Minimum IPv4 header length
+/// IPv4 头最小长度
 pub const IPV4_HDR_MIN_SIZE: u16 = 20;
 
 /// IPv4头最大长度
-/// Maximum IPv4 header length
+/// IPv4 头最大长度
 pub const IPV4_HDR_MAX_SIZE: u16 = 60;
 
 /// IPv4头结构
-/// IPv4 header structure
+/// IPv4 头结构
 pub const Ipv4Hdr = packed struct {
     /// 版本(4bit) + 头长度(4bit)
     ver_ihl: u8,
@@ -59,7 +59,7 @@ pub const Ipv4Hdr = packed struct {
 };
 
 /// IPv4解析结果
-/// IPv4 parse result
+/// IPv4 解析结果
 pub const Ipv4View = struct {
     /// IP头
     hdr: Ipv4Hdr,
@@ -70,7 +70,7 @@ pub const Ipv4View = struct {
 };
 
 /// 获取IP头长度
-/// Get IP header length
+/// 获取 IP 头长度
 /// 参数 hdr: IP头指针
 /// 返回: 头长度(字节)
 pub fn headerLen(hdr: *const Ipv4Hdr) u16 {
@@ -78,7 +78,7 @@ pub fn headerLen(hdr: *const Ipv4Hdr) u16 {
 }
 
 /// 获取IP版本
-/// Get IP version
+/// 获取 IP 版本
 /// 参数 hdr: IP头指针
 /// 返回: 版本号(应为4)
 pub fn version(hdr: *const Ipv4Hdr) u8 {
@@ -86,7 +86,7 @@ pub fn version(hdr: *const Ipv4Hdr) u8 {
 }
 
 /// 获取DSCP值
-/// Get DSCP value
+/// 获取 DSCP 值
 /// 参数 hdr: IP头指针
 /// 返回: DSCP值
 pub fn dscp(hdr: *const Ipv4Hdr) u8 {
@@ -94,7 +94,7 @@ pub fn dscp(hdr: *const Ipv4Hdr) u8 {
 }
 
 /// 获取ECN值
-/// Get ECN value
+/// 获取 ECN 值
 /// 参数 hdr: IP头指针
 /// 返回: ECN值
 pub fn ecn(hdr: *const Ipv4Hdr) u8 {
@@ -107,7 +107,7 @@ pub fn ecnField(hdr: *const Ipv4Hdr) core.EcnField {
 }
 
 /// 检查是否为分片
-/// Check if packet is fragmented
+/// 检查报文是否分片
 /// 参数 hdr: IP头指针
 /// 返回: 是否为分片
 pub fn isFragmented(hdr: *const Ipv4Hdr) bool {
@@ -156,7 +156,7 @@ pub fn isLimitedBroadcast(addr: core.Ipv4Addr) bool {
 }
 
 /// 解析IPv4头
-/// Parse IPv4 header from buffer
+/// 从缓冲区解析 IPv4 头
 ///
 /// 逐字节读取，避免 @alignCast 对未对齐输入缓冲区的 panic。
 /// 返回的 Ipv4View.hdr 中所有多字节字段均为本地字节序。
@@ -202,7 +202,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!Ipv4View {
 }
 
 /// 写入IPv4头
-/// Write IPv4 header to buffer
+/// 将 IPv4 头写入缓冲区
 ///
 /// 参数 hdr: 所有多字节字段为本地字节序（由 buildHeader 或 parse 返回）。
 /// 逐字段写入，避免 packed struct 内存布局假设。
@@ -231,7 +231,7 @@ pub fn write(buf: *mem.Buffer, hdr: Ipv4Hdr) core.Error!void {
 }
 
 /// 直接写入 IPv4 头到字节切片（前向写入，无 Buffer 依赖）
-/// Write IPv4 header directly to a raw byte slice for forward-write pattern.
+/// 为前向写模式直接将 IPv4 头写入原始字节切片。
 /// out 必须至少 IPV4_HDR_MIN_SIZE 字节。
 pub fn writeRaw(out: *[IPV4_HDR_MIN_SIZE]u8, hdr: Ipv4Hdr, use_offload: bool) void {
     out[0] = hdr.ver_ihl;
@@ -253,7 +253,7 @@ pub fn writeRaw(out: *[IPV4_HDR_MIN_SIZE]u8, hdr: Ipv4Hdr, use_offload: bool) vo
 }
 
 /// 计算IP头校验和（从网络字节序字节切片）
-/// Compute IP header checksum from a raw network-byte-order byte slice
+/// 从网络字节序的原始字节切片计算 IP 头校验和
 /// 传入时校验和字段应已置零
 pub fn computeChecksumBytes(bytes: []const u8) u16 {
     if (bytes.len == 20) {
@@ -288,14 +288,14 @@ pub fn computeChecksumBytes(bytes: []const u8) u16 {
 }
 
 /// 计算IP头校验和（通过结构体指针，已弃用）
-/// Compute IP header checksum via struct pointer
+/// 通过结构体指针计算 IP 头校验和
 pub fn computeChecksum(hdr: *const Ipv4Hdr) u16 {
     const bytes = std.mem.asBytes(hdr);
     return computeChecksumBytes(bytes[0..IPV4_HDR_MIN_SIZE]);
 }
 
 /// 验证IP头校验和
-/// Verify IP header checksum
+/// 校验 IP 头校验和
 /// 参数 buf: 缓冲区指针
 /// 返回: 校验和是否正确
 pub fn verifyChecksum(buf: *mem.Buffer) bool {
@@ -314,7 +314,7 @@ pub fn verifyChecksum(buf: *mem.Buffer) bool {
 }
 
 /// 构建基本IPv4头
-/// Build basic IPv4 header
+/// 构建基础 IPv4 头
 /// 参数 src: 源IP地址
 /// 参数 dst: 目标IP地址
 /// 参数 proto: 协议号

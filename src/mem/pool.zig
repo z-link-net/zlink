@@ -420,7 +420,7 @@ fn SlabAllocator(comptime size: u16, comptime pool_size: u32) type {
 }
 
 /// 分级内存池结构
-/// Multi-slab memory pool structure
+/// 多 slab 内存池结构
 pub const Pool = struct {
     slab_2048: SlabAllocator(BUFFER_SIZE_2048, 1),
     slab_512: SlabAllocator(BUFFER_SIZE_512, 1),

@@ -11,15 +11,15 @@ const core = @import("../core/types.zig");
 // 移除全局哈希种子逻辑，已迁移至 SessionTable 实例管理
 
 /// 句柄槽位索引
-/// Handle slot index
+/// 处理槽索引
 pub const HandleIndex = u32;
 
 /// 句柄世代计数
-/// Handle generation counter
+/// 处理代际计数器
 pub const HandleGeneration = u32;
 
 /// 连接句柄
-/// Stable external handle for a connection
+/// 连接的稳定外部句柄
 pub const ConnHandle = struct {
     slot: HandleIndex,
     generation: HandleGeneration,
@@ -36,7 +36,7 @@ pub const ConnHandle = struct {
 };
 
 /// 监听器句柄
-/// Stable external handle for a listener
+/// 监听器的稳定外部句柄
 pub const ListenerHandle = struct {
     slot: HandleIndex,
     generation: HandleGeneration,
@@ -53,30 +53,30 @@ pub const ListenerHandle = struct {
 };
 
 /// 套接字 ID
-/// Socket identifier
+/// 套接字标识符
 pub const SocketId = u32;
 
 /// 协议控制块 ID
-/// PCB identifier
+/// PCB 标识符
 pub const PcbId = u32;
 
 /// 无效的套接字ID
-/// Invalid socket ID
+/// 无效套接字 ID
 pub const SOCKET_ID_INVALID: SocketId = 0;
 
 /// 无效的PCB ID
-/// Invalid PCB ID
+/// 无效 PCB ID
 pub const PCB_ID_INVALID: PcbId = 0;
 
 /// 地址族
-/// Address family
+/// 地址族
 pub const AddressFamily = enum(u8) {
     ipv4,
     ipv6,
 };
 
 /// IPv4 会话键
-/// IPv4 session key
+/// IPv4 会话键
 pub const PcbKeyV4 = struct {
     proto: core.Proto,
     local_ip: core.Ipv4Addr,
@@ -86,7 +86,7 @@ pub const PcbKeyV4 = struct {
 };
 
 /// IPv6 会话键
-/// IPv6 session key
+/// IPv6 会话键
 pub const PcbKeyV6 = struct {
     proto: core.Proto,
     local_ip: core.Ipv6Addr,
@@ -96,7 +96,7 @@ pub const PcbKeyV6 = struct {
 };
 
 /// 会话键兼容结构
-/// Transitional session key structure for existing tables
+/// 现有表使用的过渡会话键结构
 pub const PcbKey = struct {
     proto: core.Proto,
     family: AddressFamily = .ipv4,
@@ -107,11 +107,11 @@ pub const PcbKey = struct {
 };
 
 /// 对外地址结构
-/// External address structure
+/// 外部地址结构
 pub const SockAddr = core.SockAddr;
 
 /// 引擎导出的事件类型
-/// Engine-exported event types
+/// 引擎导出的事件类型
 ///
 /// 事件触发条件 / Event Trigger Conditions:
 ///
@@ -160,7 +160,7 @@ pub const EventType = enum(u8) {
 };
 
 /// 事件中的三层协议提示
-/// Layer-3 protocol hint for events
+/// 事件对应的 L3 协议提示
 pub const EventL3Proto = enum(u8) {
     arp,
     ipv4,
@@ -168,7 +168,7 @@ pub const EventL3Proto = enum(u8) {
 };
 
 /// 事件中的四层协议提示
-/// Layer-4 protocol hint for events
+/// 事件对应的 L4 协议提示
 pub const EventL4Proto = enum(u8) {
     udp,
     tcp,
@@ -176,7 +176,7 @@ pub const EventL4Proto = enum(u8) {
 };
 
 /// 引擎事件
-/// Stable engine event structure
+/// 稳定引擎事件结构
 pub const Event = struct {
     typ: EventType,
     conn: ?ConnHandle = null,
@@ -189,7 +189,7 @@ pub const Event = struct {
 };
 
 /// 待发送逻辑帧元数据
-/// Pending logical TX frame metadata
+/// 挂起的逻辑 TX 帧元数据
 pub const TxFrameMeta = struct {
     frame_len: u16,
     payload_len: u16,
@@ -215,7 +215,7 @@ pub const TxFrameMeta = struct {
 };
 
 /// 协议核心统计信息
-/// Protocol engine statistics
+/// 协议引擎统计
 pub const Stats = struct {
     rx_frames: u64 = 0,
     tx_frames: u64 = 0,
@@ -312,7 +312,7 @@ pub const Stats = struct {
 };
 
 /// TCP连接状态
-/// TCP connection states
+/// TCP 连接状态
 pub const TcpState = enum(u8) {
     /// 关闭状态
     closed = 0,
@@ -339,7 +339,7 @@ pub const TcpState = enum(u8) {
 };
 
 /// 会话状态
-/// Session state
+/// 会话状态
 pub const SessionState = enum(u8) {
     /// 未使用
     unused = 0,
@@ -358,7 +358,7 @@ pub const SessionState = enum(u8) {
 };
 
 /// 会话条目
-/// Session entry
+/// 会话条目
 pub const SessionEntry = struct {
     /// 会话ID
     id: SocketId,
@@ -379,7 +379,7 @@ pub const SessionEntry = struct {
 };
 
 /// 套接字选项
-/// Socket options
+/// 套接字选项
 pub const SockOpt = struct {
     /// 接收缓冲区大小
     recv_buf_size: u32 = 65536,
@@ -406,7 +406,7 @@ pub const SockOpt = struct {
 };
 
 /// 计算会话键的哈希值
-/// Calculate hash value for session key
+/// 计算会话键哈希值
 pub fn hashKey(key: PcbKey) u32 {
     var h: u32 = @as(u32, @intFromEnum(key.proto)) *% 0xcc9e2d51;
     h = std.math.rotl(u32, h, 15);
@@ -457,7 +457,7 @@ pub inline fn hashKeyWithSeed(key: PcbKey, seed: [16]u8) u32 {
 }
 
 /// 比较两个会话键是否相等
-/// Compare two session keys for equality
+/// 比较两个会话键是否相等
 pub fn keyEqual(a: PcbKey, b: PcbKey) bool {
     return a.proto == b.proto and
         a.family == b.family and

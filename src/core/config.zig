@@ -18,7 +18,7 @@ const ACTUAL_POOL_MAX_BUFFERS: u32 = pool_mod.POOL_SIZE_2048 + pool_mod.POOL_SIZ
 const ACTUAL_POOL_MAX_BUFFER_SIZE: u16 = pool_mod.BUFFER_SIZE_2048;
 
 /// 内存配置
-/// Memory configuration
+/// 内存配置
 pub const MemoryConfig = struct {
     /// 缓冲区大小（字节）。实际 slab 尺寸固定为 2048（`pool.BUFFER_SIZE_2048`），
     /// 本字段只作为 `packet_headroom` 校验基准与范围约束，不改变 slab 尺寸
@@ -38,7 +38,7 @@ pub const MemoryConfig = struct {
 };
 
 /// 表容量配置
-/// Table sizing configuration
+/// 表大小配置
 pub const TableConfig = struct {
     /// 最大 TCP 连接数
     max_tcp_conn: u32 = if (@import("builtin").is_test) 1024 else session_table_mod.DEFAULT_MAX_SESSIONS,
@@ -76,7 +76,7 @@ pub const TableConfig = struct {
 };
 
 /// 协议计时配置
-/// Protocol timer configuration
+/// 协议定时器配置
 pub const TimerConfig = struct {
     /// TCP 最大段生存时间(MSL)，TIME_WAIT = 2MSL
     tcp_msl_ms: u32 = 30000,
@@ -105,7 +105,7 @@ pub const ReassemblyConfig = struct {
 };
 
 /// 主配置结构
-/// Main engine configuration
+/// 主引擎配置
 pub const Config = struct {
     /// 本地链路与 IPv4 配置
     iface: iface.Iface,
@@ -134,7 +134,7 @@ pub const Config = struct {
 };
 
 /// 硬件卸载配置
-/// Hardware offloading configuration
+/// 硬件卸载配置
 pub const OffloadConfig = struct {
     /// 开启 RX 校验和检查卸载
     rx_checksum: bool = true,
@@ -211,7 +211,7 @@ pub const TcpConfig = struct {
 };
 
 /// 默认配置
-/// Default configuration
+/// 默认配置
 pub fn defaultConfig() Config {
     return Config{
         .iface = iface.Iface{
@@ -232,7 +232,7 @@ pub fn defaultConfig() Config {
 }
 
 /// 验证配置有效性
-/// Validate configuration
+/// 校验配置
 pub fn validate(cfg: *const Config) types.Error!void {
     // 内存配置验证
     if (cfg.memory.buffer_size < 64 or cfg.memory.buffer_size > 65535) return types.Error.Invalid;
@@ -319,7 +319,7 @@ fn nextPow2AtLeast(value: u32) u32 {
 }
 
 /// 计算所需内存大小
-/// Calculate required memory size
+/// 计算所需内存大小
 ///
 /// 口径（2026-10-31，fix-plan ZL-08/ZL-09）：
 /// - 句柄槽位与 `SessionTable.totalHandleSlots()` 一致：

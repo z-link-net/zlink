@@ -67,7 +67,7 @@ pub const MAX_RTR_SOLICITATIONS: u8 = 3;
 pub const RTR_SOLICITATION_INTERVAL_NS: u64 = 4 * std.time.ns_per_s;
 
 /// ICMPv6头结构
-/// ICMPv6 header structure
+/// ICMPv6 头结构
 pub const Icmpv6Hdr = struct {
     /// 消息类型
     msg_type: u8,
@@ -78,7 +78,7 @@ pub const Icmpv6Hdr = struct {
 };
 
 /// Echo消息结构
-/// Echo message structure
+/// Echo 消息结构
 pub const EchoMsg = struct {
     hdr: Icmpv6Hdr,
     /// 标识符
@@ -193,7 +193,7 @@ pub fn buildTimeExceeded(
 }
 
 /// 邻居请求消息
-/// Neighbor Solicitation message
+/// 邻居请求消息
 pub const NeighborSolicit = struct {
     /// ICMPv6 头
     hdr: Icmpv6Hdr,
@@ -204,7 +204,7 @@ pub const NeighborSolicit = struct {
 };
 
 /// 邻居通告消息
-/// Neighbor Advertisement message
+/// 邻居通告消息
 pub const NeighborAdvert = struct {
     /// ICMPv6 头
     hdr: Icmpv6Hdr,
@@ -256,14 +256,14 @@ pub const PREFIX_FLAG_ON_LINK: u8 = 0x80;
 pub const PREFIX_FLAG_AUTO: u8 = 0x40;
 
 /// NDP选项类型
-/// NDP option types
+/// NDP 选项类型
 pub const NDP_OPT_SRC_LINK_ADDR: u8 = 1;
 pub const NDP_OPT_TARGET_LINK_ADDR: u8 = 2;
 pub const NDP_OPT_PREFIX_INFO: u8 = 3;
 pub const NDP_OPT_MTU: u8 = 5;
 
 /// NDP选项头
-/// NDP option header
+/// NDP 选项头
 pub const NdpOptHdr = struct {
     /// 选项类型
     opt_type: u8,

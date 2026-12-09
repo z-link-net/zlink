@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// 基础类型定义
-/// Basic type definitions
+/// 基础类型定义
 pub const Port = u16;
 pub const Ipv4Addr = u32;
 pub const Ipv6Addr = [16]u8;
@@ -15,7 +15,7 @@ pub const SockAddr = struct {
 };
 
 /// 协议类型
-/// Protocol types
+/// 协议类型
 pub const Proto = enum(u8) {
     arp = 0x00,
     ipv4 = 0x08,
@@ -42,7 +42,7 @@ pub const EcnField = enum(u2) {
 };
 
 /// 错误码定义
-/// Error code definitions
+/// 错误码定义
 pub const Error = error{
     Invalid,
     NoMem,
@@ -58,7 +58,7 @@ pub const Error = error{
 };
 
 /// 解析 IPv4 字符串
-/// Parse IPv4 string to u32 (Network Byte Order)
+/// 解析 IPv4 字符串为 u32（网络字节序）
 pub fn ipv4FromString(s: []const u8) ?Ipv4Addr {
     var addr: u32 = 0;
     var octet: u32 = 0;
@@ -84,7 +84,7 @@ pub fn ipv4FromString(s: []const u8) ?Ipv4Addr {
 }
 
 /// 解析 IPv6 字符串
-/// Parse IPv6 string to [16]u8
+/// 解析 IPv6 字符串为 [16]u8
 pub fn ipv6FromString(s: []const u8) ?Ipv6Addr {
     var addr: [16]u8 = [_]u8{0} ** 16;
     var group: u16 = 0;

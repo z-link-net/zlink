@@ -306,7 +306,7 @@ pub fn processRxData(
 }
 
 /// 遍历会话的乱序队列，提取至多 4 个不相交的 SACK 块
-/// Extract up to 4 non-overlapping SACK blocks from session's out-of-order queue
+/// 从会话乱序队列中提取至多 4 个不重叠 SACK 块
 pub fn collectSackBlocks(session: *const table_mod.TcpSession, out: []tcp_mod.SackBlock) usize {
     if (out.len == 0) return 0;
     var count: usize = 0;

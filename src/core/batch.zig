@@ -15,11 +15,11 @@ const core = @import("../core/types.zig");
 const mem = @import("../mem/buffer.zig");
 
 /// 批处理大小（`ingestBatch` 的组批深度，可用 `-Dbatch_size` 覆盖）
-/// Batch size
+/// 批大小
 pub const BATCH_SIZE: usize = if (@hasDecl(build_options, "batch_size")) build_options.batch_size else 64;
 
 /// 批量 RX 单次交付的段宽上限（`processFrameBatch` 的向量化批宽）
-/// Batch RX segment width
+/// 批量 RX 段宽度
 ///
 /// 与 `BATCH_SIZE` 是两件事：`BATCH_SIZE` 只影响 `ingestBatch` 一次能组多深的批，
 /// 而 `processFrameBatch` 每次只处理最多这么多帧，且其栈上分阶段数组
@@ -27,7 +27,7 @@ pub const BATCH_SIZE: usize = if (@hasDecl(build_options, "batch_size")) build_o
 pub const BATCH_SEGMENT_LIMIT: usize = 64;
 
 /// 批处理描述符
-/// Batch descriptor
+/// 批描述符
 ///
 /// 描述单个数据包的元信息，包括缓冲区引用、端口信息和处理状态。
 /// 在批处理生命周期中，每个条目对应一个待处理的数据包。
@@ -47,7 +47,7 @@ pub const BatchDesc = struct {
 };
 
 /// 批处理结构
-/// Batch structure
+/// 批结构
 pub const Batch = struct {
     /// 描述符数组
     descs: [BATCH_SIZE]BatchDesc,
@@ -120,14 +120,14 @@ pub const Batch = struct {
 };
 
 /// 批处理标志
-/// Batch flags
+/// 批标志
 pub const BATCH_FLAG_DROP: u16 = 0x0001;
 pub const BATCH_FLAG_TX: u16 = 0x0002;
 pub const BATCH_FLAG_RX: u16 = 0x0004;
 pub const BATCH_FLAG_FORWARD: u16 = 0x0008;
 
 /// 零拷贝切片视图
-/// Zero-copy slice view
+/// 零拷贝切片视图
 ///
 /// 提供对数据包缓冲区的零拷贝只读访问。
 /// 通过指针+长度对避免数据复制，支持高效的子视图切片操作。
@@ -163,7 +163,7 @@ pub fn viewFromBuffer(buf: *const mem.Buffer) SliceView {
 }
 
 /// 批处理统计信息
-/// Batch processing statistics
+/// 批处理统计
 ///
 /// 追踪批处理管道的性能指标，包括吞吐量、丢弃率和错误计数。
 /// 每次 finish() 调用时自动更新统计值。
@@ -212,7 +212,7 @@ pub const BatchStats = struct {
 };
 
 /// 批处理上下文
-/// Batch context
+/// 批上下文
 pub const BatchCtx = struct {
     /// 输入批次
     rx_batch: Batch,

@@ -17,7 +17,7 @@ const Fragment = struct {
 };
 
 /// IP 分片重组条目
-/// IP fragmentation reassembly entry
+/// IP 分片重组条目
 pub const ReassemblyEntry = struct {
     /// 重组键（源/目标 IP + 标识符 + 协议）
     key: ReassemblyKey,
@@ -91,7 +91,7 @@ pub const ReassemblyDropReason = enum {
 };
 
 /// IP 重组管理器
-/// IP reassembly manager
+/// IP 重组管理器
 pub const ReassemblyBuffer = struct {
     allocator: std.mem.Allocator,
     /// 重组条目哈希表
@@ -136,7 +136,7 @@ pub const ReassemblyBuffer = struct {
     }
 
     /// 添加一个分片（消费 pkt 所有权）
-    /// Add a fragment (consumes pkt ownership)
+    /// 添加分片（消耗报文所有权）
     /// 返回重组后的完整数据包（如果重组完成），否则返回 null
     pub fn addFragment(self: *ReassemblyBuffer, pkt: *mem.PacketBuf, now_ns: u64, pool: *pool_mod.Pool) core.Error!?*mem.PacketBuf {
         const view = try ipv4.parse(pkt);

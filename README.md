@@ -4,8 +4,8 @@
 
 > 文档状态：stable  
 > 适用分支：main  
-> 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`  
-> 最近校对时间：2026-05-03T12:00:00Z
+> 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`、`docs/wiki/`  
+> 最近校对时间：2026-12-11（CURRENT）
 
 轻量级协议栈核心库，用 Zig 编写。
 ## 概述
@@ -13,6 +13,8 @@
 `zlink` 是一个事件驱动的协议处理引擎，支持 L2-L4 层协议。设计为用户空间网络架构的基础组件，职责限于协议处理、状态机、定时器和重传。
 
 **不是**：完整的用户空间网络栈运行时、后端框架、语言绑定层。
+
+规模（2026-12-11 源码核查）：`src/` 92 个 `.zig` 文件、33,892 行；顶层 305 个测试声明（298 命名 + 7 匿名）；`docs/wiki/` 23 页。
 
 ## 特性
 
@@ -30,6 +32,13 @@
 | L3 | IPv4, IPv6, ICMPv4, ICMPv6（Echo/NDP/端口不可达） |
 | L4 | TCP, UDP |
 
+## 2026-12 变更
+
+- TCP 控制逻辑拆分到 [src/core/tcp/](src/core/tcp/) 独立模块（`tcp_events`、`tcp_init`、`engine_send`、`tcp_control` 会话管理）
+- IPv6 支持增强；SYN Cookie 处理改进
+- `connect` 时利用 ARP 缓存预热目的 MAC；修复 SYN_SENT 超时处理；强化 ARP 帧校验
+- UDP 路由选择重构；注释统一为中文
+
 ## 快速开始与验证
 
 ```bash
@@ -37,7 +46,7 @@
 ./script/ci_gate.sh
 
 # 自动化测试
-zig build test               # 单元测试 (286 项用例)
+zig build test               # 单元测试（305 个顶层测试声明：298 命名 + 7 匿名）
 zig build test-integration   # 协议端到端集成测试 (23 项用例)
 zig build test-fuzz-smoke    # Fuzz 模糊测试冒烟
 zig build test-perf          # 14 项性能与压力测试
@@ -106,7 +115,7 @@ if (engine.peekTx()) |_| {
 
 | 文档 | 说明 |
 |------|------|
-| [docs/INDEX.md](docs/INDEX.md) | **文档统一导航**（Repo Wiki 22 章 + 修复台账） |
+| [docs/INDEX.md](docs/INDEX.md) | **文档统一导航**（Repo Wiki 23 页 + 修复台账） |
 | [docs/wiki/Home.md](docs/wiki/Home.md) | Repo Wiki 首页（基于源码核查的实现事实、代码地图与故障排查） |
 | [01-overview.md](docs/wiki/01-overview.md) | 项目总览与使用入口 |
 | [02-architecture.md](docs/wiki/02-architecture.md) | 架构设计 |

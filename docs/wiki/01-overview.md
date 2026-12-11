@@ -4,7 +4,7 @@
 
 ## 1. 这是什么
 
-zlink 是 [zlstack](../../../zlstack) 高性能用户态网络栈体系的**协议引擎层核心库**，
+zlink 是 [zlstack](../../../zlstack) 用户态网络栈体系的**协议引擎层核心库**，
 用 Zig 编写（`minimum_zig_version = 0.16.0`，见 [build.zig.zon](../../build.zig.zon)），
 以静态库形式交付（`build.zig` 中 `b.addLibrary(.{ .linkage = .static })`）。
 
@@ -63,6 +63,7 @@ zlink (L2-L4 协议栈、SessionTable、状态机、定时器、内存池)
 | TLP (RFC 8375) / PRR (RFC 6937) | ⚠️ 实现存在、默认关闭 | `TcpConfig.enable_tlp / enable_prr`（默认 false） |
 | RFC 5961 接收校验 | ⚠️ 默认关闭 | `TcpConfig.enable_rfc5961 = false` |
 | IPv4 分片重组 | ✅ 已接入主路径 | [src/l3/ipv4_reassembly.zig](../../src/l3/ipv4_reassembly.zig) |
+| IPv6 地址与 TCP/UDP 会话处理 | ✅ | [src/l3/ipv6.zig](../../src/l3/ipv6.zig)、`src/session/tcp_table.zig` |
 | IPv6 分片重组 | ✅ | [src/l3/ipv6_reassembly.zig](../../src/l3/ipv6_reassembly.zig) |
 | NDP 邻居发现（RFC 4861 五状态 NUD） | ✅ | [src/l3/ndp.zig](../../src/l3/ndp.zig) |
 | ICMPv4/v6 Echo（Ping）+ 限速 | ✅ 部分支持（无 Destination Unreachable 生成） | [src/core/engine_icmp.zig](../../src/core/engine_icmp.zig) |
@@ -81,14 +82,17 @@ zlink (L2-L4 协议栈、SessionTable、状态机、定时器、内存池)
 | `[FROZEN]` | `Engine`、`Event`、`ConnHandle`、`ListenerHandle` | 禁止重命名或修改基本借用生命周期契约 |
 | `[STABLE]` | `Config`/`defaultConfig`/`validateConfig`/`calculateMemorySize`、协议模块、`TcpState` 等会话类型 | 接口稳定，字段语义可能微调 |
 | `[INTERNAL]` | `batch`、`mem_pool`、`tcp_rtx`、`session_table`、`tcp_table`、`udp_table`、`engine_tcp`、`engine_session_api` | 内部使用，随时变更 |
-| 顶层收口 | `zlink.setPendingTx` | 下游（zlstack 等）排队待发 TX 帧的**唯一推荐入口**，勿按内部文件名引用 |
+| 顶层收口 | `zlink.setPendingTx` | 下游（zlstack 等）排队待发 TX 帧的推荐入口，勿按内部文件名引用 |
 
 ## 6. 代码规模与目录
 
-`src/` 共 76 个 `.zig` 文件、约 30,770 行（2026-10-30 实测，不含 `tests/`、`benchmark/`；
-数字随开发每日小幅浮动，不宜当作回归基线）。
-最大单文件为 [src/core/engine_test.zig](../../src/core/engine_test.zig)（2,650 行，单测）与
-[src/core/tcp/engine_tcp.zig](../../src/core/tcp/engine_tcp.zig)（约 2,520 行，TCP 引擎胶水）。
+`src/` 共 92 个 `.zig` 文件、33,892 行（CURRENT，2026-12-11 实测，不含 `tests/`、`benchmark/`；
+数字随开发浮动，不宜当作回归基线）。
+最大单文件为 [src/session/table.zig](../../src/session/table.zig)（1,450 行）与
+[src/l3/icmpv6.zig](../../src/l3/icmpv6.zig)（1,446 行）。
+2026-12 将 TCP 控制逻辑拆分到 [src/core/tcp/](../../src/core/tcp/) 的独立模块
+（`tcp_events.zig`、`tcp_init.zig`、`engine_send.zig`、`tcp_control.zig` 等），
+原 `engine_test.zig` 中的用例已迁至 `engine_test_*` 系列文件。
 
 ```
 src/

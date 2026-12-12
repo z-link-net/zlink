@@ -2,8 +2,7 @@
 
 > 完整文档导航见 [docs/INDEX.md](docs/INDEX.md)（含 [Repo Wiki](docs/wiki/Home.md)）
 
-> 文档状态：stable  
-> 适用分支：main  
+
 > 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`、`docs/wiki/`  
 > 最近校对时间：2026-12-11（CURRENT）
 

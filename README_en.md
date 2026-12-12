@@ -1,7 +1,5 @@
 # zlink
 
-> Documentation Status: stable  
-> Branch: `main`  
 > Audit Scope: `README_en`, `src/lib.zig`, `src/core/engine.zig`, `src/core/config.zig`  
 > Last Audited: 2026-04-07T13:46:19Z
 
@@ -23,11 +21,11 @@ Lightweight protocol stack core library written in Zig.
 
 ## Protocol Support
 
-| Layer | Protocols |
-|-------|-----------|
-| L2 | Ethernet, ARP |
-| L3 | IPv4, IPv6, ICMPv4, ICMPv6 (partial support) |
-| L4 | TCP, UDP |
+| Layer | Protocols                                    |
+| ----- | -------------------------------------------- |
+| L2    | Ethernet, ARP                                |
+| L3    | IPv4, IPv6, ICMPv4, ICMPv6 (partial support) |
+| L4    | TCP, UDP                                     |
 
 ## Quick Start
 
@@ -87,27 +85,27 @@ if (engine.peekTx()) |_| {
 
 ## Performance Benchmarks
 
-| Operation | Latency | Throughput |
-|-----------|---------|------------|
-| Ethernet parse | 77 ns | 13M ops/s |
-| IPv4 parse | 246 ns | 4M ops/s |
-| TCP round-trip | 451 ns | 2.2M ops/s |
-| Session lookup (port) | 1030 ns | - |
-| Session lookup (Socket) | 16 ns | 62M ops/s |
+| Operation               | Latency | Throughput |
+| ----------------------- | ------- | ---------- |
+| Ethernet parse          | 77 ns   | 13M ops/s  |
+| IPv4 parse              | 246 ns  | 4M ops/s   |
+| TCP round-trip          | 451 ns  | 2.2M ops/s |
+| Session lookup (port)   | 1030 ns | -          |
+| Session lookup (Socket) | 16 ns   | 62M ops/s  |
 
-*Debug build, for reference only*
+_Debug build, for reference only_
 
 ## Documentation
 
-| Document | Description |
-|----------|-------------|
-| [docs/INDEX.md](docs/INDEX.md) | **Unified documentation index** (22-chapter repo wiki + fix plan) |
-| [docs/wiki/Home.md](docs/wiki/Home.md) | Repo wiki home (source-verified facts, code map, troubleshooting) |
-| [01-overview.md](docs/wiki/01-overview.md) | Project overview and quick start |
-| [02-architecture.md](docs/wiki/02-architecture.md) | Architecture design |
-| [03-engine-api.md](docs/wiki/03-engine-api.md) | Engine API reference |
-| [11-integration.md](docs/wiki/11-integration.md) | External integration guide |
-| [06-tcp-stack.md](docs/wiki/06-tcp-stack.md) | TCP state machine, handshake and retransmission |
+| Document                                           | Description                                                       |
+| -------------------------------------------------- | ----------------------------------------------------------------- |
+| [docs/INDEX.md](docs/INDEX.md)                     | **Unified documentation index** (22-chapter repo wiki + fix plan) |
+| [docs/wiki/Home.md](docs/wiki/Home.md)             | Repo wiki home (source-verified facts, code map, troubleshooting) |
+| [01-overview.md](docs/wiki/01-overview.md)         | Project overview and quick start                                  |
+| [02-architecture.md](docs/wiki/02-architecture.md) | Architecture design                                               |
+| [03-engine-api.md](docs/wiki/03-engine-api.md)     | Engine API reference                                              |
+| [11-integration.md](docs/wiki/11-integration.md)   | External integration guide                                        |
+| [06-tcp-stack.md](docs/wiki/06-tcp-stack.md)       | TCP state machine, handshake and retransmission                   |
 
 ## Project Structure
 
@@ -144,11 +142,11 @@ src/
 
 ## API Stability
 
-| Category | Description |
-|----------|-------------|
-| `[FROZEN]` | Frozen, no changes: Engine, Event, ConnHandle, ListenerHandle |
-| `[STABLE]` | Stable: Config, protocol modules |
-| `[INTERNAL]` | Internal use, may change anytime |
+| Category     | Description                                                   |
+| ------------ | ------------------------------------------------------------- |
+| `[FROZEN]`   | Frozen, no changes: Engine, Event, ConnHandle, ListenerHandle |
+| `[STABLE]`   | Stable: Config, protocol modules                              |
+| `[INTERNAL]` | Internal use, may change anytime                              |
 
 ## Limitations
 

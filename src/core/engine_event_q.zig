@@ -1,0 +1,88 @@
+//! Engine 事件队列操作。
+///
+/// 该模块封装事件队列的核心操作逻辑。
+/// 事件队列用于存储协议引擎产生的各种事件（连接、断开、数据就绪等）。
+///
+/// 性能优化：
+/// - 队列大小使用 2 的幂次，用位运算替代模运算
+/// - 预计算掩码，避免运行时除法
+///
+/// 职责范围：
+/// - 事件入队（pushEvent）
+/// - 事件出队（pollEvent）
+/// - 批量事件出队（pollEventsBatch）
+/// - 队列容量检查
+const std = @import("std");
+const types = @import("types.zig");
+const event_mod = @import("event.zig");
+const config_mod = @import("config.zig");
+const engine_helpers = @import("engine_helpers.zig");
+
+pub const Event = event_mod.Event;
+pub const Config = config_mod.Config;
+
+/// 事件队列上下文（用于操作队列）
+pub const EventQueueCtx = struct {
+    events: []Event,
+    head: *usize,
+    count: *usize,
+    max_capacity: usize,
+};
+
+/// 检查事件队列是否已满
+/// 检查事件队列是否已满
+pub fn isFull(ctx: *const EventQueueCtx) bool {
+    return ctx.count.* >= ctx.max_capacity;
+}
+
+/// 获取当前事件数量
+/// 获取当前事件数
+pub fn count(ctx: *const EventQueueCtx) usize {
+    return ctx.count.*;
+}
+
+/// 入队一个事件（使用位运算优化）
+/// 向队列压入事件（位运算优化）
+pub fn push(ctx: *EventQueueCtx, ev: Event) types.Error!void {
+    if (ctx.count.* >= ctx.max_capacity) return types.Error.NoMem;
+    const tail = (ctx.head.* + ctx.count.*) & (ctx.events.len - 1);
+    ctx.events[tail] = ev;
+    ctx.count.* += 1;
+}
+
+/// 出队一个事件（使用位运算优化）
+/// 从队列弹出事件（位运算优化）
+pub fn pop(ctx: *EventQueueCtx) ?Event {
+    if (ctx.count.* == 0) return null;
+    const ev = ctx.events[ctx.head.*];
+    ctx.head.* = (ctx.head.* + 1) & (ctx.events.len - 1);
+    ctx.count.* -= 1;
+    return ev;
+}
+
+/// 批量出队事件（优化版：减少函数调用开销）
+/// 从队列弹出多个事件（优化）
+pub fn popBatch(ctx: *EventQueueCtx, out: []Event) usize {
+    const available = ctx.count.*;
+    const to_pop = @min(available, out.len);
+    var i: usize = 0;
+    while (i < to_pop) : (i += 1) {
+        out[i] = ctx.events[ctx.head.*];
+        ctx.head.* = (ctx.head.* + 1) & (ctx.events.len - 1);
+    }
+    ctx.count.* -= to_pop;
+    return to_pop;
+}
+
+/// 清空事件队列
+/// 清空队列中所有事件
+pub fn clear(ctx: *EventQueueCtx) void {
+    ctx.head.* = 0;
+    ctx.count.* = 0;
+}
+
+/// 计算事件队列容量
+/// 根据配置计算事件队列容量
+pub fn capacityFromConfig(cfg: Config) usize {
+    return engine_helpers.eventCapacity(cfg);
+}

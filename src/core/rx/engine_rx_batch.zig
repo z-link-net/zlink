@@ -175,7 +175,9 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
 
                 if (proto == 6) {
                     const tcp_parse_t0 = self.probeNow(debug_mode);
-                    if (FastParser.parseTcpIpv4AVX512(data + (l3_off - 14), self.sessions.hash_seed)) |res| {
+                    const fast_l3_shift = l3_off - 14;
+                    const fast_data_len = if (pkt.data_len >= fast_l3_shift) pkt.data_len - fast_l3_shift else 0;
+                    if (FastParser.parseTcpIpv4AVX512(data + fast_l3_shift, fast_data_len, self.sessions.hash_seed)) |res| {
                         self.probeAdd(debug_mode, &self.perf_probe.tcp_parse_ns, tcp_parse_t0);
                         metas[i] = res;
                         valid_mask |= (@as(u64, 1) << @as(u6, @intCast(i)));

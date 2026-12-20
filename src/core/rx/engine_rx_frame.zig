@@ -32,18 +32,38 @@ pub inline fn filterActiveTcpSession(entry: ?*session_table_mod.TcpSessionEntry)
 pub fn validateUdpChecksum(self: anytype, l4_buf: *buffer_mod.PacketBuf, l3_proto: EventL3Proto, src_ip_v4: ?types.Ipv4Addr, src_ip_v6: ?types.Ipv6Addr, dst_ip_v4: ?types.Ipv4Addr, dst_ip_v6: ?types.Ipv6Addr) types.Error!void {
     if ((l4_buf.ol_flags & buffer_mod.OL_RX_CSUM_OK) != 0) return;
 
-    const udp = try udp_mod.parse(l4_buf);
-    if (udp.hdr.checksum == 0) return;
+    const udp = udp_mod.parse(l4_buf) catch {
+        self.stats.rx_dropped_checksum_fail += 1;
+        try self.pushEvent(.{
+            .typ = .err,
+            .l3_proto = l3_proto,
+            .l4_proto = .udp,
+            .err = types.Error.Invalid,
+        });
+        return types.Error.Invalid;
+    };
+    if (udp.hdr.checksum == 0) {
+        if (l3_proto != .ipv6) return;
+        self.stats.rx_dropped_checksum_fail += 1;
+        try self.pushEvent(.{
+            .typ = .err,
+            .l3_proto = l3_proto,
+            .l4_proto = .udp,
+            .err = types.Error.Invalid,
+        });
+        return types.Error.Invalid;
+    }
 
     const l4_data = buffer_mod.sliceConst(l4_buf);
+    const checksum_bytes = l4_data[0..udp.hdr.length];
 
     const checksum_valid = switch (l3_proto) {
         .ipv4 => blk: {
-            const computed = udp_mod.checksumIpv4(src_ip_v4.?, dst_ip_v4.?, udp.hdr.length, l4_data);
+            const computed = udp_mod.checksumIpv4(src_ip_v4.?, dst_ip_v4.?, udp.hdr.length, checksum_bytes);
             break :blk computed == 0xFFFF;
         },
         .ipv6 => blk: {
-            const computed = udp_mod.checksumIpv6(src_ip_v6.?, dst_ip_v6.?, udp.hdr.length, l4_data);
+            const computed = udp_mod.checksumIpv6(src_ip_v6.?, dst_ip_v6.?, udp.hdr.length, checksum_bytes);
             break :blk computed == 0xFFFF;
         },
         else => true,
@@ -150,7 +170,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
 
     // 阶段 0：AVX-512 硬件快路径（可选）
     if (l2_buf.data_len >= 64) {
-        if (FastParser.parseTcpIpv4AVX512(data_ptr, self.sessions.hash_seed)) |res| {
+        if (FastParser.parseTcpIpv4AVX512(data_ptr, l2_buf.data_len, self.sessions.hash_seed)) |res| {
             const l3_t0 = self.probeNow(debug_mode);
             tcp_impl.handleTcpRx(self, .ipv4, res.src_ip, res.dst_ip, res.peer_mac, l2_buf, res.meta, null, null, null) catch |err| {
                 rxWarn(self, "processFrame: handleTcpRx (avx512 fast) failed, err={s}", .{@errorName(err)});
@@ -170,7 +190,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
             const ip_proto = data_ptr[23];
             if (ip_ver_ihl == 0x45 and ip_proto == 6) { // IPv4 (No Options) + TCP
                 const ip_total_len = std.mem.readInt(u16, data_ptr[16..18], .big);
-                if (14 + ip_total_len <= l2_buf.data_len) {
+                if (ip_total_len >= 40 and @as(usize, 14) + @as(usize, ip_total_len) <= @as(usize, l2_buf.data_len)) {
                     const tcp_off = 14 + 20;
                     const tcp_flags_raw = std.mem.readInt(u16, data_ptr[tcp_off + 12 .. tcp_off + 14], .big);
                     const tcp_hlen = @as(u8, @intCast((tcp_flags_raw >> 12) & 0xF)) * 4;
@@ -319,7 +339,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                 }
             } else if (ip_ver_ihl == 0x45 and ip_proto == 17) { // IPv4 + UDP
                 const ip_total_len = std.mem.readInt(u16, data_ptr[16..18], .big);
-                if (14 + ip_total_len <= l2_buf.data_len) {
+                if (ip_total_len >= 28 and @as(usize, 14) + @as(usize, ip_total_len) <= @as(usize, l2_buf.data_len)) {
                     const udp_off = 14 + 20;
 
                     // ICMP 差错需要原始包地址与对端 MAC（data_ptr 仍指向 L2 头）
@@ -331,6 +351,11 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                     const l3_t0 = self.probeNow(debug_mode);
                     l2_buf.data_off += udp_off;
                     l2_buf.data_len = ip_total_len - 20;
+                    validateUdpChecksumIpv4(self, l2_buf, udp_src_ip, udp_dst_ip) catch |err| {
+                        rxWarn(self, "processFrame: validateUdpChecksumIpv4 (ipv4 fast) failed, err={s}", .{@errorName(err)});
+                        self.pool.free(l2_buf);
+                        return err;
+                    };
 
                     self.handleUdpRx(l2_buf, .{ .ipv4 = .{
                         .src = udp_src_ip,

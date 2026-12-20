@@ -85,6 +85,10 @@ test "engine: engine ingestFrame accepts minimal IPv6 UDP ethernet frame" {
     frame[57] = 0x35;
     frame[58] = 0x00;
     frame[59] = 0x08;
+    const zero_ip6: types.Ipv6Addr = [_]u8{0} ** 16;
+    var udp_csum = ~udp_mod.checksumIpv6(zero_ip6, zero_ip6, 8, frame[54..62]);
+    if (udp_csum == 0) udp_csum = 0xFFFF;
+    std.mem.writeInt(u16, frame[60..62], udp_csum, .big);
 
     try ingestOneForTest(&engine, frame[0..]);
 
@@ -1017,3 +1021,35 @@ test "engine: ARP validates sender and replies to address probes without learnin
 }
 
 // 测试引擎 advance 处理自定义定时器截止时间
+
+test "engine: processFrame rejects IPv4 UDP total_len underflow and UDP length overrun" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    var bad_total = [_]u8{0} ** 54;
+    std.mem.writeInt(u16, bad_total[12..14], 0x0800, .big);
+    bad_total[14] = 0x45;
+    std.mem.writeInt(u16, bad_total[16..18], 0, .big);
+    bad_total[23] = 17;
+    var pkt1 = try engine.getPool().alloc(0, 0);
+    pkt1.data_off = packetHeadroom(engine.cfg);
+    @memcpy(pkt1.buf_addr[pkt1.data_off..][0..bad_total.len], &bad_total);
+    pkt1.data_len = bad_total.len;
+    try testing.expectError(types.Error.Invalid, engine.processFrame(pkt1));
+
+    var bad_udp_len = [_]u8{0} ** 54;
+    std.mem.writeInt(u16, bad_udp_len[12..14], 0x0800, .big);
+    bad_udp_len[14] = 0x45;
+    std.mem.writeInt(u16, bad_udp_len[16..18], 28, .big);
+    bad_udp_len[23] = 17;
+    std.mem.writeInt(u16, bad_udp_len[34..36], 12345, .big);
+    std.mem.writeInt(u16, bad_udp_len[36..38], 53, .big);
+    std.mem.writeInt(u16, bad_udp_len[38..40], 16, .big);
+    var pkt2 = try engine.getPool().alloc(0, 0);
+    pkt2.data_off = packetHeadroom(engine.cfg);
+    @memcpy(pkt2.buf_addr[pkt2.data_off..][0..bad_udp_len.len], &bad_udp_len);
+    pkt2.data_len = bad_udp_len.len;
+    try testing.expectError(types.Error.Invalid, engine.processFrame(pkt2));
+}

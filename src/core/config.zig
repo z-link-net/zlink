@@ -13,6 +13,7 @@ const deliver_mod = @import("../session/deliver.zig");
 const pool_mod = @import("../mem/pool.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const timer_mod = @import("../timer/timer.zig");
+const dos_protection = @import("dos_protection.zig");
 
 const ACTUAL_POOL_MAX_BUFFERS: u32 = pool_mod.POOL_SIZE_2048 + pool_mod.POOL_SIZE_512 + pool_mod.POOL_SIZE_256;
 const ACTUAL_POOL_MAX_BUFFER_SIZE: u16 = pool_mod.BUFFER_SIZE_2048;
@@ -131,6 +132,8 @@ pub const Config = struct {
     offload: OffloadConfig = .{},
     /// 零拷贝模式 (为 true 时接收使用 UMEM 零拷贝，否则拷贝到匿名内存以完全切断生命周期)
     zero_copy: bool = false,
+    /// DoS 防护配置（SYN/UDP/ICMP 速率、半开上限、每 IP 连接数、SYN Cookie 开关）
+    dos: dos_protection.DosProtectionConfig = .{},
 };
 
 /// 硬件卸载配置
@@ -228,6 +231,7 @@ pub fn defaultConfig() Config {
         .tcp = .{},
         .reassembly = .{},
         .debug_mode = false,
+        .dos = .{},
     };
 }
 

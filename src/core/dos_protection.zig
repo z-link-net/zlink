@@ -22,6 +22,10 @@ pub const RateLimitConfig = struct {
     max_icmp_per_sec: u32 = 10_000,
     /// 时间窗口大小（毫秒）
     window_ms: u32 = 1000,
+    /// 是否启用 UDP 速率限制
+    enable_udp_limit: bool = true,
+    /// 是否启用 ICMP 速率限制
+    enable_icmp_limit: bool = true,
 };
 
 /// 连接超时配置
@@ -83,8 +87,21 @@ pub const RateCounter = struct {
     }
 };
 
+/// 源 IP 键（IPv4 或 IPv6）
+pub const IpKey = union(enum) {
+    ipv4: u32,
+    ipv6: [16]u8,
+};
+
 /// DoS 防护管理器
 pub const DosProtector = struct {
+    const max_tracked_ips: usize = 128;
+    const IpEntry = struct {
+        in_use: bool = false,
+        key: IpKey = .{ .ipv4 = 0 },
+        count: u32 = 0,
+    };
+
     /// DoS 防护配置
     config: DosProtectionConfig,
     /// 连接速率计数器
@@ -99,6 +116,8 @@ pub const DosProtector = struct {
     half_open_count: u32 = 0,
     /// 上次半开连接衰减时间戳（纳秒）
     last_half_open_decay_ns: u64 = 0,
+    /// 每 IP 活跃 TCP 连接计数表（零分配固定表）
+    ip_entries: [max_tracked_ips]IpEntry = [_]IpEntry{.{}} ** max_tracked_ips,
 
     /// 初始化 DoS 防护管理器
     pub fn init(config: DosProtectionConfig) DosProtector {
@@ -142,6 +161,7 @@ pub const DosProtector = struct {
 
     /// 检查是否允许 UDP 包
     pub fn allowUdp(self: *DosProtector, now_ns: u64) bool {
+        if (!self.config.rate_limit.enable_udp_limit) return true;
         const window_ns = @as(u64, self.config.rate_limit.window_ms) * 1_000_000;
         return self.udp_rate.checkAndUpdate(
             now_ns,
@@ -152,12 +172,45 @@ pub const DosProtector = struct {
 
     /// 检查是否允许 ICMP 包
     pub fn allowIcmp(self: *DosProtector, now_ns: u64) bool {
+        if (!self.config.rate_limit.enable_icmp_limit) return true;
         const window_ns = @as(u64, self.config.rate_limit.window_ms) * 1_000_000;
         return self.icmp_rate.checkAndUpdate(
             now_ns,
             self.config.rate_limit.max_icmp_per_sec,
             window_ns,
         );
+    }
+
+    /// 检查并登记来自某源 IP 的新建连接（max_connections_per_ip=0 表示不限制）
+    pub fn allowConnectionFromIp(self: *DosProtector, key: IpKey) bool {
+        const limit = self.config.max_connections_per_ip;
+        if (limit == 0) return true;
+        for (&self.ip_entries) |*entry| {
+            if (entry.in_use and ipKeyEql(entry.key, key)) {
+                if (entry.count >= limit) return false;
+                entry.count += 1;
+                return true;
+            }
+        }
+        for (&self.ip_entries) |*entry| {
+            if (!entry.in_use) {
+                entry.* = .{ .in_use = true, .key = key, .count = 1 };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 释放某源 IP 的连接计数
+    pub fn releaseConnectionFromIp(self: *DosProtector, key: IpKey) void {
+        if (self.config.max_connections_per_ip == 0) return;
+        for (&self.ip_entries) |*entry| {
+            if (entry.in_use and ipKeyEql(entry.key, key)) {
+                if (entry.count > 0) entry.count -= 1;
+                if (entry.count == 0) entry.* = .{};
+                return;
+            }
+        }
     }
 
     /// 记录半开连接创建
@@ -211,8 +264,22 @@ pub const DosProtector = struct {
         self.udp_rate.reset();
         self.icmp_rate.reset();
         self.half_open_count = 0;
+        self.ip_entries = [_]IpEntry{.{}} ** max_tracked_ips;
     }
 };
+
+fn ipKeyEql(a: IpKey, b: IpKey) bool {
+    return switch (a) {
+        .ipv4 => |a4| switch (b) {
+            .ipv4 => |b4| a4 == b4,
+            .ipv6 => false,
+        },
+        .ipv6 => |a6| switch (b) {
+            .ipv4 => false,
+            .ipv6 => |b6| std.mem.eql(u8, &a6, &b6),
+        },
+    };
+}
 
 const testing = std.testing;
 
@@ -304,6 +371,66 @@ test "dos: near exhaustion detection" {
     }
 
     try testing.expectEqual(true, protector.isNearExhaustion());
+}
+
+test "dos: per-IP connection limit and release" {
+    const config = DosProtectionConfig{
+        .max_connections_per_ip = 2,
+    };
+    var protector = DosProtector.init(config);
+    const key = IpKey{ .ipv4 = 0x0a000001 };
+
+    try testing.expect(protector.allowConnectionFromIp(key));
+    try testing.expect(protector.allowConnectionFromIp(key));
+    try testing.expectEqual(false, protector.allowConnectionFromIp(key));
+
+    // 其它 IP 不受影响
+    const other = IpKey{ .ipv4 = 0x0a000002 };
+    try testing.expect(protector.allowConnectionFromIp(other));
+
+    protector.releaseConnectionFromIp(key);
+    try testing.expect(protector.allowConnectionFromIp(key));
+
+    // IPv6 键独立统计
+    const key6 = IpKey{ .ipv6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+    try testing.expect(protector.allowConnectionFromIp(key6));
+    try testing.expect(protector.allowConnectionFromIp(key6));
+    try testing.expectEqual(false, protector.allowConnectionFromIp(key6));
+}
+
+test "dos: per-IP limit zero disables accounting" {
+    var protector = DosProtector.init(.{ .max_connections_per_ip = 0 });
+    const key = IpKey{ .ipv4 = 1 };
+    var i: u32 = 0;
+    while (i < 1000) : (i += 1) try testing.expect(protector.allowConnectionFromIp(key));
+    protector.releaseConnectionFromIp(key);
+}
+
+test "dos: UDP and ICMP limit enable flags" {
+    var protector = DosProtector.init(.{
+        .rate_limit = .{
+            .max_udp_per_sec = 1,
+            .max_icmp_per_sec = 1,
+            .window_ms = 1000,
+        },
+    });
+    try testing.expect(protector.allowUdp(0));
+    try testing.expectEqual(false, protector.allowUdp(0));
+    try testing.expect(protector.allowIcmp(0));
+    try testing.expectEqual(false, protector.allowIcmp(0));
+
+    var disabled = DosProtector.init(.{
+        .rate_limit = .{
+            .max_udp_per_sec = 1,
+            .max_icmp_per_sec = 1,
+            .enable_udp_limit = false,
+            .enable_icmp_limit = false,
+        },
+    });
+    try testing.expect(disabled.allowUdp(0));
+    try testing.expect(disabled.allowUdp(0));
+    try testing.expect(disabled.allowIcmp(0));
+    try testing.expect(disabled.allowIcmp(0));
 }
 
 test "dos: half open decay on timeout" {

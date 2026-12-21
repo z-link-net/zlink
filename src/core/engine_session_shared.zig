@@ -21,6 +21,7 @@ const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
 const helpers = @import("engine_helpers.zig");
 const traits_mod = @import("traits.zig");
 const swallowed = @import("../utils/swallowed.zig");
+const dos_protection = @import("dos_protection.zig");
 
 const ConnHandle = handles.ConnHandle;
 const ListenerHandle = handles.ListenerHandle;
@@ -229,6 +230,14 @@ pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
 /// 关闭或超时连接时调用，清理 TCP 控制块中的重传队列和乱序队列。
 pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    if (tcp_ctrl.dos_per_ip_counted) {
+        tcp_ctrl.dos_per_ip_counted = false;
+        const key = if (session.addr_family == .ipv6)
+            dos_protection.IpKey{ .ipv6 = tcp_ctrl.remote_ip6 }
+        else
+            dos_protection.IpKey{ .ipv4 = session.key.remote_ip };
+        self.dos_protector.releaseConnectionFromIp(key);
+    }
     releasePacketList(self, &tcp_ctrl.rtx_list);
     releasePacketList(self, &tcp_ctrl.ooo_list);
 

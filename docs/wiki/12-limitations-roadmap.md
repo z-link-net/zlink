@@ -89,7 +89,7 @@
 | [02](02-architecture.md) §8、[10](10-build-testing.md) §1、[17](17-troubleshooting.md) §10、[18](18-glossary.md) | `-Dbatch_size` 决定单轮向量化批大小 | `BATCH_SIZE` 只管 `ingestBatch` 组批深度；`processFrameBatch` 的段宽是独立的固定量（**2026-10-31 已符号化**为 `BATCH_SEGMENT_LIMIT = 64`，见 §1.1 F-22） |
 | [13](13-observability.md) §5 | 仅描述 critical 事件覆盖 `recv_ready` | 补充：`recv_ready`/`send_ready` 同类合并；满队列两级腾位 |
 | [09](09-memory-timer.md) §4 | 时间轮与堆职责笼统描述为“兜底” | 明确 `schedule` 双写、tick=1ms、early_requeue、`compactHeap` 阈值与 fastForward 必要性 |
-| [14](14-dos-flowcontrol.md) §2.5 | `enable_syn_cookie` 仅“未暴露到 Config” | 实为**死字段**（全仓无读取点）；并补充 `allowSyn` 仅在 `last_now_ns > 1e9` 时生效 |
+| [14](14-dos-flowcontrol.md) §2.5 | 曾记录 `enable_syn_cookie` 为死字段、UDP/ICMP/每 IP 未接线 | **2026-12-21 已接线**：`Config.dos` 暴露 + 引擎热路径消费 + zlstack `[zlink] dos_*` 映射；`allowSyn` 仍受 `last_now_ns > 1e9` 前提约束 |
 | [08](08-udp-l2l3.md) §3 | ARP 状态机写作 `complete/incomplete`，且 `arp_cache_timeout_ms` 生效 | 实际五态为 `incomplete/reachable/stale/delay/probe`；该配置字段当时未接线，老化硬编码 30s（**2026-10-31 已接线**，见 §1.1 F-16）|
 | [08](08-udp-l2l3.md) §11 | `validation.zig` 是 RX 解析前的统一防线 | 全仓除自测与 `@embedFile` 外无调用点，属预留库；真实防线在 `engine_rx_batch/frame` 的内联检查（**2026-10-31 已删除该文件**，见 §1.1 F-21）|
 | [08](08-udp-l2l3.md) §8 | DXR 24-8 的一级表占用 16MB（照抄源码注释） | `alloc(u32, 1 << 24)` 实为 **64 MiB**，注释算术不一致；且该表为懒分配 |

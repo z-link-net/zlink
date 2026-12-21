@@ -320,6 +320,11 @@ pub const Engine = struct {
         return rx_impl.engine_rx_frame.validateIcmpv6Checksum(self, l4_buf, src_ip, dst_ip);
     }
     pub fn handleUdpRx(self: *Engine, buf: *buffer_mod.PacketBuf, origin: UdpRxOrigin) types.Error!void {
+        if (self.last_now_ns > 1_000_000_000 and !self.dos_protector.allowUdp(self.last_now_ns)) {
+            self.stats.udp_dropped_dos_rate_limit += 1;
+            self.pool.free(buf);
+            return;
+        }
         const l3_proto: EventL3Proto = switch (origin) {
             .ipv4 => .ipv4,
             .ipv6 => .ipv6,
@@ -404,6 +409,10 @@ pub const Engine = struct {
     }
     pub fn handleIcmpv4Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr, peer_mac: types.MacAddr) types.Error!void {
         defer self.pool.free(buf);
+        if (self.last_now_ns > 1_000_000_000 and !self.dos_protector.allowIcmp(self.last_now_ns)) {
+            self.stats.icmp_dropped_dos_rate_limit += 1;
+            return;
+        }
         const icmp_mod = @import("../l3/icmpv4.zig");
         const msg = icmp_mod.parseEcho(buf) catch |err| return err;
         if (msg.hdr.msg_type == icmp_mod.ICMPV4_ECHO_REQUEST) {
@@ -416,6 +425,10 @@ pub const Engine = struct {
     }
     pub fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr, peer_mac: types.MacAddr) types.Error!void {
         defer self.pool.free(buf);
+        if (self.last_now_ns > 1_000_000_000 and !self.dos_protector.allowIcmp(self.last_now_ns)) {
+            self.stats.icmp_dropped_dos_rate_limit += 1;
+            return;
+        }
         const hdr = icmpv6_mod.parse(buf) catch |err| return err;
         try icmpv6_mod.handleMsg(&self.ndp_cache, buf, src_ip, self.last_now_ns);
         switch (hdr.msg_type) {
@@ -596,6 +609,9 @@ pub const Engine = struct {
     }
     pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
         return session_api.getPeerName(self, conn);
+    }
+    pub fn getPeerAddr(self: *Engine, conn: ConnHandle) types.Error!types.PeerAddr {
+        return session_api.getPeerAddr(self, conn);
     }
     pub fn getTcpState(self: *Engine, conn: ConnHandle) types.Error!session_types.TcpState {
         return session_api.getTcpState(self, conn);

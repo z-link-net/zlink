@@ -154,6 +154,8 @@ pub const TcpSession = struct {
     fast_retx_sent: bool = false,
     /// 连接是否已被应用层 accept 获取（主动打开或 accept 后置为 true）
     is_accepted: bool = false,
+    /// 是否已计入 DosProtector 的每 IP 连接计数（关闭时精确释放）
+    dos_per_ip_counted: bool = false,
     /// 是否启用 SACK
     sack_permitted: bool = false,
     /// RFC 3168 ECN 支持协商状态（三次握手均通告 ECN）
@@ -331,6 +333,7 @@ pub const TcpSession = struct {
     /// 仅清零复用旧槽位时必须重置的指针与标志字段，避免全量 memset。
     pub fn reset(self: *TcpSession) void {
         self.cc_algo = .noop;
+        self.dos_per_ip_counted = false;
         self.rtx_list = null;
         self.rtx_tail = null;
         self.rtx_timer_id = 0;

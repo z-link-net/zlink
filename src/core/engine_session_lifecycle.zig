@@ -38,6 +38,7 @@ const sessionLocalPort = @import("engine_session_shared.zig").sessionLocalPort;
 const sessionRemotePort = @import("engine_session_shared.zig").sessionRemotePort;
 const sessionRemoteIpv4 = @import("engine_session_shared.zig").sessionRemoteIpv4;
 const sessionRemoteIpv6 = @import("engine_session_shared.zig").sessionRemoteIpv6;
+const udpSessionRemoteIpv6 = @import("engine_session_shared.zig").udpSessionRemoteIpv6;
 const sessionLocalIpv4 = @import("engine_session_shared.zig").sessionLocalIpv4;
 const sessionRemoteIpv4OrZero = @import("engine_session_shared.zig").sessionRemoteIpv4OrZero;
 const pushEvent = @import("engine_session_event.zig").pushEvent;
@@ -542,6 +543,39 @@ pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!session_types.So
     if (self.sessions.getByUdpConnHandle(conn)) |session| {
         return session_types.SockAddr{
             .ip = sessionRemoteIpv4OrZero(session),
+            .port = sessionRemotePort(session),
+        };
+    }
+    return types.Error.NotFound;
+}
+
+/// 获取双栈远端地址（TCP/UDP 通用；IPv6 返回 family=10 + 网络序字节）。
+pub fn getPeerAddr(self: anytype, conn: ConnHandle) types.Error!types.PeerAddr {
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        if (session.addr_family == .ipv6) {
+            return .{
+                .family = 10,
+                .ip6 = sessionRemoteIpv6(self, session) orelse [_]u8{0} ** 16,
+                .port = sessionRemotePort(session),
+            };
+        }
+        return .{
+            .family = 2,
+            .ip4 = sessionRemoteIpv4OrZero(session),
+            .port = sessionRemotePort(session),
+        };
+    }
+    if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        if (session.addr_family == .ipv6) {
+            return .{
+                .family = 10,
+                .ip6 = udpSessionRemoteIpv6(self, session) orelse [_]u8{0} ** 16,
+                .port = sessionRemotePort(session),
+            };
+        }
+        return .{
+            .family = 2,
+            .ip4 = sessionRemoteIpv4OrZero(session),
             .port = sessionRemotePort(session),
         };
     }

@@ -14,6 +14,14 @@ pub const SockAddr = struct {
     port: Port,
 };
 
+/// 双栈对端地址（getPeerAddr：供 zlstack peer passthrough IPv4/IPv6）。
+pub const PeerAddr = struct {
+    family: u16 = 0, // 2=AF_INET, 10=AF_INET6
+    ip4: Ipv4Addr = 0, // IPv4 主机序数值（与 SockAddr.ip 一致）
+    ip6: Ipv6Addr = [_]u8{0} ** 16,
+    port: Port = 0, // 主机序端口
+};
+
 /// 协议类型
 /// 协议类型
 pub const Proto = enum(u8) {
@@ -103,10 +111,10 @@ pub fn ipv6FromString(s: []const u8) ?Ipv6Addr {
             if (hex_count > 4) return null;
             has_val = true;
         } else if (c == ':') {
-            if (i + 1 < s.len and s[i+1] == ':') {
+            if (i + 1 < s.len and s[i + 1] == ':') {
                 if (double_colon_idx != null) return null;
                 if (has_val) {
-                    std.mem.writeInt(u16, addr[group_idx..group_idx+2][0..2], group, .big);
+                    std.mem.writeInt(u16, addr[group_idx .. group_idx + 2][0..2], group, .big);
                     group_idx += 2;
                     group_count += 1;
                 }
@@ -119,7 +127,7 @@ pub fn ipv6FromString(s: []const u8) ?Ipv6Addr {
                 if (!has_val and i != 0) return null;
                 if (has_val) {
                     if (group_idx >= 16) return null;
-                    std.mem.writeInt(u16, addr[group_idx..group_idx+2][0..2], group, .big);
+                    std.mem.writeInt(u16, addr[group_idx .. group_idx + 2][0..2], group, .big);
                     group_idx += 2;
                     group_count += 1;
                 }
@@ -132,7 +140,7 @@ pub fn ipv6FromString(s: []const u8) ?Ipv6Addr {
 
     if (has_val) {
         if (group_idx >= 16) return null;
-        std.mem.writeInt(u16, addr[group_idx..group_idx+2][0..2], group, .big);
+        std.mem.writeInt(u16, addr[group_idx .. group_idx + 2][0..2], group, .big);
         group_idx += 2;
         group_count += 1;
     }
@@ -141,7 +149,7 @@ pub fn ipv6FromString(s: []const u8) ?Ipv6Addr {
         const move_len = group_idx - dc_idx;
         const target_idx = 16 - move_len;
         if (target_idx < dc_idx) return null;
-        
+
         // 使用 @memcpy 移动后续部分
         var temp: [16]u8 = undefined;
         @memcpy(temp[0..move_len], addr[dc_idx..group_idx]);

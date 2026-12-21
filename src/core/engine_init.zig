@@ -201,7 +201,7 @@ pub fn initWithFullInto(
     out.gc_udp_index = 0;
     out.last_udp_gc_ns = 0;
     out.flow_ctrl = &flow_ctrl_mod.default_state;
-    out.dos_protector = dos_protection.DosProtector.init(.{});
+    out.dos_protector = dos_protection.DosProtector.init(cfg.dos);
     out.shared_net_view = null;
     out.shared_flow_view = null;
     out.shared_session_view = null;

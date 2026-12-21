@@ -147,13 +147,13 @@ zlink 内部严格按"协议纯函数层 / 引擎状态层 / 对外门面层"组
 > 本节只讲结构与接线状态；默认参数、公式与调参见 [14](14-dos-flowcontrol.md)。
 
 - [src/core/dos_protection.zig](../../src/core/dos_protection.zig)：`DosProtector` 定义
-  连接/SYN/UDP/ICMP 四类窗口速率限制与半开连接计数；**当前只有 `allowSyn`
-  （含 `max_half_open_connections` 上限与超时衰减）接入热路径**，
-  `allowConnection/allowUdp/allowIcmp` 已实现但未被引擎调用（详见 [14](14-dos-flowcontrol.md) §2.5）。
+  连接/SYN/UDP/ICMP 四类窗口速率限制、每 IP 连接计数与半开连接计数；`allowSyn`、
+  `allowUdp`、`allowIcmp`、`max_connections_per_ip` 均已接入热路径，`allowConnection`
+  仍为导出 API（详见 [14](14-dos-flowcontrol.md) §2.5）。
 - SYN Cookie：服务端 accept 路径**恒为无状态**——不为 SYN 分配会话，用 SipHash(1,3)
   覆盖四元组+时间槽生成 ISN，第三个 ACK 回来时验证（`generate/verify` 与 v6 变体），
   时间槽默认 64s、可接受深度 2 槽（`syn_cookie_slot_seconds`/`syn_cookie_accepted_slots`）；
-  开关字段 `enable_syn_cookie` 与 `isNearExhaustion()` 均未接线。详见 [06](06-tcp-stack.md)。
+  `enable_syn_cookie` 已接线（关闭时监听器拒绝新 SYN）；`isNearExhaustion()` 仍未接线。详见 [06](06-tcp-stack.md)。
 - [src/core/resource.zig](../../src/core/resource.zig)：`ResourceManager` 提供
   连接/会话/监听器/定时器/缓冲/事件/TX 挂起量的独立限额检查原语（`canCreateXxx` +
   `increment/decrement`）。**仅导出 API，引擎未接线**；真实上限由 `Config.tables` + 池容量决定。

@@ -268,6 +268,7 @@ pub fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
         self.timer.cancel(to_ctrl.rtx_timer_id);
         to_ctrl.rtx_timer_id = 0;
     }
+    tcp_impl.cancelDelayedAckTimer(self, session);
     releaseSessionTcpBuffers(self, session);
     clearPartialRxSlot(self, conn.slot);
     self.rx.tcp_rx_flow_cache.invalidate(conn);

@@ -7,4 +7,5 @@ test "engine: test suite" {
     _ = @import("engine_test_session.zig");
     _ = @import("engine_test_tx_stats.zig");
     _ = @import("engine_test_gro_frag.zig");
+    _ = @import("engine_test_delayed_ack.zig");
 }

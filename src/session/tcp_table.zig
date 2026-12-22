@@ -198,6 +198,9 @@ pub const TcpSession = struct {
     tlp_timer_id: u32 = 0,
     /// 当前尾丢探测周期内已发送的 TLP 探测次数（收到推进 ACK 时清零）。
     tlp_probes_sent: u8 = 0,
+    /// 延时 ACK 上限定时器 ID（0 = 未挂）。RFC 1122 §4.2.3.2 要求延迟 ACK
+    /// 不得超过 500ms：单段到达但响应尚未发出（无法搭载 ACK）时，到期必须补发。
+    delayed_ack_timer_id: u32 = 0,
     /// 乱序链表头
     ooo_list: ?*buffer_mod.PacketBuf = null,
     /// 乱序数据总字节数
@@ -339,6 +342,7 @@ pub const TcpSession = struct {
         self.rtx_timer_id = 0;
         self.tlp_timer_id = 0;
         self.tlp_probes_sent = 0;
+        self.delayed_ack_timer_id = 0;
         self.scoreboard.reset();
         self.ooo_list = null;
         self.ooo_bytes = 0;

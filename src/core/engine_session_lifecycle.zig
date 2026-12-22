@@ -232,6 +232,19 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                 }
             }
         },
+        .tcp_delayed_ack => |pcb_id| {
+            // RFC 1122 §4.2.3.2 延迟 ACK 上限到期：若待确认计数仍非 0（响应未被发出、
+            // 未能搭载 ACK），补发一条纯 ACK；若期间已被搭载或清零则自然收敛。
+            if (self.sessions.getByPcb(pcb_id)) |session| {
+                const tcp_ctrl = self.sessions.getTcpCtrl(session);
+                tcp_ctrl.delayed_ack_timer_id = 0;
+                if (session.unacked_pkts != 0) {
+                    const l3_proto = sessionL3Proto(session);
+                    tcp_impl.enqueueTemplatedAck(self, session, l3_proto, session.snd_nxt, session.rcv_nxt);
+                    session.unacked_pkts = 0;
+                }
+            }
+        },
         .tcp_close_timeout => |pcb_id| {
             if (self.sessions.getByPcb(pcb_id)) |session| {
                 if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_1 or session.tcp_state == .fin_wait_2 or session.tcp_state == .last_ack or session.tcp_state == .closing or session.tcp_state == .close_wait) {
@@ -350,6 +363,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             self.timer.cancel(tcp_ctrl.rtx_timer_id);
             tcp_ctrl.rtx_timer_id = 0;
         }
+        tcp_impl.cancelDelayedAckTimer(self, session);
 
         const transition = tcp_impl.beginLocalClose(session.tcp_state);
         session.tcp_state = transition.new_state;
@@ -432,6 +446,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             self.timer.cancel(tcp_ctrl.rtx_timer_id);
             tcp_ctrl.rtx_timer_id = 0;
         }
+        tcp_impl.cancelDelayedAckTimer(self, session);
 
         tcp_impl.enqueueTcpControlPacket(
             self,

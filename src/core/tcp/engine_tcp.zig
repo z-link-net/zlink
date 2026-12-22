@@ -58,6 +58,7 @@ pub const handleSynReceivedAck = tcp_control.handleSynReceivedAck;
 pub const handleSynSentSynAck = tcp_control.handleSynSentSynAck;
 pub const handleFinWaitAck = tcp_control.handleFinWaitAck;
 pub const enqueueTcpControlPacket = tcp_control.enqueueTcpControlPacket;
+pub const cancelDelayedAckTimer = tcp_control.cancelDelayedAckTimer;
 pub const perfNowNs = tcp_control.perfNowNs;
 pub const probeEnabled = tcp_control.probeEnabled;
 pub const probeNow = tcp_control.probeNow;

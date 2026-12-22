@@ -657,6 +657,15 @@ pub fn updatePawsTimestamp(
     }
 }
 
+/// 取消并清零会话的延时 ACK 上限定时器（关闭/重置路径调用，避免 pcb 复用后误触发）。
+pub inline fn cancelDelayedAckTimer(self: anytype, session: *session_table_mod.Session) void {
+    const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    if (tcp_ctrl.delayed_ack_timer_id != 0) {
+        self.timer.cancel(tcp_ctrl.delayed_ack_timer_id);
+        tcp_ctrl.delayed_ack_timer_id = 0;
+    }
+}
+
 /// 检查 PAWS 是否需要丢弃
 pub fn shouldDropForPaws(
     session_table: *const session_table_mod.SessionTable,

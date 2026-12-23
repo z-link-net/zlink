@@ -35,10 +35,15 @@ fn sumPayload(payload: []const u8) u32 {
 
     // SIMD 优化路径 (AVX2: 32 bytes/iter)
     // SIMD Optimized Path (AVX2)
+    // 跨迭代向量累加,循环结束只做一次横向归约。原实现每 32B/16B 块都做
+    // 一次 @reduce(水平加法树),instructions 画像占 daemon 指令 ~4%。
+    // payload 长度受调用方 u16 length 约束(≤65535),16 lanes u32 累加器
+    // 上界 ~2048×65535 < 2^32,无溢出风险。
     if (builtin.cpu.arch.isX86() and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
+        var acc: @Vector(16, u32) = @splat(0);
+        const shift: @Vector(16, u5) = @splat(8);
         while (i + 31 < payload.len) : (i += 32) {
             const chunk: @Vector(32, u8) = payload[i..][0..32].*;
-            
             // 提取偶数字节和奇数字节
             // Internet Checksum 对 u16 (Big-Endian) 求和: (bytes[0] << 8) + bytes[1]
             const even = @shuffle(u8, chunk, undefined, @Vector(16, i32){ 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 });
@@ -47,13 +52,14 @@ fn sumPayload(payload: []const u8) u32 {
             const even32: @Vector(16, u32) = even;
             const odd32: @Vector(16, u32) = odd;
 
-            // 并行累加 16 个 u16 字
-            const shift: @Vector(16, u5) = @splat(8);
-            const partial = (even32 << shift) + odd32;
-            sum += @reduce(.Add, partial);
+            // 并行累加 16 个 u16 字(向量累加器,不每轮归约)
+            acc +%= (even32 << shift) + odd32;
         }
+        sum += @reduce(.Add, acc);
     } else {
         // 跨架构 128-bit SIMD 路径 (x86 SSE2 / aarch64 NEON 通用加速: 16 bytes/iter)
+        var acc: @Vector(8, u32) = @splat(0);
+        const shift: @Vector(8, u5) = @splat(8);
         while (i + 15 < payload.len) : (i += 16) {
             const chunk: @Vector(16, u8) = payload[i..][0..16].*;
             const even = @shuffle(u8, chunk, undefined, @Vector(8, i32){ 0, 2, 4, 6, 8, 10, 12, 14 });
@@ -62,10 +68,9 @@ fn sumPayload(payload: []const u8) u32 {
             const even32: @Vector(8, u32) = even;
             const odd32: @Vector(8, u32) = odd;
 
-            const shift: @Vector(8, u5) = @splat(8);
-            const partial = (even32 << shift) + odd32;
-            sum += @reduce(.Add, partial);
+            acc +%= (even32 << shift) + odd32;
         }
+        sum += @reduce(.Add, acc);
     }
 
     // 64-bit 块累加处理剩余字节 (4 words/iter)

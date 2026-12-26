@@ -146,6 +146,12 @@ pub const TcpParsedMeta = struct {
     wscale: ?u8 = null,
 };
 
+/// last-flow probe 仅允许非零 flow_hash 命中：generic parser 未计算哈希时
+/// flow_hash=0 只是哨兵，不能与未初始化的 last_flow_hash 或其他零哈希帧碰撞。
+inline fn flowProbeMatches(flow_hash: u32, last_flow_hash: u32) bool {
+    return flow_hash != 0 and flow_hash == last_flow_hash;
+}
+
 /// 处理 TCP 接收路径的主入口
 /// 整合快速路径（flow cache、快速路径掩码检查）和慢速路径（协议解析分类、状态机推进）。
 /// 处理逻辑包括：
@@ -206,14 +212,16 @@ pub fn handleTcpRx(
     if (meta) |m| {
         // 来自 Engine 的快路径候选
         if (fast_session == null) {
-            if (m.flow_hash == self.perf_probe.last_flow_hash) {
+            if (flowProbeMatches(m.flow_hash, self.perf_probe.last_flow_hash)) {
                 fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
             } else if (family == .ipv4) {
                 if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
                     if (s.tcp_state == .established) {
                         fast_session = s;
-                        self.perf_probe.last_flow_hash = m.flow_hash;
-                        self.perf_probe.last_conn_handle = s.connHandle();
+                        if (m.flow_hash != 0) {
+                            self.perf_probe.last_flow_hash = m.flow_hash;
+                            self.perf_probe.last_conn_handle = s.connHandle();
+                        }
                     }
                 } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(m.dst_port, family)) |s| {
                     fast_session = s;
@@ -969,4 +977,12 @@ test "engine_tcp: RFC5961 challenge ACK token bucket rate-limits within a one-se
     while (k < 1000) : (k += 1) {
         try testing.expect(challengeAllowed(&ctrl2, 0, 0));
     }
+}
+
+test "engine_tcp: zero flow_hash never matches last-flow probe cache" {
+    const testing = std.testing;
+    try testing.expect(!flowProbeMatches(0, 0));
+    try testing.expect(!flowProbeMatches(0, 0x9E3779B1));
+    try testing.expect(flowProbeMatches(0x9E3779B1, 0x9E3779B1));
+    try testing.expect(!flowProbeMatches(0x9E3779B1, 0x85EBCA6B));
 }

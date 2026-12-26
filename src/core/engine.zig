@@ -716,10 +716,15 @@ pub const Engine = struct {
     pub fn pollEvent(self: *Engine) ?Event {
         return event_api.pollEventDynamic(self);
     }
-    pub fn pollEvents(self: *Engine, out: []Event) usize {
+    /// §12.72: 空事件队列快路径内联到调用方（drainEngineSignals 每轮调用，
+    /// 空轮占多数）；原先空轮也要付 6 寄存器保存 + Event 拷贝路径的
+    /// large-stack 序言（profile 中 pollEvents 占 0.90% daemon cycles）。
+    /// 仅确有 pending 事件时才进入动态批量排空 slow path。
+    pub inline fn pollEvents(self: *Engine, out: []Event) usize {
+        if (self.events.pending_event_count == 0) return 0;
         return event_api.pollEventsDynamic(self, out);
     }
-    pub fn eventQueueDepth(self: *const Engine) usize {
+    pub inline fn eventQueueDepth(self: *const Engine) usize {
         return self.events.pending_event_count;
     }
     pub fn eventQueueDropped(self: *const Engine) u64 {

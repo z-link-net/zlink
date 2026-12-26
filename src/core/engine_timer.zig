@@ -29,9 +29,12 @@ pub fn advanceBounded(engine: anytype, now_ns: u64, timer_budget: usize) types.E
 /// 按每次调用的时间预算推进。当实际耗时
 /// 超过 `time_budget_ns` 时，函数提前返回。
 pub fn advanceWithTimeBudget(engine: anytype, now_ns: u64, timer_budget: usize, time_budget_ns: u64) types.Error!void {
+    // §12.68: 用 libc/vDSO clock_gettime（std.c）替代 raw syscall 实现；
+    // 每轮 advance 1-2 次时钟读取，实测 raw syscall 版本占全进程
+    // sys_enter_clock_gettime 68k/s（tracepoint 归因 99% 在本函数）。
     const start_ts = if (time_budget_ns > 0) blk: {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
         break :blk ts;
     } else null;
 
@@ -48,8 +51,8 @@ pub fn advanceWithTimeBudget(engine: anytype, now_ns: u64, timer_budget: usize, 
     while (j < result.raw_event_count) : (j += 1) {
         if (time_budget_ns > 0) {
             if (start_ts) |st| {
-                var now_ts: std.os.linux.timespec = undefined;
-                _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &now_ts);
+                var now_ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &now_ts);
                 const elapsed = (@as(u64, @intCast(now_ts.sec)) * 1_000_000_000 + @as(u64, @intCast(now_ts.nsec))) -
                     (@as(u64, @intCast(st.sec)) * 1_000_000_000 + @as(u64, @intCast(st.nsec)));
                 if (elapsed > time_budget_ns) break;

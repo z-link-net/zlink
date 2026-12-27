@@ -1113,3 +1113,57 @@ test "engine: engine tx ring applies backpressure when configured depth is full"
     try testing.expectEqual(before_rejected.pool_available_512, stats.pool_available_512);
 }
 
+test "engine: sendExternal retransmit uses pool mirror after lent chunk is overwritten" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    var drain: [1518]u8 = undefined;
+    _ = try engine.writeNextTx(drain[0..]);
+
+    const payload = "mirror-retransmit-payload";
+    var chunk: [4096]u8 = [_]u8{0} ** 4096;
+    const frame_len = try engine.sendExternal(conn, chunk[0..], payload);
+    try testing.expect(std.mem.indexOf(u8, chunk[0..frame_len], payload) != null);
+    const original_frame = try testing.allocator.dupe(u8, chunk[0..frame_len]);
+    defer testing.allocator.free(original_frame);
+
+    // 模拟 lent chunk 在 DMA 完成后被归还并被其他数据覆盖。
+    @memset(chunk[0..], 0xCC);
+    try testing.expect(std.mem.indexOf(u8, chunk[0..frame_len], payload) == null);
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const ctrl = engine.sessions.getTcpCtrl(session);
+    const rtx_pkt = @import("../l4/tcp/tcp_rtx.zig").handleRtoTimeout(ctrl, engine.getPool()) orelse return error.TestUnexpectedResult;
+    defer engine.getPool().free(rtx_pkt);
+    try testing.expectEqual(@as(usize, frame_len), @as(usize, rtx_pkt.data_len));
+    try testing.expectEqualSlices(u8, original_frame, rtx_pkt.buf_addr[rtx_pkt.data_off .. rtx_pkt.data_off + rtx_pkt.data_len]);
+    try testing.expect(std.mem.indexOf(u8, rtx_pkt.buf_addr[0..rtx_pkt.data_len], payload) != null);
+    _ = @import("../l4/tcp/tcp_rtx.zig").ackRtx(ctrl, ctrl.snd_nxt, engine.getPool(), engine.last_now_ns);
+}
+
+test "engine: sendExternal rejects multi-segment payload when MSS is smaller than payload" {
+    const testing = std.testing;
+
+    var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
+    defer engine.deinit();
+
+    engine.arp_cache.insert(0xC0A80102, [_]u8{ 6, 7, 8, 9, 10, 11 }, 0);
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    var drain: [1518]u8 = undefined;
+    _ = try engine.writeNextTx(drain[0..]);
+
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const ctrl = engine.sessions.getTcpCtrl(session);
+    ctrl.snd_mss = 8;
+    const seq_before = ctrl.snd_nxt;
+    var chunk: [4096]u8 = [_]u8{0} ** 4096;
+    try testing.expectError(error.NotSupported, engine.sendExternal(conn, chunk[0..], "0123456789abcdef"));
+    try testing.expectEqual(seq_before, ctrl.snd_nxt);
+    try testing.expectEqual(@as(usize, 0), engine.tx.tx_ring.depth());
+}

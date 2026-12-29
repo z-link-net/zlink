@@ -196,6 +196,11 @@ pub fn initWithFullInto(
     out.arp_cache = arp_cache;
     out.deadline = null;
     out.last_now_ns = 0;
+    out.session_diag_enabled = false;
+    if (std.c.getenv("ZLSTACK_TCP_SESSION_TRACE")) |v| {
+        const span = std.mem.span(v);
+        out.session_diag_enabled = span.len > 0 and !std.mem.eql(u8, span, "0");
+    }
     out.arp_probe_next_ns = 0;
     out.syn_cookie_key = syn_cookie_key;
     out.gc_udp_index = 0;

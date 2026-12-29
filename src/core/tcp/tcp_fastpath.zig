@@ -13,6 +13,7 @@ const tcp_control = @import("tcp_control.zig");
 const syn_cookie_handler = @import("tcp_syn_cookie_handler.zig");
 const tcp_events = @import("tcp_events.zig");
 const swallowed = @import("../../utils/swallowed.zig");
+const diagLogTcpClose = @import("../engine_session_shared.zig").diagLogTcpClose;
 
 const EventL3Proto = event_mod.EventL3Proto;
 const EventType = event_mod.EventType;
@@ -252,6 +253,14 @@ pub inline fn isTimestampDataHotPath(session: *const session_table_mod.Session, 
         tcp_mod.seqLe(tcp_ctrl.snd_una, tcp.ack_num) and tcp_mod.seqLe(tcp.ack_num, tcp_ctrl.snd_nxt);
 }
 
+inline fn diagNoteEventAttempt(self: anytype, session: anytype) void {
+    if (@hasField(@TypeOf(self.*), "session_diag_enabled") and self.session_diag_enabled) {
+        const ctrl = self.sessions.getTcpCtrl(session);
+        ctrl.dbg_last_event_ns = self.last_now_ns;
+        ctrl.dbg_events +%= 1;
+    }
+}
+
 /// 处理已匹配会话的 TCP 数据包
 /// 这是 TCP 接收路径的核心处理函数，在会话已找到后执行：
 /// - 快速路径检查（ACK-only hot path / Data-only hot path）
@@ -286,8 +295,17 @@ pub fn processMatchedSession(
         });
     }
 
-    self.sessions.getTcpCtrl(session).dst_mac = peer_mac;
+    const initial_ctrl = self.sessions.getTcpCtrl(session);
+    initial_ctrl.dst_mac = peer_mac;
     session.last_rx_ns = self.last_now_ns;
+    if (@hasField(@TypeOf(self.*), "session_diag_enabled") and self.session_diag_enabled and has_payload) {
+        initial_ctrl.dbg_last_rx_payload_ns = self.last_now_ns;
+        initial_ctrl.dbg_last_rx_seq = tcp.seq_num;
+        initial_ctrl.dbg_last_rx_flags = tcp.flags;
+        initial_ctrl.dbg_last_rx_len = tcp.payload_len;
+        initial_ctrl.dbg_rx_payloads +%= 1;
+        if (tcp_mod.seqLt(tcp.seq_num, initial_ctrl.rcv_nxt)) initial_ctrl.dbg_dup_rx +%= 1;
+    }
     maybeBindTupleFromPacket(&self.sessions, session, family, src_ip, dst_ip, tcp.hdr.src_port);
 
     // RFC 3168 §6.1.3: 解析 IP 层 ECN 标记并在 TCP 会话中更新 ECE/CWR 状态
@@ -348,6 +366,7 @@ pub fn processMatchedSession(
             rst_ctrl.rtx_timer_id = 0;
         }
         tcp_control.cancelDelayedAckTimer(self, session);
+        diagLogTcpClose(self, session, "rst_rx");
         session_api.releaseSessionTcpBuffers(self, session);
         session_api.clearPartialRxSlot(self, conn.slot);
         self.rx.tcp_rx_flow_cache.invalidate(conn);
@@ -508,6 +527,7 @@ pub fn processMatchedSession(
         } else {
             outcome.event_type = .recv_ready;
         }
+        if (outcome.event_type == .recv_ready) diagNoteEventAttempt(self, session);
         return outcome;
     }
 
@@ -597,6 +617,7 @@ pub fn processMatchedSession(
         probeAdd(self.platform, debug_mode, &self.perf_probe.ring_ops_ns, ring_t0);
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
         if (queueReadableBytes(self, conn) > 0) outcome.event_type = .recv_ready;
+        if (outcome.event_type == .recv_ready) diagNoteEventAttempt(self, session);
         return outcome;
     }
 
@@ -699,6 +720,7 @@ pub fn processMatchedSession(
             // Engine 池条目（refcnt=0）。
             deliver_mod.clearConnQueue(self.getPool(), self.rx.conn_rx_queues, conn);
             tcp_control.cancelDelayedAckTimer(self, session);
+            diagLogTcpClose(self, session, "last_ack_ack");
             self.sessions.close(session.socket_id);
             self.pool.free(buf);
             probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_state_path_ns, state_t0);
@@ -783,6 +805,7 @@ pub fn processMatchedSession(
             outcome.event_type = .recv_ready;
             outcome.delivered = readable;
         }
+        if (outcome.event_type == .recv_ready) diagNoteEventAttempt(self, session);
     }
 
     const fin_transition = advanceTcpStateOnFin(session, tcp);

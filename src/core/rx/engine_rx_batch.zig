@@ -333,6 +333,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                                 if (tcp_impl.probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                             } else {
                                 self.stats.tcp_flow_cache_misses += 1;
+                                self.stats.tcp_flow_cache_cross_shard_drops += 1;
                                 const table_probe_t0 = self.probeNow(debug_mode);
                                 tcp_ptrs[idx] = blk3: {
                                     const local = self.sessions.findTcpConnForPacketFamily(m.dst_ip, m.meta.dst_port, m.src_ip, m.meta.src_port, .ipv4, m.meta.flow_hash);
@@ -361,6 +362,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                                                 if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk3 filterActiveTcpSession(s);
                                             }
                                             self.stats.tcp_flow_cache_misses += 1;
+                                            if (ss_result.shard_idx != self.shard_idx) self.stats.tcp_flow_cache_cross_shard_drops += 1;
                                         }
                                     }
                                     break :blk3 null;
@@ -402,6 +404,7 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                                             if (self.sessions.getByConnHandle(ss_result.conn)) |s| break :blk4 filterActiveTcpSession(s);
                                         }
                                         self.stats.tcp_flow_cache_misses += 1;
+                                        if (ss_result.shard_idx != self.shard_idx) self.stats.tcp_flow_cache_cross_shard_drops += 1;
                                     }
                                 }
                                 break :blk4 null;
@@ -413,6 +416,48 @@ pub fn processFrameBatch(self: anytype, frames: []const *buffer_mod.PacketBuf, p
                             self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
                             if (tcp_impl.probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2d. 未命中诊断：有效 TCP 非 SYN 数据包找不到会话计数
+    {
+        var um = valid_mask;
+        while (um != 0) {
+            const idx2 = @ctz(um);
+            um &= um - 1;
+            if (is_udp[idx2]) continue;
+            if (tcp_ptrs[idx2] == null) {
+                if ((metas[idx2].meta.flags & 0x02) == 0) {
+                    self.stats.tcp_rx_unknown_data_drops += 1;
+                    if (std.c.getenv("ZLSTACK_RX_DROP_TRACE") != null) {
+                        const m2 = &metas[idx2];
+                        var lin_hits: u32 = 0;
+                        var lin_slot: u32 = 0;
+                        var lin_state: u8 = 0;
+                        var lin_tcp_state: u8 = 0;
+                        for (self.sessions.tcp.hot, 0..) |*sess, si| {
+                            if (!sess.in_use) continue;
+                            if (sess.key.local_ip == m2.dst_ip and sess.key.local_port == m2.meta.dst_port and
+                                sess.key.remote_ip == m2.src_ip and sess.key.remote_port == m2.meta.src_port)
+                            {
+                                lin_hits += 1;
+                                lin_slot = @intCast(si);
+                                lin_state = @intFromEnum(sess.state);
+                                lin_tcp_state = @intFromEnum(sess.tcp_state);
+                                break;
+                            }
+                        }
+                        std.log.warn("TCP_RX_UNKNOWN_DROP|shard={d}|src={d}.{d}.{d}.{d}:{d}|dst={d}.{d}.{d}.{d}:{d}|flags=0x{x}|seq={d}|ack={d}|flow_hash={d}|lin_hits={d}|lin_slot={d}|lin_state={d}|lin_tcp={d}", .{
+                            self.shard_idx,
+                            @as(u8, @truncate(m2.src_ip >> 24)), @as(u8, @truncate(m2.src_ip >> 16)), @as(u8, @truncate(m2.src_ip >> 8)), @as(u8, @truncate(m2.src_ip)),
+                            m2.meta.src_port,
+                            @as(u8, @truncate(m2.dst_ip >> 24)), @as(u8, @truncate(m2.dst_ip >> 16)), @as(u8, @truncate(m2.dst_ip >> 8)), @as(u8, @truncate(m2.dst_ip)),
+                            m2.meta.dst_port, m2.meta.flags, m2.meta.seq_num, m2.meta.ack_num, m2.meta.flow_hash,
+                            lin_hits, lin_slot, lin_state, lin_tcp_state,
+                        });
                     }
                 }
             }

@@ -445,6 +445,13 @@ pub fn buildAckTemplate(
 
 /// 利用预构建模板发送 ACK，仅更新 ack_num 字段
 /// 比 enqueueTcpControlPacket 节省完整头部构建开销（约 6 次内存写 + 字节序转换）
+inline fn diagNoteAck(self: anytype, tcp_ctrl: anytype) void {
+    if (@hasField(@TypeOf(self.*), "session_diag_enabled") and self.session_diag_enabled) {
+        tcp_ctrl.dbg_last_ack_ns = self.last_now_ns;
+        tcp_ctrl.dbg_acks +%= 1;
+    }
+}
+
 pub fn enqueueTemplatedAck(
     self: anytype,
     session: *session_table_mod.Session,
@@ -453,6 +460,7 @@ pub fn enqueueTemplatedAck(
     ack_num: u32,
 ) void {
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    diagNoteAck(self, tcp_ctrl);
 
     // 模板有效才走快速路径
     if (tcp_ctrl.ack_template_valid and l3_proto == .ipv4) {
@@ -607,6 +615,7 @@ pub fn enqueueSackAck(
 
     var opt_buf: [40]u8 = undefined;
     const opt_len = tcp_mod.buildSackOptionAligned(blocks[0..num_blocks], &opt_buf);
+    diagNoteAck(self, tcp_ctrl);
 
     if (self.tx.tx_ring.isFull()) {
         self.stats.tx_dropped_queue_full += 1;

@@ -65,6 +65,10 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
                 tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
                 tcp_ctrl.snd_nxt +%= meta.payload_len;
                 tcp_ctrl.unacked_pkts = 0;
+                if (@hasField(@TypeOf(self.*), "session_diag_enabled") and self.session_diag_enabled) {
+                    tcp_ctrl.dbg_last_send_payload_ns = self.last_now_ns;
+                    tcp_ctrl.dbg_sends +%= 1;
+                }
                 // 热镜像同步：tcp_fastpath 的 ACK 判定与热路径准入都读 session.* 镜像。
                 // 此前这里只更新了冷字段 tcp_ctrl.snd_nxt / tcp_ctrl.unacked_pkts：
                 //  - session.snd_nxt 滞后 -> 下一个数据段的 ack_num（确认了刚发出的响应）

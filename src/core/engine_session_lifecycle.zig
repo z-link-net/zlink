@@ -31,6 +31,7 @@ const TxFrameMeta = event_mod.TxFrameMeta;
 const clearPartialRxSlot = @import("engine_session_shared.zig").clearPartialRxSlot;
 const releaseSessionTcpBuffers = @import("engine_session_shared.zig").releaseSessionTcpBuffers;
 const closeTimedOutTcpSession = @import("engine_session_shared.zig").closeTimedOutTcpSession;
+const diagLogTcpClose = @import("engine_session_shared.zig").diagLogTcpClose;
 const drainRing = @import("engine_session_shared.zig").drainRing;
 const sessionL3Proto = @import("engine_session_shared.zig").sessionL3Proto;
 const sessionL4Proto = @import("engine_session_shared.zig").sessionL4Proto;
@@ -461,6 +462,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             tcp_mod.TCP_FLAG_RST,
         );
 
+        diagLogTcpClose(self, session, "abort");
         clearPartialRxSlot(self, conn.slot);
         releaseSessionTcpBuffers(self, session);
         self.rx.tcp_rx_flow_cache.invalidate(conn);

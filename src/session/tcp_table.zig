@@ -273,6 +273,20 @@ pub const TcpSession = struct {
     /// 位于 SessionTable.ipv4_wildcard_slots 中的位置下标（common.INVALID_IDX 表示未入通配表，用于 O(1) 清收）
     wildcard_slot_pos: u32 = common.INVALID_IDX,
 
+    // 临时诊断字段（ZLSTACK_TCP_SESSION_TRACE=1 时更新；冷数据，默认清零）
+    dbg_last_rx_payload_ns: u64 = 0,
+    dbg_last_rx_seq: u32 = 0,
+    dbg_last_rx_flags: u8 = 0,
+    dbg_last_rx_len: u16 = 0,
+    dbg_last_send_payload_ns: u64 = 0,
+    dbg_last_ack_ns: u64 = 0,
+    dbg_last_event_ns: u64 = 0,
+    dbg_rx_payloads: u32 = 0,
+    dbg_dup_rx: u32 = 0,
+    dbg_acks: u32 = 0,
+    dbg_sends: u32 = 0,
+    dbg_events: u32 = 0,
+
     pub fn deinit(self: *TcpSession) void {
         if (self.backlog) |slice| {
             std.heap.page_allocator.free(slice);

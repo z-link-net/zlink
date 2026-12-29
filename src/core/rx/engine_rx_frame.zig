@@ -281,6 +281,8 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                                         self.probeAdd(debug_mode, &self.perf_probe.session_lookup_cache_hash_probe_ns, cache_lookup_t0);
                                         if (tcp_impl.probeEnabled() and debug_mode) self.perf_probe.session_lookup_cache_hash_probe_calls += 1;
                                         break :blk filterActiveTcpSession(self.sessions.getByConnHandle(res.conn));
+                                    } else {
+                                        self.stats.tcp_flow_cache_cross_shard_drops += 1;
                                     }
                                 }
                             }
@@ -313,6 +315,7 @@ pub fn processFrame(self: anytype, l2_buf: *buffer_mod.PacketBuf) types.Error!vo
                                             if (self.sessions.getByConnHandle(res.conn)) |s| break :blk2 filterActiveTcpSession(s);
                                         }
                                         self.stats.tcp_flow_cache_misses += 1;
+                                        if (res.shard_idx != self.shard_idx) self.stats.tcp_flow_cache_cross_shard_drops += 1;
                                     }
                                 }
                                 break :blk2 null;

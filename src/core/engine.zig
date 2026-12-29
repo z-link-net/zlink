@@ -196,6 +196,8 @@ pub const Engine = struct {
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
+    /// 诊断开关：按连接记录 RX/TX/ACK 细节并在异常关闭时输出（env 门控，默认关）。
+    session_diag_enabled: bool = false,
     /// 仅限属主线程的全局 ARP 探测节流，单位为单调纳秒。
     arp_probe_next_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,

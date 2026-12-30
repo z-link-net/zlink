@@ -298,43 +298,8 @@ pub fn buildTcpControlPacket(
     flags: u8,
     packet_headroom: u16,
 ) ?*buffer_mod.PacketBuf {
-    var ctrl = pool.alloc(pool.owner_core, 0) catch return null;
-    ctrl.data_off = packet_headroom;
-    ctrl.data_len = 0;
-
-    tcp_mod.write(ctrl, .{
-        .src_port = src_port,
-        .dst_port = dst_port,
-        .seq_num = seq_num,
-        .ack_num = ack_num,
-        .data_offset_flags = tcp_mod.buildOffsetFlags(5, flags),
-        .window = cfg.tcp.default_ctrl_window,
-        .checksum = 0,
-        .urgent_ptr = 0,
-    }) catch {
-        pool.free(ctrl);
-        return null;
-    };
-
-    switch (l3_proto) {
-        .ipv4 => {
-            ipv4_mod.write(ctrl, ipv4_mod.buildHeader(src_ip, dst_ip, @intFromEnum(types.Proto.tcp), tcp_mod.TCP_HDR_MIN_SIZE)) catch {
-                pool.free(ctrl);
-                return null;
-            };
-        },
-        .ipv6, .arp => {
-            pool.free(ctrl);
-            return null;
-        },
-    }
-
-    ethernet.buildFrame(ctrl, peer_mac, cfg.iface.mac, ethernet.ETHER_TYPE_IPV4) catch {
-        pool.free(ctrl);
-        return null;
-    };
-
-    return ctrl;
+    return buildTcpControlPacketWithOptions(pool, cfg, l3_proto, src_port, dst_port, src_ip, dst_ip,
+        peer_mac, seq_num, ack_num, flags, packet_headroom, &.{});
 }
 
 /// 构造带 TCP 选项的控制包
@@ -403,6 +368,23 @@ pub fn buildTcpControlPacketWithOptions(
     }
 
     return ctrl;
+}
+
+test "tcp_control: IPv4 FIN carries a valid software checksum" {
+    var pool = try pool_mod.Pool.init(std.testing.allocator, 0);
+    defer pool.deinit();
+    const cfg = @import("../config.zig").Config{
+        .iface = .{ .mac = .{ 2, 0, 0, 0, 0, 9 }, .ip = 0xc0000209, .netmask = 0xffffff00, .gw = null, .mtu = 1500 },
+        .offload = .{ .tx_tcp_checksum = false },
+    };
+    const peer_ip: u32 = 0xc000020a;
+    const packet = buildTcpControlPacket(&pool, cfg, .ipv4, 8080, 12345, cfg.iface.ip, peer_ip,
+        .{ 2, 0, 0, 0, 0, 10 }, 1, 2, tcp_mod.TCP_FLAG_FIN | tcp_mod.TCP_FLAG_ACK, cfg.memory.packet_headroom) orelse
+        return error.TestUnexpectedResult;
+    defer pool.free(packet);
+    const offset = packet.data_off + 14 + 20;
+    const tcp = packet.buf_addr[offset..][0..tcp_mod.TCP_HDR_MIN_SIZE];
+    try std.testing.expectEqual(@as(u16, 0xffff), tcp_mod.checksumIpv4(cfg.iface.ip, peer_ip, tcp_mod.TCP_HDR_MIN_SIZE, tcp));
 }
 
 /// 预构建 ACK 模板并存入 TcpSession.cold

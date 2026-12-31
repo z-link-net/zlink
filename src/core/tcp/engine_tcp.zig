@@ -37,6 +37,7 @@ const traits = @import("../traits.zig");
 const tcp_types_mod = @import("tcp_types.zig");
 const syn_cookie_handler = @import("tcp_syn_cookie_handler.zig");
 const swallowed = @import("../../utils/swallowed.zig");
+const dos_protection = @import("../dos_protection.zig");
 
 pub const EventL3Proto = event_mod.EventL3Proto;
 const tcp_control = @import("tcp_control.zig");
@@ -57,6 +58,7 @@ pub const handleSynReceivedAck = tcp_control.handleSynReceivedAck;
 pub const handleSynSentSynAck = tcp_control.handleSynSentSynAck;
 pub const handleFinWaitAck = tcp_control.handleFinWaitAck;
 pub const enqueueTcpControlPacket = tcp_control.enqueueTcpControlPacket;
+pub const cancelDelayedAckTimer = tcp_control.cancelDelayedAckTimer;
 pub const perfNowNs = tcp_control.perfNowNs;
 pub const probeEnabled = tcp_control.probeEnabled;
 pub const probeNow = tcp_control.probeNow;
@@ -144,6 +146,12 @@ pub const TcpParsedMeta = struct {
     wscale: ?u8 = null,
 };
 
+/// last-flow probe 仅允许非零 flow_hash 命中：generic parser 未计算哈希时
+/// flow_hash=0 只是哨兵，不能与未初始化的 last_flow_hash 或其他零哈希帧碰撞。
+inline fn flowProbeMatches(flow_hash: u32, last_flow_hash: u32) bool {
+    return flow_hash != 0 and flow_hash == last_flow_hash;
+}
+
 /// 处理 TCP 接收路径的主入口
 /// 整合快速路径（flow cache、快速路径掩码检查）和慢速路径（协议解析分类、状态机推进）。
 /// 处理逻辑包括：
@@ -204,14 +212,16 @@ pub fn handleTcpRx(
     if (meta) |m| {
         // 来自 Engine 的快路径候选
         if (fast_session == null) {
-            if (m.flow_hash == self.perf_probe.last_flow_hash) {
+            if (flowProbeMatches(m.flow_hash, self.perf_probe.last_flow_hash)) {
                 fast_session = self.sessions.getByConnHandle(self.perf_probe.last_conn_handle);
             } else if (family == .ipv4) {
                 if (self.sessions.findTcpConnForPacketFamily(dst_ip, m.dst_port, src_ip, m.src_port, family, m.flow_hash)) |s| {
                     if (s.tcp_state == .established) {
                         fast_session = s;
-                        self.perf_probe.last_flow_hash = m.flow_hash;
-                        self.perf_probe.last_conn_handle = s.connHandle();
+                        if (m.flow_hash != 0) {
+                            self.perf_probe.last_flow_hash = m.flow_hash;
+                            self.perf_probe.last_conn_handle = s.connHandle();
+                        }
                     }
                 } else if (self.sessions.findTcpWildcardConnByLocalPortFamily(m.dst_port, family)) |s| {
                     fast_session = s;
@@ -402,6 +412,11 @@ pub fn handleTcpRx(
             self.perf_probe.tcp_syn_rx_tx_meta_build_calls += 1;
         }
         if (result.event_type == .accept_ready) {
+            if (!self.cfg.dos.enable_syn_cookie) {
+                self.stats.tcp_dropped_dos_syn_cookie_disabled += 1;
+                self.pool.free(buf);
+                return;
+            }
             // TCP_TW_REUSE：若某个四元组被正在终止或处于 TIME_WAIT 的会话占用时
             // 收到新 SYN，立即清理旧会话，
             // 使新连接能干净建立而不发生端口冲突。
@@ -595,6 +610,11 @@ pub fn handleTcpRx(
         probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_listener_lookup_ns, listener_lookup_t0);
         if (probeEnabled() and debug_mode) self.perf_probe.tcp_syn_listener_lookup_calls += 1;
         if (listener_session) |listener_session_found| {
+            if (!self.cfg.dos.enable_syn_cookie) {
+                self.stats.tcp_dropped_dos_syn_cookie_disabled += 1;
+                self.pool.free(buf);
+                return;
+            }
             const listener_syn_cookie_branch_t0 = probeNow(self.platform, debug_mode);
             defer {
                 probeAdd(self.platform, debug_mode, &self.perf_probe.tcp_syn_listener_syn_cookie_branch_total_ns, listener_syn_cookie_branch_t0);
@@ -661,20 +681,32 @@ pub fn handleTcpRx(
                             }
                         }
                     }
+                    const dos_key = if (family == .ipv6)
+                        dos_protection.IpKey{ .ipv6 = src_ip6 orelse [_]u8{0} ** 16 }
+                    else
+                        dos_protection.IpKey{ .ipv4 = src_ip };
+                    if (!self.dos_protector.allowConnectionFromIp(dos_key)) {
+                        self.stats.tcp_dropped_dos_conn_per_ip += 1;
+                        self.pool.free(buf);
+                        return;
+                    }
                     const conn = if (family == .ipv6)
                         self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            self.dos_protector.releaseConnectionFromIp(dos_key);
                             if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
                             self.pool.free(buf);
                             return;
                         }
                     else
                         self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            self.dos_protector.releaseConnectionFromIp(dos_key);
                             if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_data_conn_failed err={s}", .{@errorName(err)});
                             self.pool.free(buf);
                             return;
                         };
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
                         const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, src_ip6, dst_ip6, peer_mac, tcp, cookie_options.?.peer_wscale);
+                        tcp_ctrl.dos_per_ip_counted = true;
                         const outcome = processMatchedSession(
                             self,
                             accepted_session,
@@ -733,6 +765,7 @@ pub fn handleTcpRx(
                             }
                         }
                     } else {
+                        self.dos_protector.releaseConnectionFromIp(dos_key);
                         self.pool.free(buf);
                     }
                     return;
@@ -761,14 +794,25 @@ pub fn handleTcpRx(
                             }
                         }
                     }
+                    const dos_key = if (family == .ipv6)
+                        dos_protection.IpKey{ .ipv6 = src_ip6 orelse [_]u8{0} ** 16 }
+                    else
+                        dos_protection.IpKey{ .ipv4 = src_ip };
+                    if (!self.dos_protector.allowConnectionFromIp(dos_key)) {
+                        self.stats.tcp_dropped_dos_conn_per_ip += 1;
+                        self.pool.free(buf);
+                        return;
+                    }
                     const conn = if (family == .ipv6)
                         self.sessions.createAcceptedTcpHandleV6(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            self.dos_protector.releaseConnectionFromIp(dos_key);
                             if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
                             self.pool.free(buf);
                             return;
                         }
                     else
                         self.sessions.createAcceptedTcpHandle(tcp.hdr.dst_port, self.current_rx_queue_id) catch |err| {
+                            self.dos_protector.releaseConnectionFromIp(dos_key);
                             if (builtin.mode == .Debug) std.log.debug("SYN_COOKIE_DIAG create_ack_conn_failed err={s}", .{@errorName(err)});
                             self.pool.free(buf);
                             return;
@@ -776,7 +820,10 @@ pub fn handleTcpRx(
                     var conn_ecn = false;
                     if (self.sessions.getByConnHandle(conn)) |accepted_session| {
                         const tcp_ctrl = initSynCookieSession(self, accepted_session, l3_proto, src_ip, dst_ip, src_ip6, dst_ip6, peer_mac, tcp, cookie_options.?.peer_wscale);
+                        tcp_ctrl.dos_per_ip_counted = true;
                         conn_ecn = tcp_ctrl.ecn_enabled;
+                    } else {
+                        self.dos_protector.releaseConnectionFromIp(dos_key);
                     }
                     // P0-FIX 2026-08-05: 同 SYN Cookie + data 路径，仅 push .accept_ready
                     if (!session_api.queuePendingAcceptAndNotify(self, listener_session_found.listenerHandle(), .{
@@ -930,4 +977,12 @@ test "engine_tcp: RFC5961 challenge ACK token bucket rate-limits within a one-se
     while (k < 1000) : (k += 1) {
         try testing.expect(challengeAllowed(&ctrl2, 0, 0));
     }
+}
+
+test "engine_tcp: zero flow_hash never matches last-flow probe cache" {
+    const testing = std.testing;
+    try testing.expect(!flowProbeMatches(0, 0));
+    try testing.expect(!flowProbeMatches(0, 0x9E3779B1));
+    try testing.expect(flowProbeMatches(0x9E3779B1, 0x9E3779B1));
+    try testing.expect(!flowProbeMatches(0x9E3779B1, 0x85EBCA6B));
 }

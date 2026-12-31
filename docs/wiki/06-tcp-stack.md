@@ -221,7 +221,7 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 同一结构体的速率阈值：`max_connections_per_sec=100_000`、`max_syn_per_sec=200_000`、
 `max_udp_per_sec=100_000`、`max_icmp_per_sec=10_000`、`window_ms=1000`；
 另有 `max_half_open_connections=1024`、`max_connections_per_ip=100`，
-`enable_syn_cookie=true`（死字段，详见 [14](14-dos-flowcontrol.md) §2.5）。
+`enable_syn_cookie=true`（已接线：关闭时监听器拒绝新 SYN，详见 [14](14-dos-flowcontrol.md) §2.5）；阈值经 `Config.dos` 与 zlstack `[zlink] dos_*` 可配。
 
 > 结论：想调超时/限速，**先确认字段是否被读取**；当前唯一真正生效的 DoS 阈值是
 > `tcp_syn_timeout_ms` 与四个速率上限，且它们只能改源码。

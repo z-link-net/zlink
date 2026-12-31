@@ -154,6 +154,8 @@ pub const TcpSession = struct {
     fast_retx_sent: bool = false,
     /// 连接是否已被应用层 accept 获取（主动打开或 accept 后置为 true）
     is_accepted: bool = false,
+    /// 是否已计入 DosProtector 的每 IP 连接计数（关闭时精确释放）
+    dos_per_ip_counted: bool = false,
     /// 是否启用 SACK
     sack_permitted: bool = false,
     /// RFC 3168 ECN 支持协商状态（三次握手均通告 ECN）
@@ -196,6 +198,9 @@ pub const TcpSession = struct {
     tlp_timer_id: u32 = 0,
     /// 当前尾丢探测周期内已发送的 TLP 探测次数（收到推进 ACK 时清零）。
     tlp_probes_sent: u8 = 0,
+    /// 延时 ACK 上限定时器 ID（0 = 未挂）。RFC 1122 §4.2.3.2 要求延迟 ACK
+    /// 不得超过 500ms：单段到达但响应尚未发出（无法搭载 ACK）时，到期必须补发。
+    delayed_ack_timer_id: u32 = 0,
     /// 乱序链表头
     ooo_list: ?*buffer_mod.PacketBuf = null,
     /// 乱序数据总字节数
@@ -268,6 +273,20 @@ pub const TcpSession = struct {
     /// 位于 SessionTable.ipv4_wildcard_slots 中的位置下标（common.INVALID_IDX 表示未入通配表，用于 O(1) 清收）
     wildcard_slot_pos: u32 = common.INVALID_IDX,
 
+    // 临时诊断字段（ZLSTACK_TCP_SESSION_TRACE=1 时更新；冷数据，默认清零）
+    dbg_last_rx_payload_ns: u64 = 0,
+    dbg_last_rx_seq: u32 = 0,
+    dbg_last_rx_flags: u8 = 0,
+    dbg_last_rx_len: u16 = 0,
+    dbg_last_send_payload_ns: u64 = 0,
+    dbg_last_ack_ns: u64 = 0,
+    dbg_last_event_ns: u64 = 0,
+    dbg_rx_payloads: u32 = 0,
+    dbg_dup_rx: u32 = 0,
+    dbg_acks: u32 = 0,
+    dbg_sends: u32 = 0,
+    dbg_events: u32 = 0,
+
     pub fn deinit(self: *TcpSession) void {
         if (self.backlog) |slice| {
             std.heap.page_allocator.free(slice);
@@ -331,11 +350,13 @@ pub const TcpSession = struct {
     /// 仅清零复用旧槽位时必须重置的指针与标志字段，避免全量 memset。
     pub fn reset(self: *TcpSession) void {
         self.cc_algo = .noop;
+        self.dos_per_ip_counted = false;
         self.rtx_list = null;
         self.rtx_tail = null;
         self.rtx_timer_id = 0;
         self.tlp_timer_id = 0;
         self.tlp_probes_sent = 0;
+        self.delayed_ack_timer_id = 0;
         self.scoreboard.reset();
         self.ooo_list = null;
         self.ooo_bytes = 0;

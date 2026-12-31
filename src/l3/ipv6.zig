@@ -277,13 +277,15 @@ pub const Ipv6ExtView = struct {
 pub fn parseWithExtensions(buf: *mem.Buffer) core.Error!Ipv6ExtView {
     const view = try parse(buf);
     const data = mem.slice(buf);
+    if (view.payload_len > data.len - IPV6_HDR_SIZE) return core.Error.Invalid;
+    const packet_data = data[0 .. IPV6_HDR_SIZE + view.payload_len];
 
     // 复用 parseExtHeaders 的唯一一份扩展头遍历逻辑，避免两处实现各自漂移。
-    const ext = try parseExtHeaders(data, IPV6_HDR_SIZE, view.hdr.next_header);
+    const ext = try parseExtHeaders(packet_data, IPV6_HDR_SIZE, view.hdr.next_header);
     const ext_len = ext.payload_offset - IPV6_HDR_SIZE;
     if (view.payload_len < ext_len) return core.Error.Invalid;
 
-    const frag: ?Ipv6FragHdr = if (ext.frag_pos) |pos| try parseFragHdr(data, pos) else null;
+    const frag: ?Ipv6FragHdr = if (ext.frag_pos) |pos| try parseFragHdr(packet_data, pos) else null;
 
     return Ipv6ExtView{
         .view = view,
@@ -776,4 +778,12 @@ test "ipv6: ipv6 parseWithExtensions exposes fragment header and excludes it fro
     try testing.expectEqual(@as(u16, 2), frag.frag_offset);
     try testing.expect(frag.more);
     try testing.expectEqual(@as(u32, 0xAABBCCDD), frag.id);
+}
+
+test "ipv6: ipv6 parseWithExtensions rejects payload_len larger than frame" {
+    const testing = std.testing;
+
+    var raw: [40 + 8]u8 = undefined;
+    var buf = testIpv6Buffer(&raw, 64, IPV6_NEXT_UDP);
+    try testing.expectError(core.Error.Invalid, parseWithExtensions(&buf));
 }

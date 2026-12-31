@@ -211,6 +211,13 @@ fn buildIpv6FragFrame(out: []u8, offset_units: u13, more: bool, id: u32, payload
     return out[0..total];
 }
 
+
+fn setIpv6UdpChecksum(payload: []u8, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr, length: u16) void {
+    var cs = ~udp_mod.checksumIpv6(src_ip, dst_ip, length, payload[0..length]);
+    if (cs == 0) cs = 0xFFFF;
+    std.mem.writeInt(u16, payload[6..8], cs, .big);
+}
+
 /// 构造一个 IPv4 分片帧：ETH(14) + IPv4(20) + payload（全部为 UDP 字节）
 fn buildIpv4FragFrame(out: []u8, offset_units: u13, more: bool, id: u16, payload: []const u8) []u8 {
     const total = 14 + 20 + payload.len;
@@ -237,13 +244,18 @@ test "engine: engine reassembles ipv6 fragments in order" {
     defer engine.deinit();
 
     // UDP 头(8B) + 16B 数据，按 8 字节边界切成两片
-    var first_buf: [128]u8 = undefined;
-    const first = buildIpv6FragFrame(&first_buf, 0, true, 0xAABBCCDD, &[_]u8{
-        0x13, 0x88, 0x14, 0xe9, 0x00, 0x18, 0x00, 0x00, // UDP：len=24、checksum=0
+    const frag_src: types.Ipv6Addr = [_]u8{ 0x20, 0x01 } ++ [_]u8{0} ** 14;
+    const frag_dst: types.Ipv6Addr = [_]u8{ 0x20, 0x02 } ++ [_]u8{0} ** 14;
+    var udp_payload = [_]u8{
+        0x13, 0x88, 0x14, 0xe9, 0x00, 0x18, 0x00, 0x00,
         'a',  'b',  'c',  'd',  'e',  'f',  'g',  'h',
-    });
+        'i',  'j',  'k',  'l',  'm',  'n',  'o',  'p',
+    };
+    setIpv6UdpChecksum(&udp_payload, frag_src, frag_dst, 24);
+    var first_buf: [128]u8 = undefined;
+    const first = buildIpv6FragFrame(&first_buf, 0, true, 0xAABBCCDD, udp_payload[0..16]);
     var second_buf: [128]u8 = undefined;
-    const second = buildIpv6FragFrame(&second_buf, 2, false, 0xAABBCCDD, "ijklmnop");
+    const second = buildIpv6FragFrame(&second_buf, 2, false, 0xAABBCCDD, udp_payload[16..24]);
 
     try ingestOneForTest(&engine, first);
     try ingestOneForTest(&engine, second);
@@ -267,13 +279,18 @@ test "engine: engine reassembles out-of-order ipv6 fragments" {
     var engine = try Engine.init(testing.allocator, config_mod.defaultConfig());
     defer engine.deinit();
 
-    var first_buf: [128]u8 = undefined;
-    const first = buildIpv6FragFrame(&first_buf, 0, true, 0x0f0f, &[_]u8{
-        0x13, 0x88, 0x14, 0xe9, 0x00, 0x18, 0x00, 0x00, // UDP：len=24、checksum=0
+    const frag_src: types.Ipv6Addr = [_]u8{ 0x20, 0x01 } ++ [_]u8{0} ** 14;
+    const frag_dst: types.Ipv6Addr = [_]u8{ 0x20, 0x02 } ++ [_]u8{0} ** 14;
+    var udp_payload = [_]u8{
+        0x13, 0x88, 0x14, 0xe9, 0x00, 0x18, 0x00, 0x00,
         'a',  'b',  'c',  'd',  'e',  'f',  'g',  'h',
-    });
+        'i',  'j',  'k',  'l',  'm',  'n',  'o',  'p',
+    };
+    setIpv6UdpChecksum(&udp_payload, frag_src, frag_dst, 24);
+    var first_buf: [128]u8 = undefined;
+    const first = buildIpv6FragFrame(&first_buf, 0, true, 0x0f0f, udp_payload[0..16]);
     var second_buf: [128]u8 = undefined;
-    const second = buildIpv6FragFrame(&second_buf, 2, false, 0x0f0f, "ijklmnop");
+    const second = buildIpv6FragFrame(&second_buf, 2, false, 0x0f0f, udp_payload[16..24]);
 
     // 后片先到
     try ingestOneForTest(&engine, second);
@@ -701,6 +718,9 @@ test "engine: engine delivers ipv6 udp carrying hop-by-hop header" {
     std.mem.writeInt(u16, frame[64..66], 5353, .big);
     std.mem.writeInt(u16, frame[66..68], 12, .big);
     @memcpy(frame[70..74], "pong");
+    var udp_csum = ~udp_mod.checksumIpv6(remote_ip, local_ip, 12, frame[62..74]);
+    if (udp_csum == 0) udp_csum = 0xFFFF;
+    std.mem.writeInt(u16, frame[68..70], udp_csum, .big);
 
     try ingestOneForTest(&engine, frame[0..]);
 
@@ -781,6 +801,9 @@ test "engine: engine replies icmpv6 port unreachable for unlistened udp" {
     std.mem.writeInt(u16, frame[56..58], 5353, .big);
     std.mem.writeInt(u16, frame[58..60], 12, .big);
     @memcpy(frame[62..66], "abcd");
+    var udp_csum = ~udp_mod.checksumIpv6(remote_ip, local_ip, 12, frame[54..66]);
+    if (udp_csum == 0) udp_csum = 0xFFFF;
+    std.mem.writeInt(u16, frame[60..62], udp_csum, .big);
 
     try ingestOneForTest(&engine, frame[0..]);
     while (engine.pollEvent() != null) {}

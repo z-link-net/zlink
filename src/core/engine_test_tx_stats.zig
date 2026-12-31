@@ -473,3 +473,30 @@ test "engine: engine tcp RFC 3168 ECN CE reaction emits ECE ACK and clears on CW
 
 // ── P2 阶段B：栈内软聚合（rx_gro，默认关）正确性测试 ──
 // 构造一个与现有逐段用例同构的 IPv4/TCP 数据帧（无选项，flags=ACK，ack 恒定）。
+
+test "engine: engine send syncs hot session mirrors snd_nxt and unacked_pkts" {
+    const testing = std.testing;
+    const cfg = config_mod.defaultConfig();
+    var engine = try Engine.init(testing.allocator, cfg);
+    defer engine.deinit();
+    engine.getArpCache().insert(0xC0A80102, [_]u8{ 1, 2, 3, 4, 5, 6 }, 0);
+    const conn = try engine.connect(0xC0A80102, 443);
+    _ = engine.pollEvent();
+    var syn: [1518]u8 = undefined;
+    _ = try engine.writeNextTx(syn[0..]);
+    const session = engine.sessions.getByConnHandle(conn) orelse return error.TestUnexpectedResult;
+    const ctrl = engine.sessions.getTcpCtrl(session);
+
+    // 模拟"已有未确认数据段"的热镜像状态。
+    session.unacked_pkts = 1;
+    const seq_before = ctrl.snd_nxt;
+    try testing.expectEqual(@as(usize, 3), try engine.send(conn, "abc"));
+
+    // 回归护栏：finalizeQueuedTxWithSession 此前只更新冷字段 tcp_ctrl.*，
+    // 漏同步热镜像 session.snd_nxt / session.unacked_pkts。
+    // 后果：session.snd_nxt 滞后 -> 下一数据段的 ack_num 超出窗口 ->
+    // isDataOnlyEstablishedHotPath 拒绝 -> 整条连接掉进慢路径（并每请求强制纯 ACK）。
+    try testing.expectEqual(ctrl.snd_nxt, session.snd_nxt);
+    try testing.expectEqual(seq_before +% 3, session.snd_nxt);
+    try testing.expectEqual(@as(u32, 0), session.unacked_pkts);
+}

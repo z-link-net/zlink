@@ -21,6 +21,7 @@ const tcp_rtx = @import("../l4/tcp/tcp_rtx.zig");
 const helpers = @import("engine_helpers.zig");
 const traits_mod = @import("traits.zig");
 const swallowed = @import("../utils/swallowed.zig");
+const dos_protection = @import("dos_protection.zig");
 
 const ConnHandle = handles.ConnHandle;
 const ListenerHandle = handles.ListenerHandle;
@@ -229,6 +230,14 @@ pub fn clearPartialRxSlot(self: anytype, slot: usize) void {
 /// 关闭或超时连接时调用，清理 TCP 控制块中的重传队列和乱序队列。
 pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
     const tcp_ctrl = self.sessions.getTcpCtrl(session);
+    if (tcp_ctrl.dos_per_ip_counted) {
+        tcp_ctrl.dos_per_ip_counted = false;
+        const key = if (session.addr_family == .ipv6)
+            dos_protection.IpKey{ .ipv6 = tcp_ctrl.remote_ip6 }
+        else
+            dos_protection.IpKey{ .ipv4 = session.key.remote_ip };
+        self.dos_protector.releaseConnectionFromIp(key);
+    }
     releasePacketList(self, &tcp_ctrl.rtx_list);
     releasePacketList(self, &tcp_ctrl.ooo_list);
 
@@ -250,15 +259,63 @@ pub fn releaseSessionTcpBuffers(self: anytype, session: anytype) void {
     tcp_ctrl.ooo_bytes = 0;
 }
 
+/// 临时诊断：异常空闲/未应答连接关闭时输出连接级 RX/TX/ACK 轨迹。
+pub fn diagLogTcpClose(self: anytype, session: anytype, reason: []const u8) void {
+    if (!@hasField(@TypeOf(self.*), "session_diag_enabled") or !self.session_diag_enabled) return;
+    const ctrl = self.sessions.getTcpCtrl(session);
+    const now = self.last_now_ns;
+    const idle_ns = if (now > ctrl.dbg_last_rx_payload_ns and ctrl.dbg_last_rx_payload_ns != 0) now - ctrl.dbg_last_rx_payload_ns else 0;
+    const idle_ms = idle_ns / 1_000_000;
+    const rx_after_send = ctrl.dbg_last_rx_payload_ns > ctrl.dbg_last_send_payload_ns;
+    const unacked = session.unacked_pkts != 0 or ctrl.unacked_pkts != 0;
+    if (!(idle_ms >= 300 or rx_after_send or unacked or (ctrl.dbg_rx_payloads > 0 and ctrl.dbg_sends == 0))) return;
+    const last_rx_age_ms = if (ctrl.dbg_last_rx_payload_ns != 0 and now >= ctrl.dbg_last_rx_payload_ns) (now - ctrl.dbg_last_rx_payload_ns) / 1_000_000 else 0;
+    const last_send_age_ms = if (ctrl.dbg_last_send_payload_ns != 0 and now >= ctrl.dbg_last_send_payload_ns) (now - ctrl.dbg_last_send_payload_ns) / 1_000_000 else 0;
+    const last_ack_age_ms = if (ctrl.dbg_last_ack_ns != 0 and now >= ctrl.dbg_last_ack_ns) (now - ctrl.dbg_last_ack_ns) / 1_000_000 else 0;
+    const last_event_age_ms = if (ctrl.dbg_last_event_ns != 0 and now >= ctrl.dbg_last_event_ns) (now - ctrl.dbg_last_event_ns) / 1_000_000 else 0;
+    std.log.warn("TCP_SESSION_DIAG|ts_ns={d}|reason={s}|shard={d}|slot={d}|pcb={d}|rxq={d}|sport={d}|state={any}|tcp_state={any}|idle_ms={d}|rx_n={d}|dup_n={d}|ack_n={d}|send_n={d}|event_n={d}|seq={d}|flags=0x{x}|len={d}|rcv_nxt={d}|snd_nxt={d}|snd_una={d}|unacked={d}/{d}|delack={d}|rx_age_ms={d}|send_age_ms={d}|ack_age_ms={d}|event_age_ms={d}", .{
+        self.last_now_ns,
+        reason,
+        if (@hasField(@TypeOf(self.*), "shard_idx")) self.shard_idx else 0,
+        session.slot_index,
+        session.pcb_id,
+        ctrl.rx_queue_id,
+        session.key.remote_port,
+        session.state,
+        session.tcp_state,
+        idle_ms,
+        ctrl.dbg_rx_payloads,
+        ctrl.dbg_dup_rx,
+        ctrl.dbg_acks,
+        ctrl.dbg_sends,
+        ctrl.dbg_events,
+        ctrl.dbg_last_rx_seq,
+        ctrl.dbg_last_rx_flags,
+        ctrl.dbg_last_rx_len,
+        ctrl.rcv_nxt,
+        ctrl.snd_nxt,
+        ctrl.snd_una,
+        session.unacked_pkts,
+        ctrl.unacked_pkts,
+        ctrl.delayed_ack_timer_id,
+        last_rx_age_ms,
+        last_send_age_ms,
+        last_ack_age_ms,
+        last_event_age_ms,
+    });
+}
+
 /// 关闭超时 TCP 连接（清理所有资源并关闭会话）
 pub fn closeTimedOutTcpSession(self: anytype, session: anytype) void {
     const conn = session.connHandle();
+    diagLogTcpClose(self, session, "timeout_close");
     // 单飞语义：超时关闭前取消该 pcb 仍挂起的 RTO 定时器。
     const to_ctrl = self.sessions.getTcpCtrl(session);
     if (to_ctrl.rtx_timer_id != 0) {
         self.timer.cancel(to_ctrl.rtx_timer_id);
         to_ctrl.rtx_timer_id = 0;
     }
+    tcp_impl.cancelDelayedAckTimer(self, session);
     releaseSessionTcpBuffers(self, session);
     clearPartialRxSlot(self, conn.slot);
     self.rx.tcp_rx_flow_cache.invalidate(conn);

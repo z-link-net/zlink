@@ -31,6 +31,7 @@ const TxFrameMeta = event_mod.TxFrameMeta;
 const clearPartialRxSlot = @import("engine_session_shared.zig").clearPartialRxSlot;
 const releaseSessionTcpBuffers = @import("engine_session_shared.zig").releaseSessionTcpBuffers;
 const closeTimedOutTcpSession = @import("engine_session_shared.zig").closeTimedOutTcpSession;
+const diagLogTcpClose = @import("engine_session_shared.zig").diagLogTcpClose;
 const drainRing = @import("engine_session_shared.zig").drainRing;
 const sessionL3Proto = @import("engine_session_shared.zig").sessionL3Proto;
 const sessionL4Proto = @import("engine_session_shared.zig").sessionL4Proto;
@@ -38,6 +39,7 @@ const sessionLocalPort = @import("engine_session_shared.zig").sessionLocalPort;
 const sessionRemotePort = @import("engine_session_shared.zig").sessionRemotePort;
 const sessionRemoteIpv4 = @import("engine_session_shared.zig").sessionRemoteIpv4;
 const sessionRemoteIpv6 = @import("engine_session_shared.zig").sessionRemoteIpv6;
+const udpSessionRemoteIpv6 = @import("engine_session_shared.zig").udpSessionRemoteIpv6;
 const sessionLocalIpv4 = @import("engine_session_shared.zig").sessionLocalIpv4;
 const sessionRemoteIpv4OrZero = @import("engine_session_shared.zig").sessionRemoteIpv4OrZero;
 const pushEvent = @import("engine_session_event.zig").pushEvent;
@@ -231,6 +233,19 @@ pub fn handleRawTimerEvent(self: anytype, now_ns: u64, raw_event: anytype) types
                 }
             }
         },
+        .tcp_delayed_ack => |pcb_id| {
+            // RFC 1122 §4.2.3.2 延迟 ACK 上限到期：若待确认计数仍非 0（响应未被发出、
+            // 未能搭载 ACK），补发一条纯 ACK；若期间已被搭载或清零则自然收敛。
+            if (self.sessions.getByPcb(pcb_id)) |session| {
+                const tcp_ctrl = self.sessions.getTcpCtrl(session);
+                tcp_ctrl.delayed_ack_timer_id = 0;
+                if (session.unacked_pkts != 0) {
+                    const l3_proto = sessionL3Proto(session);
+                    tcp_impl.enqueueTemplatedAck(self, session, l3_proto, session.snd_nxt, session.rcv_nxt);
+                    session.unacked_pkts = 0;
+                }
+            }
+        },
         .tcp_close_timeout => |pcb_id| {
             if (self.sessions.getByPcb(pcb_id)) |session| {
                 if (session.tcp_state == .time_wait or session.tcp_state == .fin_wait_1 or session.tcp_state == .fin_wait_2 or session.tcp_state == .last_ack or session.tcp_state == .closing or session.tcp_state == .close_wait) {
@@ -349,6 +364,7 @@ pub fn close(self: anytype, conn: ConnHandle) types.Error!void {
             self.timer.cancel(tcp_ctrl.rtx_timer_id);
             tcp_ctrl.rtx_timer_id = 0;
         }
+        tcp_impl.cancelDelayedAckTimer(self, session);
 
         const transition = tcp_impl.beginLocalClose(session.tcp_state);
         session.tcp_state = transition.new_state;
@@ -431,6 +447,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             self.timer.cancel(tcp_ctrl.rtx_timer_id);
             tcp_ctrl.rtx_timer_id = 0;
         }
+        tcp_impl.cancelDelayedAckTimer(self, session);
 
         tcp_impl.enqueueTcpControlPacket(
             self,
@@ -445,6 +462,7 @@ pub fn abort(self: anytype, conn: ConnHandle) types.Error!void {
             tcp_mod.TCP_FLAG_RST,
         );
 
+        diagLogTcpClose(self, session, "abort");
         clearPartialRxSlot(self, conn.slot);
         releaseSessionTcpBuffers(self, session);
         self.rx.tcp_rx_flow_cache.invalidate(conn);
@@ -542,6 +560,39 @@ pub fn getPeerName(self: anytype, conn: ConnHandle) types.Error!session_types.So
     if (self.sessions.getByUdpConnHandle(conn)) |session| {
         return session_types.SockAddr{
             .ip = sessionRemoteIpv4OrZero(session),
+            .port = sessionRemotePort(session),
+        };
+    }
+    return types.Error.NotFound;
+}
+
+/// 获取双栈远端地址（TCP/UDP 通用；IPv6 返回 family=10 + 网络序字节）。
+pub fn getPeerAddr(self: anytype, conn: ConnHandle) types.Error!types.PeerAddr {
+    if (self.sessions.getByConnHandle(conn)) |session| {
+        if (session.addr_family == .ipv6) {
+            return .{
+                .family = 10,
+                .ip6 = sessionRemoteIpv6(self, session) orelse [_]u8{0} ** 16,
+                .port = sessionRemotePort(session),
+            };
+        }
+        return .{
+            .family = 2,
+            .ip4 = sessionRemoteIpv4OrZero(session),
+            .port = sessionRemotePort(session),
+        };
+    }
+    if (self.sessions.getByUdpConnHandle(conn)) |session| {
+        if (session.addr_family == .ipv6) {
+            return .{
+                .family = 10,
+                .ip6 = udpSessionRemoteIpv6(self, session) orelse [_]u8{0} ** 16,
+                .port = sessionRemotePort(session),
+            };
+        }
+        return .{
+            .family = 2,
+            .ip4 = sessionRemoteIpv4OrZero(session),
             .port = sessionRemotePort(session),
         };
     }

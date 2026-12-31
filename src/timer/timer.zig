@@ -37,6 +37,8 @@ pub const Event = union(enum) {
     tcp_keepalive: session.PcbId,
     /// TCP 尾丢弃探测 (TLP, RFC 8375)，早于 RTO 触发的尾包探测定时器
     tcp_tlp: session.PcbId,
+    /// TCP 延时 ACK 上限定时器（RFC 1122 §4.2.3.2：延迟 ACK 不得超过 500ms）
+    tcp_delayed_ack: session.PcbId,
     /// ARP超时事件
     arp_timeout: core.Ipv4Addr,
     /// 自定义事件
@@ -114,6 +116,7 @@ pub const Timer = struct {
     diag_sched_arp: u64 = 0,
     diag_sched_custom: u64 = 0,
     diag_sched_tlp: u64 = 0,
+    diag_sched_delayed_ack: u64 = 0,
     diag_fired_dropped: u64 = 0,
     diag_fast_forward: u64 = 0,
     diag_early_requeue: u64 = 0,
@@ -223,6 +226,7 @@ pub const Timer = struct {
             .arp_timeout => self.diag_sched_arp +%= 1,
             .custom => self.diag_sched_custom +%= 1,
             .tcp_tlp => self.diag_sched_tlp +%= 1,
+            .tcp_delayed_ack => self.diag_sched_delayed_ack +%= 1,
         }
         const entry_idx = self.findFreeEntry() orelse return core.Error.NoMem;
         const entry = &self.entries[entry_idx];

@@ -13,6 +13,7 @@ const deliver_mod = @import("../session/deliver.zig");
 const pool_mod = @import("../mem/pool.zig");
 const spsc_ring_mod = @import("../mem/spsc_ring.zig");
 const timer_mod = @import("../timer/timer.zig");
+const dos_protection = @import("dos_protection.zig");
 
 const ACTUAL_POOL_MAX_BUFFERS: u32 = pool_mod.POOL_SIZE_2048 + pool_mod.POOL_SIZE_512 + pool_mod.POOL_SIZE_256;
 const ACTUAL_POOL_MAX_BUFFER_SIZE: u16 = pool_mod.BUFFER_SIZE_2048;
@@ -131,6 +132,8 @@ pub const Config = struct {
     offload: OffloadConfig = .{},
     /// 零拷贝模式 (为 true 时接收使用 UMEM 零拷贝，否则拷贝到匿名内存以完全切断生命周期)
     zero_copy: bool = false,
+    /// DoS 防护配置（SYN/UDP/ICMP 速率、半开上限、每 IP 连接数、SYN Cookie 开关）
+    dos: dos_protection.DosProtectionConfig = .{},
 };
 
 /// 硬件卸载配置
@@ -186,6 +189,24 @@ pub const TcpConfig = struct {
     ooo_mode: OooMode = .bitmap_segmented,
     /// 是否开启延迟 ACK (ACK 聚合/捎带确认，减少纯 ACK 报文对 TX Ring 和中断的消耗)
     enable_delayed_ack: bool = true,
+    /// 强化捎带确认：抑制"TX 环为空即立即发独立纯 ACK"的自适应启发式。
+    ///
+    /// 该启发式假设"TX 环空 = 响应即将发出"，对协议栈与应用同进程的部署成立；
+    /// 但当应用与协议栈跨进程（如 zlstackd + zlwebserver user-direct）时不成立：
+    /// ACK 决策点上响应还在应用的 SHM 管道里（毫秒级之后），TX 环必然为空，
+    /// 于是每个请求都额外发一个独立纯 ACK。实测 user-direct H1 为 0.573 个纯 ACK/请求、
+    /// TX 包数 +57%；打开本开关后降为 0.000（与内核栈一致），H1 QPS +16.5%。
+    ///
+    /// 打开后仍保留两条立即 ACK 路径：`unacked_pkts >= 2`（RFC 1122 的
+    /// "每 2 个满段必须 ACK"）与 `rcv_wnd == 0`（零窗口探测）；其余推迟的确认由
+    /// `delayed_ack_timeout_ms` 上限定时器兜底（到期补发纯 ACK，满足 RFC 1122
+    /// §4.2.3.2 的 ≤500ms 上限），不再依赖对端重传。
+    defer_pure_ack: bool = false,
+    /// 延迟 ACK 上限超时（毫秒，RFC 1122 §4.2.3.2 规定延迟 ACK 不得超过 500ms）。
+    /// 仅在 shouldFlushAckNow 判定推迟 ACK 时挂单飞定时器：单段到达后若响应迟迟
+    /// 未发出（无法搭载 ACK）且无后续段，到期由定时器补发 ACK，不再依赖对端重传。
+    /// 默认 40ms（与 Linux TCP_DELACK_MIN 一致）。
+    delayed_ack_timeout_ms: u32 = 40,
     /// TX 内联 payload 上限（字节）
     tx_inline_payload_cap: u16 = 1500,
     /// ICMPv4 Echo 回复限速窗口大小（每 window_frames 帧采样一次）
@@ -228,6 +249,7 @@ pub fn defaultConfig() Config {
         .tcp = .{},
         .reassembly = .{},
         .debug_mode = false,
+        .dos = .{},
     };
 }
 
@@ -282,6 +304,8 @@ pub fn validate(cfg: *const Config) types.Error!void {
     // Nagle 算法在发送路径上未实现（当前总是立即发送，等价 TCP_NODELAY）。
     // 开成 true 会静默无效，因此直接拒绝而不是让配置说谎
     if (cfg.tcp.enable_nagle) return types.Error.NotSupported;
+    // 延迟 ACK 上限：RFC 1122 §4.2.3.2 要求不得超过 500ms，且 0 会使定时即时触发无意义
+    if (cfg.tcp.delayed_ack_timeout_ms == 0 or cfg.tcp.delayed_ack_timeout_ms > 500) return types.Error.Invalid;
     if (cfg.tcp.max_retrans == 0) return types.Error.Invalid;
     if (cfg.tcp.rcv_wscale > 14) return types.Error.Invalid;
     if (cfg.tcp.tx_inline_payload_cap == 0) return types.Error.Invalid;
@@ -448,6 +472,17 @@ test "config: config validation" {
     cfg = defaultConfig();
     cfg.tcp.enable_nagle = true;
     try testing.expectError(types.Error.NotSupported, validate(&cfg));
+
+    // 延迟 ACK 上限：默认 40ms，RFC 1122 §4.2.3.2 要求 ≤500ms 且不能为 0
+    cfg = defaultConfig();
+    try testing.expectEqual(@as(u32, 40), cfg.tcp.delayed_ack_timeout_ms);
+    try validate(&cfg);
+    cfg.tcp.delayed_ack_timeout_ms = 500;
+    try validate(&cfg);
+    cfg.tcp.delayed_ack_timeout_ms = 0;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
+    cfg.tcp.delayed_ack_timeout_ms = 501;
+    try testing.expectError(types.Error.Invalid, validate(&cfg));
 }
 
 test "config: config validation flexible ranges" {

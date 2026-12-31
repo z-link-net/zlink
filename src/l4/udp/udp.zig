@@ -52,6 +52,7 @@ pub const UdpView = struct {
 /// 返回的 UdpView.hdr 中所有字段均为本地字节序。
 pub fn parse(buf: *mem.Buffer) core.Error!UdpView {
     if (buf.data_len < UDP_HDR_SIZE) return core.Error.Invalid;
+    if (buf.data_off > buf.buf_len or buf.data_len > buf.buf_len - buf.data_off) return core.Error.Invalid;
 
     const data = mem.slice(buf);
     if (data.len < UDP_HDR_SIZE) return core.Error.Invalid;
@@ -61,7 +62,7 @@ pub fn parse(buf: *mem.Buffer) core.Error!UdpView {
     const length = std.mem.readInt(u16, data[4..6], .big);
     const checksum = std.mem.readInt(u16, data[6..8], .big);
 
-    if (length < UDP_HDR_SIZE) return core.Error.Invalid;
+    if (length < UDP_HDR_SIZE or length > data.len) return core.Error.Invalid;
 
     const payload_len = length - UDP_HDR_SIZE;
 
@@ -132,7 +133,7 @@ pub fn verifyChecksumIpv4(buf: *mem.Buffer, src_ip: core.Ipv4Addr, dst_ip: core.
     if (udp.hdr.checksum == 0) return true; // UDP 校验和可选 (0 表示未计算)
 
     const payload = mem.slice(buf);
-    const computed = checksumIpv4(src_ip, dst_ip, udp.hdr.length, payload);
+    const computed = checksumIpv4(src_ip, dst_ip, udp.hdr.length, payload[0..udp.hdr.length]);
     return computed == 0xFFFF;
 }
 
@@ -173,4 +174,32 @@ test "udp: udp parse and write" {
     try testing.expectEqual(@as(u16, 12345), view.hdr.src_port);
     try testing.expectEqual(@as(u16, 80), view.hdr.dst_port);
     try testing.expectEqual(@as(u16, UDP_HDR_SIZE + test_payload.len), view.hdr.length);
+}
+
+test "udp: parse rejects length beyond buffer" {
+    const testing = std.testing;
+
+    var data = [_]u8{0} ** 16;
+    std.mem.writeInt(u16, data[0..2], 12345, .big);
+    std.mem.writeInt(u16, data[2..4], 53, .big);
+    std.mem.writeInt(u16, data[4..6], 16, .big);
+    var buf = mem.Buffer{
+        .buf_addr = &data,
+        .data_off = 0,
+        .data_len = 8,
+        .buf_len = 16,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .next = null,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
+        .seq = 0,
+        .tx_time_ns = 0,
+    };
+    try testing.expectError(core.Error.Invalid, parse(&buf));
+
+    std.mem.writeInt(u16, data[4..6], 7, .big);
+    try testing.expectError(core.Error.Invalid, parse(&buf));
 }

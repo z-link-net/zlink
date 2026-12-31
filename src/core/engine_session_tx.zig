@@ -65,6 +65,19 @@ fn finalizeQueuedTxWithSession(self: anytype, buf: *buffer_mod.PacketBuf, meta: 
                 tcp_rtx.enqueueRtx(tcp_ctrl, buf, tcp_ctrl.snd_nxt, self.getPool(), self.last_now_ns);
                 tcp_ctrl.snd_nxt +%= meta.payload_len;
                 tcp_ctrl.unacked_pkts = 0;
+                if (@hasField(@TypeOf(self.*), "session_diag_enabled") and self.session_diag_enabled) {
+                    tcp_ctrl.dbg_last_send_payload_ns = self.last_now_ns;
+                    tcp_ctrl.dbg_sends +%= 1;
+                }
+                // 热镜像同步：tcp_fastpath 的 ACK 判定与热路径准入都读 session.* 镜像。
+                // 此前这里只更新了冷字段 tcp_ctrl.snd_nxt / tcp_ctrl.unacked_pkts：
+                //  - session.snd_nxt 滞后 -> 下一个数据段的 ack_num（确认了刚发出的响应）
+                //    超出 session.snd_nxt 窗口，seqLe(ack_num, session.snd_nxt) 为假，
+                //    isDataOnlyEstablishedHotPath 拒绝 -> 整条连接掉进慢路径；
+                //  - session.unacked_pkts 不清零 -> 持续累加，RFC1122 "每 2 段必 ACK" 恒真。
+                // sendBuf/sendExternal 早已同时同步两者，此处补齐对齐。
+                session.snd_nxt = tcp_ctrl.snd_nxt;
+                session.unacked_pkts = 0;
                 probeRecord(self, &self.stats.send_finalize_enqueue_ns, probeNow(self) - t2);
 
                 if (is_first) {

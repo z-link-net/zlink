@@ -11,7 +11,7 @@
 
 | 层 | 实现 | 作用 | 接线状态 |
 |----|------|------|---------|
-| 速率与半开控制 | `DosProtector`（dos_protection.zig） | SYN 速率、半开连接上限、超时衰减 | ✅ 仅 SYN 路径接线（§2.5） |
+| 速率与半开控制 | `DosProtector`（dos_protection.zig） | SYN/UDP/ICMP 速率、半开上限、每 IP 连接数、SYN Cookie 开关、超时衰减 | ✅ 已接线（§2.5） |
 | 通告窗口收缩 | `FlowCtrlState`（flow_ctrl.zig） | 按接收队列水位线性收缩 TCP 通告窗口 | ✅ 已接线（3 处 `scaleWindowBytes`） |
 | 资源上限检查 | `ResourceManager`（resource.zig） | 连接/会话/定时器/缓冲/事件/待发帧上限 | ⚠️ 未接线（仅导出 API） |
 | 报文结构校验 | `engine_rx_frame.zig` / `engine_rx_batch.zig` 内联检查 | 帧长、IPv4/IPv6/UDP/TCP 头、端口/地址合法性 | ✅ 已接线（原 `validation.zig` 预留库已于 2026-10-31 删除，见 §6） |
@@ -27,6 +27,8 @@
 | `max_syn_per_sec` | 200_000 | 同上 |
 | `max_udp_per_sec` | 100_000 | 同上 |
 | `max_icmp_per_sec` | 10_000 | 同上 |
+| `enable_udp_limit` | true | UDP 限流开关（false = 不计数直接放行） |
+| `enable_icmp_limit` | true | ICMP 限流开关（false = 不计数直接放行） |
 
 实现为滑动窗口计数器 `RateCounter.checkAndUpdate(now_ns, limit, window_ns)`：
 窗口过期即清零重新计数，超限返回 `false`。
@@ -80,15 +82,15 @@
 | 项 | 现状 |
 |----|------|
 | `allowSyn` + 半开计数 | ✅ 已接线（engine_tcp SYN 分支） |
-| `allowConnection` / `allowUdp` / `allowIcmp` | ⚠️ **API 已实现但热路径未调用** |
-| `max_connections_per_ip` | ⚠️ 字段存在，未被任何代码消费 |
-| `isNearExhaustion()` | ⚠️ 仅有定义与自测（dos_protection.zig:177），引擎未调用 |
-| `enable_syn_cookie`（DosProtectionConfig） | ⚠️ **死字段**：全仓仅出现在结构定义，无任何读取点；且 `DosProtectionConfig` 未暴露到 `Config`（引擎以 `.init(.{})` 取默认值），因此无法开关——好在 cookie 路径本就无条件生效 |
-| 整组阈值（`DosProtectionConfig`） | ⚠️ **不可经 `Config` 覆盖**（硬编码默认值）：`max_half_open = 1024`、`max_syn_per_sec = 200_000`、`tcp_syn_timeout_ms = 30_000 ms`。2026-10-31 定论（fix-plan ZL-12 决策 B）：无压测数据支撑某组阈值前不新增 `Config.dos.*` 运行时开关 |
-| `allowSyn` 生效前提 | ⚠️ 仅当 `last_now_ns > 1_000_000_000` 才检查。`last_now_ns` 由 `ingestBatch(frames, now_ns)`（engine_rx.zig:301）与定时器通路（engine_timer.zig:39）共同写入，因此只要调用方传入真实时间戳（如 `nanoTimestamp()`）即生效；传 `0`（常见于测试）则 SYN 完全不经过 DoS 判定（源码注释：避免测试注入帧被误杀） |
+| `allowUdp` / `allowIcmp` | ✅ 已接线：UDP 入口 `engine.zig::handleUdpRx`、ICMPv4/v6 入口 `handleIcmpv4Rx`/`handleIcmpv6Rx` 解包前检查（`enable_udp_limit`/`enable_icmp_limit` 可关）；超限计入 `udp_dropped_dos_rate_limit` / `icmp_dropped_dos_rate_limit` |
+| `max_connections_per_ip` | ✅ 已接线：SYN Cookie 验证后创建 accepted session 时按源 IP 计数，`releaseSessionTcpBuffers` 在连接释放时按 `TcpSession.dos_per_ip_counted` 精确归还；超限计入 `tcp_dropped_dos_conn_per_ip`（`0` 表示不限制，固定 128 项零分配表） |
+| `isNearExhaustion()` | ⚠️ 仅有定义与自测，引擎未调用 |
+| `enable_syn_cookie`（`DosProtectionConfig`） | ✅ 已接线：`Config.dos` 暴露；`false` 时监听器 SYN 与 cookie 验证分支拒绝并计入 `tcp_dropped_dos_syn_cookie_disabled`（当前 accept 仅有无状态 cookie 路径，关闭即拒绝新连接，仅用于排障） |
+| 整组阈值（`DosProtectionConfig`） | ✅ 可经 `Config.dos` 覆盖；`zlstack` 在 `[zlink]` 提供 `dos_max_syn_per_sec`/`dos_max_udp_per_sec`/`dos_max_icmp_per_sec`/`dos_max_half_open_connections`/`dos_max_connections_per_ip`/`dos_enable_syn_cookie`/`dos_enable_udp_limit`/`dos_enable_icmp_limit` 并映射到 `zlink.Config.dos`（`runtime/core/dos_mapping.zig`） |
+| `allowSyn` 生效前提 | ⚠️ 仅当 `last_now_ns > 1_000_000_000` 才检查。`last_now_ns` 由 `ingestBatch(frames, now_ns)`（engine_rx.zig:301）与定时器通路（engine_timer.zig:39）共同写入，因此只要调用方传入真实时间戳（如 `nanoTimestamp()`）即生效；传 `0`（常见于测试）则 SYN 完全不经过 DoS 判定（源码注释：避免测试注入帧被误杀）。UDP/ICMP 入口沿用同一运行态时间前提 |
 
-> 结论：**当前只有 SYN 速率 + 半开上限在生效**（且需调用方传入真实时间戳）。若要启用
-> 连接/UDP/ICMP 速率限制，需自行调用 `Engine.dos_protector` 暴露的接口，或在引擎侧补接线。
+> 结论：**SYN 速率 + 半开上限 + 每 IP 连接数 + SYN Cookie 开关 + UDP/ICMP 限流均已接入热路径**；
+> 阈值经 `Config.dos`（zlstack `[zlink] dos_*`）可配。`allowConnection` 仍为导出 API（不在本次接线范围）。
 
 ## 3. ICMP 回复限速
 
@@ -187,11 +189,12 @@ engine.setFlowCtrl(&ctrl);
 
 | 目标 | 做法 | 陷阱 |
 |------|------|------|
-| 抗 SYN Flood | 保持 cookie 开启（默认生效）+ 合理 `max_half_open_connections` | 半开上限过小会误杀正常突发握手 |
+| 抗 SYN Flood | 保持 `dos_enable_syn_cookie=true`（默认）+ 合理 `dos_max_half_open_connections` | 关闭 cookie 会拒绝全部新监听连接（仅排障）；半开上限过小会误杀正常突发握手 |
 | 限制整体接收速率 | 设置 `global_scale < 1.0` | 系数对全引擎所有连接生效，无 per-conn 粒度 |
 | 防接收队列溢出 | 调大 `tables.max_rx_frames_per_conn` | 只调 `max_rx_window_bytes` 无效——物理队列仍会满 |
 | 防事件丢失 | 调大 `tables.max_events` + 增加 `pollEvents` 频率 | 上限被 `MAX_PENDING_EVENTS`（1_048_576）钳制 |
-| 期望 per-IP 限连 | 当前**不支持** | `max_connections_per_ip` 未被消费 |
+| 期望 per-IP 限连 | 设置 `[zlink] dos_max_connections_per_ip=N`（`0`=不限，默认 100） | 计数对象为经 SYN Cookie 建立的 inbound TCP 连接；固定 128 项 IP 表满后对新 IP fail-closed |
+| 期望限速 UDP/ICMP | 设置 `dos_enable_udp_limit`/`dos_max_udp_per_sec`、`dos_enable_icmp_limit`/`dos_max_icmp_per_sec` | 仅 `last_now_ns > 1e9` 运行态生效 |
 
 ## 8. 相关章节
 

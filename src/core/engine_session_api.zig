@@ -51,6 +51,7 @@ pub const getSockOpt = lifecycle_mod.getSockOpt;
 pub const setSockOpt = lifecycle_mod.setSockOpt;
 pub const getSockName = lifecycle_mod.getSockName;
 pub const getPeerName = lifecycle_mod.getPeerName;
+pub const getPeerAddr = lifecycle_mod.getPeerAddr;
 pub const getTcpState = lifecycle_mod.getTcpState;
 
 pub const queueTxFrameWithSession = tx_mod.queueTxFrameWithSession;

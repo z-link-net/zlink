@@ -470,6 +470,10 @@ pub fn sendExternal(self: anytype, conn: ConnHandle, out_buf: []u8, payload: []c
         self.getPool().free(mirror);
         tcp_ctrl.snd_nxt +%= payload_len;
         tcp_ctrl.unacked_pkts = 0;
+        if (@hasField(@TypeOf(self.*), "session_diag_enabled") and self.session_diag_enabled) {
+            tcp_ctrl.dbg_last_send_payload_ns = self.last_now_ns;
+            tcp_ctrl.dbg_sends +%= 1;
+        }
         session.snd_nxt = tcp_ctrl.snd_nxt;
         session.unacked_pkts = 0;
         if (is_first) {

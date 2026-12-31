@@ -131,7 +131,7 @@ Client                          zlink Engine（服务端）
 [src/core/tcp/tcp_syn_cookie_handler.zig](../../src/core/tcp/tcp_syn_cookie_handler.zig)、
 [src/core/tcp/engine_tcp.zig](../../src/core/tcp/engine_tcp.zig)（SYN 分支 ≈1935 行、
 cookie 验证分支 ≈2098 行、`acceptWithSynCookie` 定义 753 行）。
-配置与开关现状（含 `enable_syn_cookie` 是死字段）见 [14](14-dos-flowcontrol.md) §2.4~2.5。
+配置与开关现状（`[zlink] dos_*` 映射与 `enable_syn_cookie` 门控）见 [14](14-dos-flowcontrol.md) §2.4~2.5。
 
 ## 4. 半开计数与时间依赖
 
@@ -155,8 +155,10 @@ cookie 验证分支 ≈2098 行、`acceptWithSynCookie` 定义 753 行）。
       定时器通路（engine_timer.zig:39）共同维护；只要传给两者的 `now_ns` 始终 ≤ 1e9
       （例如像 zlstack 部分测试那样直接传 `0`），整段 DoS 判定就被跳过，
       表现为“SYN Flood 限速看似无效”——这是源码注释声明的测试友好前提。
-   ⚠️ 这些阈值**不可通过 `Config` 调整**：引擎用 `DosProtector.init(.{})` 固定取
-      `DosProtectionConfig` 内置默认值（[14](14-dos-flowcontrol.md) §2.5）。
+   ℹ️ 阈值经 `Config.dos` 注入（`engine_init` 用 `DosProtector.init(cfg.dos)`）；
+      zlstack 在 `[zlink] dos_*` 暴露并在 `dos_mapping.zig` 映射（[14](14-dos-flowcontrol.md) §2.5）。
+      UDP/ICMP 入口（`handleUdpRx` / `handleIcmpv4Rx` / `handleIcmpv6Rx`）同样先过
+      `allowUdp`/`allowIcmp`；`enable_syn_cookie=false` 时监听器 SYN 分支丢弃并发计数。
    ⚠️ 半开计数只在上述分支里 +1、在 cookie 转正/失败时 -1；`now_ns` 不真实时
       计数永远为 0，上限 1024 形同虚设。
 ```

@@ -100,6 +100,8 @@ pub const FastParser = struct {
         if (tcp_hlen < 20 or tcp_hlen > 60) return null;
         const ip_hlen = @as(usize, ip_ver_ihl & 0x0F) * 4;
         if (ip_hlen != 20 or 14 + ip_hlen + tcp_hlen > data_len) return null;
+        const header_total = ip_hlen + @as(usize, tcp_hlen);
+        if (ip_total_len < header_total or @as(usize, 14) + @as(usize, ip_total_len) > data_len) return null;
 
         const src_ip = std.mem.readInt(u32, data[26..30], .big);
         const dst_ip = std.mem.readInt(u32, data[30..34], .big);
@@ -120,7 +122,7 @@ pub const FastParser = struct {
                 .window = std.mem.readInt(u16, data[tcp_off + 14 .. tcp_off + 16], .big),
                 .flags = tcp_flags,
                 .hlen = tcp_hlen,
-                .payload_len = if (ip_total_len > ip_hlen + tcp_hlen) ip_total_len - @as(u16, @intCast(ip_hlen + tcp_hlen)) else 0,
+                .payload_len = ip_total_len - @as(u16, @intCast(header_total)),
                 .flow_hash = 0,
                 .sack_permitted = options.sack_permitted,
                 .sack_blocks = options.sack_blocks,
@@ -134,8 +136,9 @@ pub const FastParser = struct {
     }
 
     /// 使用 AVX-512 指令集的一键式报文解析
-    pub inline fn parseTcpIpv4AVX512(data: [*]const u8, seed: [16]u8) ?TcpParseResult {
+    pub inline fn parseTcpIpv4AVX512(data: [*]const u8, data_len: usize, seed: [16]u8) ?TcpParseResult {
         if (!builtin.cpu.arch.isX86() or !std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) return null;
+        if (data_len < 64) return null;
 
         const header = @as(@Vector(64, u8), data[0..64].*);
 
@@ -163,6 +166,8 @@ pub const FastParser = struct {
         const seq_num = std.mem.readInt(u32, data[38..42], .big);
         const ack_num = std.mem.readInt(u32, data[42..46], .big);
         const ip_total_len = std.mem.readInt(u16, data[16..18], .big);
+        const header_total = 20 + @as(usize, tcp_hlen);
+        if (ip_total_len < header_total or @as(usize, 14) + @as(usize, ip_total_len) > data_len) return null;
 
         var peer_mac: types.MacAddr = undefined;
         @memcpy(&peer_mac, data[6..12]);
@@ -180,7 +185,7 @@ pub const FastParser = struct {
                 .window = std.mem.readInt(u16, data[48..50], .big),
                 .flags = tcp_flags,
                 .hlen = tcp_hlen,
-                .payload_len = if (ip_total_len > 40 + tcp_hlen) ip_total_len - @as(u16, 40 + tcp_hlen) else 0,
+                .payload_len = ip_total_len - @as(u16, @intCast(header_total)),
                 .flow_hash = @import("../../session/types.zig").hashKeyWithSeed(.{
                     .proto = .tcp,
                     .local_ip = dst_ip,
@@ -199,3 +204,16 @@ pub const FastParser = struct {
         };
     }
 };
+
+test "engine_rx_parser: generic fast parser rejects oversized IPv4 total_len" {
+    const testing = std.testing;
+
+    var frame = [_]u8{0} ** 54;
+    std.mem.writeInt(u16, frame[12..14], 0x0800, .big);
+    frame[14] = 0x45;
+    std.mem.writeInt(u16, frame[16..18], 1000, .big);
+    frame[23] = 6;
+    frame[46] = 0x50;
+    const seed = [_]u8{0} ** 16;
+    try testing.expect(FastParser.parseTcpIpv4Generic(&frame, frame.len, seed) == null);
+}

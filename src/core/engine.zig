@@ -196,6 +196,8 @@ pub const Engine = struct {
     pool: pool_mod.Pool,
     deadline: Deadline = null,
     last_now_ns: u64 = 0,
+    /// 诊断开关：按连接记录 RX/TX/ACK 细节并在异常关闭时输出（env 门控，默认关）。
+    session_diag_enabled: bool = false,
     /// 仅限属主线程的全局 ARP 探测节流，单位为单调纳秒。
     arp_probe_next_ns: u64 = 0,
     syn_cookie_key: [16]u8 = undefined,
@@ -320,6 +322,11 @@ pub const Engine = struct {
         return rx_impl.engine_rx_frame.validateIcmpv6Checksum(self, l4_buf, src_ip, dst_ip);
     }
     pub fn handleUdpRx(self: *Engine, buf: *buffer_mod.PacketBuf, origin: UdpRxOrigin) types.Error!void {
+        if (self.last_now_ns > 1_000_000_000 and !self.dos_protector.allowUdp(self.last_now_ns)) {
+            self.stats.udp_dropped_dos_rate_limit += 1;
+            self.pool.free(buf);
+            return;
+        }
         const l3_proto: EventL3Proto = switch (origin) {
             .ipv4 => .ipv4,
             .ipv6 => .ipv6,
@@ -404,6 +411,10 @@ pub const Engine = struct {
     }
     pub fn handleIcmpv4Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv4Addr, dst_ip: types.Ipv4Addr, peer_mac: types.MacAddr) types.Error!void {
         defer self.pool.free(buf);
+        if (self.last_now_ns > 1_000_000_000 and !self.dos_protector.allowIcmp(self.last_now_ns)) {
+            self.stats.icmp_dropped_dos_rate_limit += 1;
+            return;
+        }
         const icmp_mod = @import("../l3/icmpv4.zig");
         const msg = icmp_mod.parseEcho(buf) catch |err| return err;
         if (msg.hdr.msg_type == icmp_mod.ICMPV4_ECHO_REQUEST) {
@@ -416,6 +427,10 @@ pub const Engine = struct {
     }
     pub fn handleIcmpv6Rx(self: *Engine, buf: *buffer_mod.PacketBuf, src_ip: types.Ipv6Addr, dst_ip: types.Ipv6Addr, peer_mac: types.MacAddr) types.Error!void {
         defer self.pool.free(buf);
+        if (self.last_now_ns > 1_000_000_000 and !self.dos_protector.allowIcmp(self.last_now_ns)) {
+            self.stats.icmp_dropped_dos_rate_limit += 1;
+            return;
+        }
         const hdr = icmpv6_mod.parse(buf) catch |err| return err;
         try icmpv6_mod.handleMsg(&self.ndp_cache, buf, src_ip, self.last_now_ns);
         switch (hdr.msg_type) {
@@ -597,6 +612,9 @@ pub const Engine = struct {
     pub fn getPeerName(self: *Engine, conn: ConnHandle) types.Error!session_types.SockAddr {
         return session_api.getPeerName(self, conn);
     }
+    pub fn getPeerAddr(self: *Engine, conn: ConnHandle) types.Error!types.PeerAddr {
+        return session_api.getPeerAddr(self, conn);
+    }
     pub fn getTcpState(self: *Engine, conn: ConnHandle) types.Error!session_types.TcpState {
         return session_api.getTcpState(self, conn);
     }
@@ -700,10 +718,15 @@ pub const Engine = struct {
     pub fn pollEvent(self: *Engine) ?Event {
         return event_api.pollEventDynamic(self);
     }
-    pub fn pollEvents(self: *Engine, out: []Event) usize {
+    /// §12.72: 空事件队列快路径内联到调用方（drainEngineSignals 每轮调用，
+    /// 空轮占多数）；原先空轮也要付 6 寄存器保存 + Event 拷贝路径的
+    /// large-stack 序言（profile 中 pollEvents 占 0.90% daemon cycles）。
+    /// 仅确有 pending 事件时才进入动态批量排空 slow path。
+    pub inline fn pollEvents(self: *Engine, out: []Event) usize {
+        if (self.events.pending_event_count == 0) return 0;
         return event_api.pollEventsDynamic(self, out);
     }
-    pub fn eventQueueDepth(self: *const Engine) usize {
+    pub inline fn eventQueueDepth(self: *const Engine) usize {
         return self.events.pending_event_count;
     }
     pub fn eventQueueDropped(self: *const Engine) u64 {

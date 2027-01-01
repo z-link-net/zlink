@@ -99,7 +99,7 @@ _Debug build, for reference only_
 
 | Document                                           | Description                                                       |
 | -------------------------------------------------- | ----------------------------------------------------------------- |
-| [docs/INDEX.md](docs/INDEX.md)                     | **Unified documentation index** (22-chapter repo wiki + fix plan) |
+| [docs/index.md](docs/index.md)                     | **Unified documentation index** (22-chapter repo wiki + fix plan) |
 | [docs/wiki/Home.md](docs/wiki/Home.md)             | Repo wiki home (source-verified facts, code map, troubleshooting) |
 | [01-overview.md](docs/wiki/01-overview.md)         | Project overview and quick start                                  |
 | [02-architecture.md](docs/wiki/02-architecture.md) | Architecture design                                               |

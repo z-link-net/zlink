@@ -86,7 +86,7 @@ zlink (L2-L4 协议栈、SessionTable、状态机、定时器、内存池)
 
 ## 6. 代码规模与目录
 
-`src/` 共 92 个 `.zig` 文件、33,892 行（CURRENT，2026-12-11 实测，不含 `tests/`、`benchmark/`；
+`src/` 共 94 个 `.zig` 文件、35,239 行（CURRENT，2026-12-31 实测，不含 `tests/`、`benchmark/`；
 数字随开发浮动，不宜当作回归基线）。
 最大单文件为 [src/session/table.zig](../../src/session/table.zig)（1,450 行）与
 [src/l3/icmpv6.zig](../../src/l3/icmpv6.zig)（1,446 行）。

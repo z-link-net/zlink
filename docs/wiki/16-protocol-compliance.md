@@ -38,7 +38,7 @@
 | 开关 | 默认 | 影响 |
 |------|------|------|
 | `enable_sack` | `true` | SACK 选项收发 + scoreboard |
-| `enable_delayed_ack` | `true` | ACK 聚合/捎带 |
+| `enable_delayed_ack` | `true` | ACK 聚合/捎带；`delayed_ack_timeout_ms`（默认 40ms，≤500ms 符合 RFC 1122 §4.2.3.2）；`defer_pure_ack` 默认 false |
 | `enable_nagle` | `false` | ❌ **Nagle 未实现**：无读取点；置 `true` 会被 `validate()` 以 `NotSupported` 拒绝（[04](04-config.md) §9） |
 | `enable_rfc5961` | `false` | 挑战 ACK + 窗口外 RST/ACK 校验 |
 | `challenge_ack_rate_per_s` | `100` | 挑战 ACK 每连接限速（0=不限） |

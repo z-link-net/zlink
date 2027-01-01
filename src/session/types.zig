@@ -436,6 +436,37 @@ pub fn hashKey(key: PcbKey) u32 {
     return h;
 }
 
+const hash_has_sse42 = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .sse4_2);
+
+inline fn crc32cU64(crc_in: u64, value: u64) u64 {
+    var crc = crc_in;
+    asm volatile ("crc32q %[v], %[crc]"
+        : [crc] "+r" (crc)
+        : [v] "r" (value),
+    );
+    return crc;
+}
+
+/// CRC32C 单指令链等价实现（SSE4.2 可用时）；输入布局与原 64 位混合完全一致。
+inline fn hashKeyWithSeedCrc32c(lo: u64, hi: u64, s: u64) u32 {
+    var crc: u64 = 0xFFFFFFFF;
+    crc = crc32cU64(crc, lo);
+    crc = crc32cU64(crc, hi);
+    crc = crc32cU64(crc, s);
+    return ~@as(u32, @truncate(crc));
+}
+
+inline fn hashKeyWithSeedMultiply(lo: u64, hi: u64, s: u64) u32 {
+    var a = (lo ^ s) *% 0x517cc1b727220a95;
+    const b = (hi ^ s) *% 0x6c62272e07bb0142;
+    a ^= b;
+    a ^= a >> 31;
+    a *%= 0x9e3779b97f4a7c15;
+    a ^= a >> 27;
+    return @as(u32, @intCast(a & 0xFFFFFFFF));
+}
+
 pub inline fn hashKeyWithSeed(key: PcbKey, seed: [16]u8) u32 {
     const family_bits: u64 = switch (key.family) {
         .ipv4 => 0,
@@ -453,13 +484,8 @@ pub inline fn hashKeyWithSeed(key: PcbKey, seed: [16]u8) u32 {
         (@as(u64, seed[2]) << 16) | (@as(u64, seed[3]) << 24) |
         (@as(u64, seed[4]) << 32) | (@as(u64, seed[5]) << 40) |
         (@as(u64, seed[6]) << 48) | (@as(u64, seed[7]) << 56);
-    var a = (lo ^ s) *% 0x517cc1b727220a95;
-    const b = (hi ^ s) *% 0x6c62272e07bb0142;
-    a ^= b;
-    a ^= a >> 31;
-    a *%= 0x9e3779b97f4a7c15;
-    a ^= a >> 27;
-    return @as(u32, @intCast(a & 0xFFFFFFFF));
+    if (comptime hash_has_sse42) return hashKeyWithSeedCrc32c(lo, hi, s);
+    return hashKeyWithSeedMultiply(lo, hi, s);
 }
 
 /// 比较两个会话键是否相等
@@ -516,4 +542,47 @@ test "types: session key hash" {
     try testing.expect(!keyEqual(key1, key3));
     try testing.expect(!keyEqual(key1, key4));
     try testing.expectEqual(hashKey(key1), hashKey(key2));
+}
+
+
+test "types: flow hash spread across 4 shard high bits and key fields" {
+    const testing = @import("std").testing;
+    const seed = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var shard_counts = [_]u32{0} ** 4;
+    var base_hash: u32 = undefined;
+    for (0..4096) |i| {
+        const key = PcbKey{
+            .proto = .tcp,
+            .family = .ipv4,
+            .local_ip = 0x0a000001,
+            .local_port = 8080,
+            .remote_ip = 0x0a010000 | @as(u32, @intCast(i)),
+            .remote_port = @intCast(20000 + (i % 40000)),
+        };
+        const h = hashKeyWithSeed(key, seed);
+        if (i == 0) base_hash = h;
+        const shard = (h >> 30) & 3;
+        shard_counts[shard] += 1;
+    }
+    for (shard_counts) |count| {
+        try testing.expect(count >= 900 and count <= 1200);
+    }
+    const base_key = PcbKey{
+        .proto = .tcp,
+        .family = .ipv4,
+        .local_ip = 0x0a000001,
+        .local_port = 8080,
+        .remote_ip = 0x0a010000,
+        .remote_port = 20000,
+    };
+    try testing.expectEqual(base_hash, hashKeyWithSeed(base_key, seed));
+    var changed = base_key;
+    changed.proto = .udp;
+    try testing.expect(hashKeyWithSeed(changed, seed) != base_hash);
+    changed = base_key;
+    changed.remote_port += 1;
+    try testing.expect(hashKeyWithSeed(changed, seed) != base_hash);
+    changed = base_key;
+    changed.local_ip ^= 1;
+    try testing.expect(hashKeyWithSeed(changed, seed) != base_hash);
 }

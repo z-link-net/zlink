@@ -1,0 +1,282 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlink 协议引擎架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlink-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlink",
+      "provider": "github",
+      "revision": "539e551c4c0e344a2b2cee88f2d4538c4e7f1d70"
+    },
+    "views": [
+      {
+        "id": "layers",
+        "label": "分层结构",
+        "focus": [
+          "facade",
+          "rx",
+          "tx",
+          "sessions",
+          "protocols"
+        ],
+        "note": "门面、引擎状态层与协议纯函数层。"
+      },
+      {
+        "id": "support",
+        "label": "基础子系统",
+        "focus": [
+          "timer",
+          "pool",
+          "platform"
+        ],
+        "note": "定时器、内存池与平台抽象。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "host",
+      "type": "external",
+      "label": "宿主 / 调用方",
+      "sublabel": "zlstack · zldemo · bench"
+    },
+    {
+      "id": "facade",
+      "type": "frontend",
+      "label": "Engine 门面",
+      "sublabel": "Engine / Event / ConnHandle",
+      "emphasis": true,
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 5
+        },
+        {
+          "path": "src/core/engine.zig",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "rx",
+      "type": "backend",
+      "label": "RxRuntime",
+      "sublabel": "conn_rx_queues · rx_rings",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 64
+        },
+        {
+          "path": "src/core/rx/engine_rx.zig",
+          "line": 8
+        }
+      ]
+    },
+    {
+      "id": "tx",
+      "type": "backend",
+      "label": "TxRuntime",
+      "sublabel": "pending_tx · tx_ring",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 91
+        },
+        {
+          "path": "src/core/tx/engine_tx.zig",
+          "line": 13
+        }
+      ]
+    },
+    {
+      "id": "sessions",
+      "type": "backend",
+      "label": "SessionTable",
+      "sublabel": "TCP/UDP 双表 · 三层索引",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "protocols",
+      "type": "backend",
+      "label": "协议纯函数层",
+      "sublabel": "L2 / L3 / L4 · CC",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 5
+        }
+      ]
+    },
+    {
+      "id": "timer",
+      "type": "backend",
+      "label": "Timer",
+      "sublabel": "wheel + deadline heap",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 129
+        }
+      ]
+    },
+    {
+      "id": "pool",
+      "type": "backend",
+      "label": "Pool",
+      "sublabel": "2048/512/256 slab",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "platform",
+      "type": "backend",
+      "label": "Platform trait",
+      "sublabel": "时钟注入",
+      "sources": [
+        {
+          "path": "docs/wiki/02-architecture.md",
+          "line": 37
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlink 协议引擎",
+      "wraps": [
+        "facade",
+        "rx",
+        "tx",
+        "sessions",
+        "protocols",
+        "timer",
+        "pool",
+        "platform"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "调用方",
+      "wraps": [
+        "host"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "host-facade",
+      "from": "host",
+      "to": "facade",
+      "label": "ingest / send / advance",
+      "variant": "emphasis"
+    },
+    {
+      "id": "facade-sessions",
+      "from": "facade",
+      "to": "sessions",
+      "label": "会话查找 / 创建",
+      "variant": "default"
+    },
+    {
+      "id": "facade-rx",
+      "from": "facade",
+      "to": "rx",
+      "label": "RX 队列",
+      "variant": "default"
+    },
+    {
+      "id": "facade-tx",
+      "from": "facade",
+      "to": "tx",
+      "label": "TX 队列",
+      "variant": "default"
+    },
+    {
+      "id": "rx-protocols",
+      "from": "rx",
+      "to": "protocols",
+      "label": "帧解析",
+      "variant": "default"
+    },
+    {
+      "id": "tx-protocols",
+      "from": "tx",
+      "to": "protocols",
+      "label": "帧构造",
+      "variant": "default"
+    },
+    {
+      "id": "protocols-sessions",
+      "from": "protocols",
+      "to": "sessions",
+      "label": "状态迁移",
+      "variant": "default"
+    },
+    {
+      "id": "facade-timer",
+      "from": "facade",
+      "to": "timer",
+      "label": "超时推进",
+      "variant": "default"
+    },
+    {
+      "id": "facade-pool",
+      "from": "facade",
+      "to": "pool",
+      "label": "缓冲分配",
+      "variant": "default"
+    },
+    {
+      "id": "facade-platform",
+      "from": "facade",
+      "to": "platform",
+      "label": "时钟注入",
+      "variant": "default"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "分层与依赖纪律",
+      "items": [
+        "门面层 / 引擎状态层 / 协议纯函数层 / 基础子系统单向向下依赖",
+        "engine_rx / engine_tx / engine_tcp 不反向引用 Engine 类型",
+        "TCP 状态迁移统一走 l4/tcp/tcp_state.zig transition"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Engine 聚合器",
+      "items": [
+        "sessions / rx / tx / events / timer / pool / cc / platform 按职责收拢",
+        "Engine.init* 统一转发到 engine_init.zig",
+        "支持 out 参数就地初始化以服务 zlstack 共享引擎"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "单线程约束",
+      "items": [
+        "Engine 由单一线程驱动，RX/TX 通过队列与事件交互",
+        "协议纯函数可独立测试，不依赖 Engine"
+      ]
+    }
+  ]
+}

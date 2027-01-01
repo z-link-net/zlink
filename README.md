@@ -1,10 +1,10 @@
 # zlink
 
-> 完整文档导航见 [docs/INDEX.md](docs/INDEX.md)（含 [Repo Wiki](docs/wiki/Home.md)）
+> 完整文档导航见 [docs/index.md](docs/index.md)（含 [Repo Wiki](docs/wiki/Home.md)） · 架构图：[docs/archify/zlink-architecture.html](docs/archify/zlink-architecture.html)
 
 
 > 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`、`docs/wiki/`  
-> 最近校对时间：2026-12-11（CURRENT）
+> 最近校对时间：2026-12-31（CURRENT）
 
 轻量级协议栈核心库，用 Zig 编写。
 ## 概述
@@ -13,13 +13,13 @@
 
 **不是**：完整的用户空间网络栈运行时、后端框架、语言绑定层。
 
-规模（2026-12-11 源码核查）：`src/` 92 个 `.zig` 文件、33,892 行；顶层 305 个测试声明（298 命名 + 7 匿名）；`docs/wiki/` 23 页。
+规模（2026-12-31 源码核查）：`src/` 94 个 `.zig` 文件、35,239 行；顶层 330 个测试声明（323 命名 + 7 匿名）；`docs/wiki/` 23 页。
 
 ## 特性
 
 - **后端无关** - 不依赖 AF_XDP/TUN/TAP/DPDK
 - **外部驱动** - 无内置事件循环，由调用方控制
-- **O(1) 查找** - Session 表三层哈希索引
+- **O(1) 查找** - Session 表三层哈希索引（x86_64 SSE4.2 下 CRC32C 哈希；PCB 索引向后移位删除）
 - **零拷贝** - 引用计数缓冲区
 - **可测试** - 无需真实网卡即可测试
 
@@ -37,6 +37,10 @@
 - IPv6 支持增强；SYN Cookie 处理改进
 - `connect` 时利用 ARP 缓存预热目的 MAC；修复 SYN_SENT 超时处理；强化 ARP 帧校验
 - UDP 路由选择重构；注释统一为中文
+- **TCP 延时 ACK 上限定时器 + `tcp.defer_pure_ack`**（2026-12-29，`5206c92`）：遵循 RFC 1122 §4.2.3.2，`delayed_ack_timeout_ms` 默认 40ms（校验 1..500）；`defer_pure_ack=true`（默认 false）抑制跨进程部署下每请求独立纯 ACK；搭载 ACK 清定时器、关闭会话取消定时器
+- **TCP 会话诊断**（`1830730`）：环境变量 `ZLSTACK_TCP_SESSION_TRACE=1` 打开，在异常关闭时输出 RX/TX/ACK 轨迹；新增 `tcp_flow_cache_cross_shard_drops`、`tcp_rx_unknown_data_drops` 统计
+- **会话表/Scoreboard 性能**（2027-01-01，`0c7e4a6`）：x86_64 且支持 SSE4.2 时哈希改用 `crc32q` CRC32C（否则回退乘法混合）；PCB 索引删除改为 backward-shift（不产生墓碑）；TCP Scoreboard 丢失段检测由 O(N²) 降为 O(N)
+- **控制包构造统一**（`bf5169c`）：`buildTcpControlPacket` 复用 `buildTcpControlPacketWithOptions`
 
 ## 快速开始与验证
 
@@ -45,7 +49,7 @@
 ./script/ci_gate.sh
 
 # 自动化测试
-zig build test               # 单元测试（305 个顶层测试声明：298 命名 + 7 匿名）
+zig build test               # 单元测试（330 个顶层测试声明：323 命名 + 7 匿名）
 zig build test-integration   # 协议端到端集成测试 (23 项用例)
 zig build test-fuzz-smoke    # Fuzz 模糊测试冒烟
 zig build test-perf          # 14 项性能与压力测试
@@ -114,7 +118,7 @@ if (engine.peekTx()) |_| {
 
 | 文档 | 说明 |
 |------|------|
-| [docs/INDEX.md](docs/INDEX.md) | **文档统一导航**（Repo Wiki 23 页 + 修复台账） |
+| [docs/index.md](docs/index.md) | **文档统一导航**（Repo Wiki 23 页 + 修复台账） |
 | [docs/wiki/Home.md](docs/wiki/Home.md) | Repo Wiki 首页（基于源码核查的实现事实、代码地图与故障排查） |
 | [01-overview.md](docs/wiki/01-overview.md) | 项目总览与使用入口 |
 | [02-architecture.md](docs/wiki/02-architecture.md) | 架构设计 |

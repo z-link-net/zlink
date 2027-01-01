@@ -106,6 +106,13 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 - **Delayed ACK**（`enable_delayed_ack=true` 默认开）：ACK 聚合/捎带，减少纯 ACK
   帧对 TX ring 与中断的消耗；ACK 模板化构造走 `buildAckTemplate` /
   `enqueueTemplatedAck` / `enqueueSackAck`（engine_tcp.zig）。
+- **上限定时器（2026-12-29）**：ACK 被推迟时挂 `.tcp_delayed_ack` 定时器，`delayed_ack_timeout_ms`
+  默认 40ms（RFC 1122 §4.2.3.2 上限 500ms；校验拒绝 0 与 >500）。期间搭载 ACK 会清零
+  `unacked_pkts` 使到期直接收敛；到期仍未确认则由定时器补发纯 ACK；关闭会话时取消定时器。
+- **`tcp.defer_pure_ack`（默认 false）**：`shouldFlushAckNow` 在非立即、`unacked_pkts<2` 且
+  窗口非 0 时，原本按“TX 环深度为 0 则立即发纯 ACK”自适应；跨进程部署下 ACK 决策点 TX 环
+  必然为空，该启发式退化为每请求一个独立纯 ACK。置 `true` 后跳过该启发式，只靠上限定时器
+  或响应数据搭载 ACK 收敛；`force_immediate`（`enable_delayed_ack=false`）优先级最高。
 - SACK 开启时（`enable_sack=true`）通告 SACK_PERM/SACK 选项。
 - README 明示：ACK 发送策略与拥塞控制的联动**仍在持续收敛**，属已知未完成项。
 
@@ -191,6 +198,8 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 | `ooo_mode` | `bitmap_segmented` | ✅ | `list` / `fast_slots` / `bitmap_segmented` 三路均已实现（`processRxData` 的 `switch`）|
 | `enable_sack` | true | ✅ | SACK 收发 + scoreboard；**仅门控 SACK-Permitted 选项**，不再影响 WS/MSS（§9.4）|
 | `enable_delayed_ack` | true | ✅ | 作为 `noteDeliveredDataAck(..., !enable_delayed_ack)` 的"立即 ACK"开关 |
+| `delayed_ack_timeout_ms` | 40 | ✅ | 延迟 ACK 上限定时器（1..500ms，RFC 1122 §4.2.3.2）；推迟 ACK 时挂单飞定时器，搭载 ACK 清定时器 |
+| `defer_pure_ack` | false | ✅ | 跳过“TX 环空即立即纯 ACK”启发式，抑制跨进程部署每请求纯 ACK；不覆盖立即 ACK 路径 |
 | `default_mss` | 1460 | ⚠️ | **只作 CC 初值**：喂给 `initCc()`；分段上限改为 `snd_mss`（§9.4）|
 | `default_ctrl_window` | 65535 | ✅ | SYN-ACK 通告窗口 + `snd_wnd` 回退值 |
 | `rx_fastpath_enabled` | true | ✅ | 门控 header prediction（`engine_tcp`：1825）|
@@ -206,8 +215,8 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 
 ### 9.3 `DosProtectionConfig.timeout`（[dos_protection.zig](../../src/core/dos_protection.zig)：29）
 
-⚠️ **这组参数不可通过 `Config` 调整**：引擎用 `DosProtector.init(.{})` 固定取内置默认值
-（`engine_init.zig`：199），且其中大部分根本没被读取：
+这组参数位于 `Config.dos.timeout`，随 `Config.dos` 传入 `DosProtector.init(cfg.dos)`
+（`engine_init.zig`），但其中大部分字段仍未被引擎读取：
 
 | 字段 | 默认 | 生效 |
 |---|---|---|
@@ -223,8 +232,8 @@ challenge ACK）→ 状态机推进 → ACK/SACK 处理（联动 [07](07-congest
 另有 `max_half_open_connections=1024`、`max_connections_per_ip=100`，
 `enable_syn_cookie=true`（已接线：关闭时监听器拒绝新 SYN，详见 [14](14-dos-flowcontrol.md) §2.5）；阈值经 `Config.dos` 与 zlstack `[zlink] dos_*` 可配。
 
-> 结论：想调超时/限速，**先确认字段是否被读取**；当前唯一真正生效的 DoS 阈值是
-> `tcp_syn_timeout_ms` 与四个速率上限，且它们只能改源码。
+> 结论：速率上限与开关阈值已可经 `Config.dos`（及 zlstack `[zlink] dos_*` 的 8 个映射字段）
+> 调整；`Config.dos.timeout` 中仅 `tcp_syn_timeout_ms` 真正被读取，其余超时字段仍未接线。
 
 ### 9.4 握手选项（MSS / WS / SACK）的接线现状
 

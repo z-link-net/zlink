@@ -101,7 +101,7 @@
 ⚠️ **实际增益不是 RFC 那一组**：`Bbr` 结构体 `smooth_pacing` 字段**默认为 `true`**
 （[cc/bbr.zig](../../src/cc/bbr.zig)：72、88），而相位增益选择是
 `if (self.smooth_pacing) SMOOTH_GAINS else PACING_GAINS`（同文件 252/292）。
-所以开箱即用时 probe_bw 的探测/排空增益是 **1.15/0.85**；要与 RFC 对齐或做 A/B，
+所以默认配置下 probe_bw 的探测/排空增益是 **1.15/0.85**；要与 RFC 对齐或做 A/B，
 需显式把 `smooth_pacing` 置 false。
 
 核心状态估计（[cc/estimator.zig](../../src/cc/estimator.zig)）：
@@ -112,7 +112,7 @@
 - `RateEstimator`：由 DELIVERED/ACKED 计数器生成 `RateSample`。
 
 模型：`BDP = BtlBw × RTprop`，cwnd = `CWND_GAIN × BDP`（下限
-`MIN_CWND_SEGMENTS=4`），彻底解耦丢包与拥塞判断。
+`MIN_CWND_SEGMENTS=4`），解耦丢包与拥塞判断。
 
 ## 4. 令牌桶 Pacer
 

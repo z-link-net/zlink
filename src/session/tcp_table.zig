@@ -745,8 +745,10 @@ pub fn indexTcpPcb(pcb_index: []u32, session: *const TcpSessionEntry) void {
     if (first_tombstone != common.INVALID_IDX) pcb_index[first_tombstone] = slot_idx;
 }
 
-/// 移除 PCB ID 索引（标记为墓碑）
-pub fn removeTcpPcbIndex(pcb_index: []u32, pcb_id: types.PcbId, slot_idx: u32) void {
+/// 移除 PCB ID 索引（backward-shift 删除，不产生墓碑）
+/// 长时间连接 churn 下墓碑累积会让线性探测退化为 O(table_size)；删除后把后续
+/// 探测链上仍能回移到空洞的条目前移，保持空槽终止条件。
+pub fn removeTcpPcbIndex(pcb_index: []u32, tcp_hot: []const TcpSessionEntry, pcb_id: types.PcbId, slot_idx: u32) void {
     if (pcb_id == types.PCB_ID_INVALID) return;
 
     const mask: u32 = @as(u32, @intCast(pcb_index.len - 1));
@@ -756,7 +758,24 @@ pub fn removeTcpPcbIndex(pcb_index: []u32, pcb_id: types.PcbId, slot_idx: u32) v
         const existing = pcb_index[pos];
         if (existing == common.INVALID_IDX) return;
         if (existing == slot_idx) {
-            pcb_index[pos] = common.TOMBSTONE_IDX;
+            var hole = pos;
+            var j = (pos + 1) & mask;
+            var shift_guard: usize = 0;
+            while (shift_guard < pcb_index.len) : (shift_guard += 1) {
+                const next_slot = pcb_index[j];
+                if (next_slot == common.INVALID_IDX) break;
+                if (next_slot != common.TOMBSTONE_IDX and next_slot < tcp_hot.len) {
+                    const home = tcp_hot[next_slot].pcb_id & mask;
+                    const dist_j = (j -% home) & mask;
+                    const dist_hole = (j -% hole) & mask;
+                    if (dist_j >= dist_hole) {
+                        pcb_index[hole] = next_slot;
+                        hole = j;
+                    }
+                }
+                j = (j + 1) & mask;
+            }
+            pcb_index[hole] = common.INVALID_IDX;
             return;
         }
         pos = (pos + 1) & mask;
@@ -808,4 +827,126 @@ test "tcp_table: PendingAccept backlog 按 max_pending_accepts 定容" {
     try testing.expect(!large.enqueuePendingAccept(p, 1024));
     try testing.expectEqual(@as(u32, 8), large.pending_accept_len);
     try testing.expectEqual(@as(usize, 8), large.backlog.?.len);
+}
+
+
+test "tcp_table: PCB 索引 backward-shift 删除不累积墓碑且保持探测链" {
+    const testing = std.testing;
+    const group = struct {
+        fn run() !void {
+            const n: usize = 8;
+            var hot = [_]TcpSessionEntry{.{}} ** n;
+            var pcb_index = [_]u32{common.INVALID_IDX} ** n;
+
+            // 构造同一 home 槽的探测链（pcb_id 相差表长）
+            const ids = [_]u32{ 1, 1 + n, 1 + 2 * n, 2, 2 + n };
+            for (ids, 0..) |id, i| {
+                hot[i].pcb_id = id;
+                hot[i].in_use = true;
+                hot[i].slot_index = @intCast(i + 1);
+                indexTcpPcb(&pcb_index, &hot[i]);
+            }
+
+            // 删除链中间条目后，后续条目仍可被查找
+            removeTcpPcbIndex(&pcb_index, &hot, ids[1], 1);
+            hot[1].in_use = false;
+            for (ids, 0..) |id, i| {
+                if (i == 1) continue;
+                const found = getByPcb(&pcb_index, &hot, id) orelse return error.MissingBeforeCompaction;
+                try testing.expectEqual(@as(u32, @intCast(i)), found.slot_index - 1);
+            }
+            try testing.expect(getByPcb(&pcb_index, &hot, ids[1]) == null);
+
+            // 反复删除/插入后表中不应留下 TOMBSTONE，探测长度保持有界
+            var next_id: u32 = 1 + 3 * n;
+            for (0..200) |step| {
+                const idx = step % ids.len;
+                if (hot[idx].in_use) {
+                    removeTcpPcbIndex(&pcb_index, &hot, hot[idx].pcb_id, @intCast(idx));
+                    hot[idx].in_use = false;
+                }
+                hot[idx].pcb_id = next_id;
+                hot[idx].in_use = true;
+                hot[idx].slot_index = @intCast(idx + 1);
+                next_id += 1;
+                indexTcpPcb(&pcb_index, &hot[idx]);
+                for (&pcb_index) |slot| {
+                    if (slot == common.TOMBSTONE_IDX) return error.TombstoneCreated;
+                }
+                for (hot) |h| {
+                    if (!h.in_use) continue;
+                    _ = getByPcb(&pcb_index, &hot, h.pcb_id) orelse return error.LostAfterChurn;
+                }
+            }
+        }
+    };
+    try group.run();
+}
+
+test "tcp_table: PCB index long collision cluster delete/reinsert stress" {
+    const testing = std.testing;
+    const n: usize = 64;
+    var hot = [_]TcpSessionEntry{.{}} ** n;
+    var pcb_index = [_]u32{common.INVALID_IDX} ** n;
+
+    // 32 个 key 全部映射到同一个 home 槽（pcb_id 相差 64）
+    for (0..32) |k| {
+        const pcb_id: u32 = 1 + @as(u32, @intCast(k)) * @as(u32, @intCast(n));
+        hot[k].pcb_id = pcb_id;
+        hot[k].slot_index = @intCast(k + 1);
+        hot[k].in_use = true;
+        indexTcpPcb(&pcb_index, &hot[k]);
+    }
+    try testing.expectEqual(@as(usize, 32), countNonEmpty(&pcb_index));
+
+    // 交替删除偶数槽，验证删除链中间条目后剩余条目全部可查且无墓碑
+    for (0..32) |k| {
+        if (k % 2 == 0) {
+            const pcb_id = hot[k].pcb_id;
+            removeTcpPcbIndex(&pcb_index, &hot, pcb_id, @intCast(k));
+            hot[k].in_use = false;
+        }
+    }
+    for (&pcb_index) |slot| try testing.expect(slot != common.TOMBSTONE_IDX);
+    for (0..32) |k| {
+        if (k % 2 == 0) {
+            try testing.expect(getByPcb(&pcb_index, &hot, hot[k].pcb_id) == null);
+        } else {
+            const got = getByPcb(&pcb_index, &hot, hot[k].pcb_id) orelse return error.LookupFailed;
+            try testing.expectEqual(@as(u32, @intCast(k)), got.slot_index - 1);
+        }
+    }
+
+    // 删除剩余条目并反复插入/删除，最终表必须回到全空且无墓碑
+    for (0..32) |k| {
+        if (k % 2 == 1) {
+            removeTcpPcbIndex(&pcb_index, &hot, hot[k].pcb_id, @intCast(k));
+            hot[k].in_use = false;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), countNonEmpty(&pcb_index));
+    var next_id: u32 = 1 + 32 * @as(u32, @intCast(n));
+    for (0..200) |step| {
+        const slot: usize = step % 32;
+        if (hot[slot].in_use) {
+            removeTcpPcbIndex(&pcb_index, &hot, hot[slot].pcb_id, @intCast(slot));
+            hot[slot].in_use = false;
+        }
+        hot[slot].pcb_id = next_id;
+        hot[slot].slot_index = @intCast(slot + 1);
+        hot[slot].in_use = true;
+        next_id += 1;
+        indexTcpPcb(&pcb_index, &hot[slot]);
+        for (&pcb_index) |idx| try testing.expect(idx != common.TOMBSTONE_IDX);
+        const got = getByPcb(&pcb_index, &hot, hot[slot].pcb_id) orelse return error.LostAfterChurn;
+        try testing.expectEqual(@as(u32, @intCast(slot)), got.slot_index - 1);
+    }
+}
+
+fn countNonEmpty(pcb_index: []const u32) usize {
+    var c: usize = 0;
+    for (pcb_index) |s| {
+        if (s != common.INVALID_IDX and s != common.TOMBSTONE_IDX) c += 1;
+    }
+    return c;
 }

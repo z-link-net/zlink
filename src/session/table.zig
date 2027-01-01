@@ -1085,7 +1085,7 @@ pub const SessionTable = struct {
                         self.tcp.unbind(s, h1);
                     }
                 }
-                tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot);
+                tcp_table_mod.removeTcpPcbIndex(self.pcb_index, self.tcp.hot, s.pcb_id, slot);
                 self.unindexSocketId(socket_id);
                 self.tcp.free(slot);
                 _ = self.evictions.fetchAdd(1, .monotonic);
@@ -1141,7 +1141,7 @@ pub const SessionTable = struct {
                         self.tcp.unbind(s, h1);
                     }
                 }
-                tcp_table_mod.removeTcpPcbIndex(self.pcb_index, s.pcb_id, slot_idx);
+                tcp_table_mod.removeTcpPcbIndex(self.pcb_index, self.tcp.hot, s.pcb_id, slot_idx);
             }
         }
         self.tcp.free(slot_idx);

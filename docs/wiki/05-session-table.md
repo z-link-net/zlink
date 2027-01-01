@@ -16,7 +16,7 @@ pub const ListenerHandle = struct { slot: u32, generation: u32 };
 ```
 
 - `slot` 是会话表物理槽位下标；`generation` 在槽位复用时递增。
-- 每次解引用前由 `getByConnHandle` 等校验代数，**杜绝悬垂句柄**（use-after-close）。
+- 每次解引用前由 `getByConnHandle` 等校验代数，**防止悬垂句柄**（use-after-close）。
 - `slot == 0` 保留为无效句柄（`ConnHandle.invalid()`）。
 - TCP 与 UDP 句柄共享同一 handle 空间：UDP 槽位从 `udpSlotBase()`
   （= `tcp_slot_count`，**不含 listener**）分段，`totalHandleSlots()` = `tcp_slot_count + udp_slot_count + 1`

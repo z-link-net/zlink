@@ -53,7 +53,7 @@
 | 18 | [术语表](18-glossary.md) | 架构/句柄/内存/TCP/CC/时序术语与源码符号对照 |
 | 19 | [端到端数据流图解](19-dataflow-diagrams.md) | 主循环顺序、RX 帧旅程与计数器对账、三次握手、TX 双通路、定时器闭环、容量一览 |
 | 20 | [ARP 内存安全与待发队列管理](20-arp-memory-safety.md) | pending_queue PacketBuf 泄漏修复、MAX_PENDING_PACKETS 无界增长防护、回调注入机制 |
-| 21 | [ECN 显式拥塞通知](21-ecn-explicit-congestion.md) | RFC 3168 完整实现路径：SYN 协商、CE 检测、ECE 回显、CWR 清除、CC 联动 |
+| 21 | [ECN 显式拥塞通知](21-ecn-explicit-congestion.md) | RFC 3168 实现路径：SYN 协商、CE 检测、ECE 回显、CWR 清除、CC 联动 |
 | 22 | [日志降级与热路径性能优化](22-log-derating-hotpath.md) | warn→debug 降级策略、SLOW 日志 builtin 守卫、Timer 频率控制、零开销原则 |
 
 ## 快速链接

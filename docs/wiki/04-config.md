@@ -82,7 +82,7 @@
 | `tcp_persist_interval_ms` | 1000 | 零窗口探测间隔 |
 
 > 逐字段是否真正生效的对照表见 [06 TCP 栈](06-tcp-stack.md) §9；
-> 另需注意 DoS/超时阈值（`DosProtectionConfig`）**不在 `Config` 里**，引擎固定取内置默认值。
+> DoS 阈值经 `Config.dos`（`DosProtectionConfig`）提供；其中超时子结构多数仍未接线，速率/开关阈值见 §9 与 [14](14-dos-flowcontrol.md) §2.5。
 
 ## 5. TcpConfig（协议参数核心）
 
@@ -98,7 +98,9 @@
 | `max_rx_window_bytes` | 1 MiB | 通告给对端的接收窗口上限（与 `max_rx_frames_per_conn` 物理帧数解耦） |
 | `rx_fastpath_enabled` | `true` | TCP RX 快速路径 |
 | `ooo_mode` | `.bitmap_segmented` | 乱序重组模式：`list` / `fast_slots` / `bitmap_segmented`（见 [06](06-tcp-stack.md)） |
-| `enable_delayed_ack` | `true` | 延迟 ACK/聚合确认，减少纯 ACK 消耗 TX ring |
+| `enable_delayed_ack` | `true` | 延迟 ACK/聚合确认，减少纯 ACK 消耗 TX ring；`false` 强制立即 ACK |
+| `delayed_ack_timeout_ms` | `40` | 延迟 ACK 上限定时器（RFC 1122 §4.2.3.2 要求 ≤500ms；校验范围 1..500，0 或 >500 返回 `Invalid`） |
+| `defer_pure_ack` | `false` | `true` 时被推迟的 ACK 不再走“TX 环空则立即纯 ACK”启发式，仅由上限定时器/捎带收敛；用于抑制跨进程部署下每请求一个独立纯 ACK（真实承载区间 ACK 仍需搭载 ACK） |
 | `tx_inline_payload_cap` | 1500 | `pending_tx` 内联负载上限（≤9000 以支持 jumbo） |
 | `icmp_rate_window_frames` / `icmp_rate_budget_frames` | 1024 / 512 | ICMP Echo 应答限速（预算 0 = 不限）；budget ≤ window |
 | `syn_cookie_slot_seconds` / `syn_cookie_accepted_slots` | 64 / 2 | SYN Cookie 时间槽与重放容忍深度 |
@@ -166,7 +168,7 @@
 > 仍存在的口径差异：预算表用**未取整的配置值**，而会话/定时器/事件实际按 2 的幂分配；
 > 另外 `RouteTable` 的 DXR 一级表（`1 << 24` 个 u32 = 64 MiB，首次 `addRoute` 才分配）不在公式内。
 
-## 9. 未接线字段总表（全量 71 字段核验）
+## 9. 未接线字段总表（全量 74 字段核验，2026-12-31）
 
 核验方法：提取 `config.zig` 全部字段名，逐个统计 `config.zig` 之外的 `cfg.*` 读取点
 （排除注释与同名结构体干扰）。**2026-10-31 Phase 4 后，`config.zig` 里不再存在“完全无读取点”的字段**
@@ -183,8 +185,9 @@ Phase 4 删除了 `enable_stats`，并把剩下 4 个字段接成真实语义）
 
 > 共同规律：旧版的“能过校验但不生效”已不再成立——这 4 个字段要么变成**硬约束**（不一致即启动失败），
 > 要么变成**显式失败**（`NotSupported`）。设计上它们仍是“约束型”而非“行为型”字段。
-> 此外，DoS/超时阈值（`DosProtectionConfig`）根本不在此文件内，引擎固定取内置默认值，
-> **不可经 `Config` 覆盖**（[14](14-dos-flowcontrol.md) §5）。
+> DoS 阈值经 `Config.dos`（`DosProtectionConfig`）提供；其中速率/开关字段已接线，
+> 超时子结构多数字段仍未接线；zlstack 通过 `[zlink] dos_*` 映射其中 8 个字段
+> （[14](14-dos-flowcontrol.md) §2.5）。
 >
 > 逐字段的 A/B 定论见 [fix-plan 附录 A / 附录 C](../fix-plan.md)。
 

@@ -1,6 +1,6 @@
 # zlink Repo Wiki 首页
 
-> 本 Wiki 基于源码实际核查撰写（核对分支：`dev`，核对时间：CURRENT，2026-12-11）。文中数字为核查时 `wc -l` 实测值，随开发会小幅漂移。
+> 本 Wiki 基于源码实际核查撰写（核对分支：`dev`，核对时间：CURRENT，2026-12-31）。文中数字为核查时 `wc -l` 实测值，随开发会小幅漂移。
 > **本 Wiki 是 zlink 的文档主入口**：旧的编号设计文档（`docs/01_guide.md` ~
 > `docs/15_flow-tcp-state-machine.md`，中英 30 篇）已于 2026-10-31 全部删除。
 
@@ -10,12 +10,12 @@
 外部驱动（无内置事件循环）、O(1) 会话查找、引用计数零拷贝缓冲区。它是 zlstack 体系的协议层，
 **不是**完整的用户态网络栈运行时。
 
-## 规模与近期变更（2026-12-11）
+## 规模与近期变更（2026-12-31）
 
 | 维度 | 数据 |
 |------|------|
-| 源码规模 | `src/` 92 个 `.zig` 文件、33,892 行 |
-| 测试声明 | 顶层 305 个 `test`（298 命名 + 7 匿名） |
+| 源码规模 | `src/` 94 个 `.zig` 文件、35,239 行（2026-12-31 实测） |
+| 测试声明 | 顶层 330 个 `test`（323 命名 + 7 匿名，2026-12-31 实测） |
 | Wiki 页数 | 23 页（Home + 01-22） |
 
 2026-12 变更：
@@ -27,6 +27,7 @@
 - 强化 ARP 帧校验（拒绝无效发送者，处理地址探测边界）
 - UDP 路由选择重构
 - 注释统一为中文
+- TCP 延时 ACK 上限定时器与 `defer_pure_ack` 配置；`ZLSTACK_TCP_SESSION_TRACE`（非空且非 0）会话诊断；x86_64 CRC32C 会话哈希、PCB backward-shift 删除、Scoreboard 丢失段检测 O(N)
 
 ## Wiki 目录
 
@@ -35,7 +36,7 @@
 | 01 | [项目总览](01-overview.md) | 定位、能力矩阵、在 zlstack 体系中的角色、API 稳定性分级 |
 | 02 | [架构设计](02-architecture.md) | 分层架构、Engine 门面与子系统、RX/TX 数据流、跨 shard 共享引擎 |
 | 03 | [Engine API 参考](03-engine-api.md) | 初始化、会话、收发、事件、时间推进、诊断 API 全清单 |
-| 04 | [配置参考](04-config.md) | Config 全部字段、默认值、校验规则、内存预算模型、**14 个 TableConfig 字段的实际分配核对**与 **71 字段接线状态总表**（2026-10-31 Phase 4 后无误接字段；`enable_nagle=true` 显式 `NotSupported`）|
+| 04 | [配置参考](04-config.md) | Config 全部字段、默认值、校验规则、内存预算模型、**14 个 TableConfig 字段的实际分配核对**与 **74 字段接线状态总表**（2026-10-31 Phase 4 后无误接字段；`enable_nagle=true` 显式 `NotSupported`）|
 | 05 | [会话表与句柄](05-session-table.md) | 三层哈希索引、PortMap/WayCache、分片、句柄代数机制；⚠️ 监听器占用 TCP 槽位（死数组已删，碰撞统计已随 F-17 修复）|
 | 06 | [TCP 协议栈](06-tcp-stack.md) | 状态机、快速路径、乱序重组、重传、SACK Scoreboard、DSACK、SYN Cookie、参数默认值、死字段与 **握手选项（MSS/WS/SACK）接线现状** |
 | 07 | [拥塞控制框架](07-congestion-control.md) | vtable 接线矩阵、NewReno+PRR、BBRv1 常量全集与 `smooth_pacing` 坑、Pacer、BBRv2 |
@@ -45,7 +46,7 @@
 | 11 | [外部集成指南](11-integration.md) | zlstack/zlwebserver 如何消费 zlink、零拷贝契约、共享视图 |
 | 12 | [限制与路线图](12-limitations-roadmap.md) | 当前实现边界（12 条，MSS/WS 与监听器容量均已于 2026-10-31 修复）、F-1~F-23 已修复清单（F-17 碰撞统计同日修复）、扩展准入条件、Wiki 事实修正全量清单 |
 | 13 | [可观测性与诊断](13-observability.md) | Stats 67 字段分组、`stage_*` 阶段计数器、PerfProbe、事件队列语义、丢包归因流程 |
-| 14 | [DoS 防护、流控与资源限额](14-dos-flowcontrol.md) | 四类速率限制、半开控制（阈值不可经 Config 覆盖）、窗口流控公式、各层接线现状 |
+| 14 | [DoS 防护、流控与资源限额](14-dos-flowcontrol.md) | 四类速率限制、半开控制（阈值经 `Config.dos` 与 zlstack `[zlink] dos_*` 可配）、窗口流控公式、各层接线现状 |
 | 15 | [源码地图](15-code-map.md) | 目录职责与源码入口（文件总数按 2026-12 实测为 92；分目录明细待随模块拆分重测） |
 | 16 | [协议合规矩阵](16-protocol-compliance.md) | RFC 对应、门控开关默认值、ICMP 支持矩阵、已知注释偏差 |
 | 17 | [故障排查 FAQ](17-troubleshooting.md) | 13 类典型现象：判据 + 处理动作（含 IPv6 被判 `NotSupported` 丢弃） |

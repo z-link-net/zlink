@@ -202,4 +202,13 @@ MAX_PENDING_EVENTS = 1048576            // src/core/engine_helpers.zig
 
 ---
 
+### 2.5 TCP 会话诊断（环境变量开关，2026-12-29）
+
+设置 `ZLSTACK_TCP_SESSION_TRACE` 为非空且非 `0`（注意前缀为 `ZLSTACK_`）打开会话诊断字段更新（`engine_init.zig`），
+默认关闭零开销/冷字段清零。异常关闭时 `diagLogTcpClose`（`engine_session_shared.zig`）输出
+RX/TX/ACK 时间与计数轨迹：若 idle ≥ 300ms、发送后又有 RX、仍有未确认包、或只收不发，则打印
+`last_rx_age_ms` / `last_send_age_ms` / `last_ack_age_ms` / `last_event_age_ms`、`unacked` 等。
+新增统计计数：`tcp_flow_cache_cross_shard_drops`（跨分片 flow cache 丢弃）、
+`tcp_rx_unknown_data_drops`（未知数据丢弃）。
+
 **上一章**：[12 限制与路线图](12-limitations-roadmap.md) ｜ **下一章**：[14 DoS 防护、流控与资源限额](14-dos-flowcontrol.md) ｜ **返回**：[Wiki 首页](Home.md)

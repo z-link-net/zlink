@@ -70,7 +70,8 @@ Shard（shard_size = size / TABLE_SHARD_COUNT；group_count = shard_size / 8）
 
 尺寸与标记（默认 `size = DEFAULT_TABLE_SIZE = 262144`）：`shard_size = 65536`、
 `group_count = 8192`、`mask = shard_size - 1`；`INVALID_IDX = 0xFFFFFFFF`、
-`TOMBSTONE_IDX = 0xFFFFFFFE`。
+`TOMBSTONE_IDX = 0xFFFFFFFE`（主桶开放寻址仍使用墓碑；**PCB 索引**自 `0c7e4a6` 起删除采用
+backward-shift，不再产生墓碑，避免长时间连接 churn 下线性探测退化）。
 
 `SessionGroup` 布局（common.zig:179）：`control: [8]u8 align(64)` + `slots: [8]u32`：
 
@@ -87,9 +88,12 @@ Shard（shard_size = size / TABLE_SHARD_COUNT；group_count = shard_size / 8）
   `*% 0x85ebca6b`/`0xc2b2ae35`）再 `(h2/8) % len`，以降低与 L1 的同址冲突；
 - 插入优先级同样为 **L1 Group → L2 Group → 主桶链表**（`bind`），
   组索引由 `g1_idx = (h1 / 8) % level1_groups.len` 得出；
-- 哈希本身由 `hashKeyFull(key, seed)` → `types.hashKeyWithSeed`（session/types.zig:415）计算：
-  **不是 SipHash**，而是自定义的乘法-异或混列（将四元组打包为 lo/hi 两个 u64，
-  用 `0x517cc1b727220a95`/`0x6c62272e07bb0142` 乘散、`>>31`/`>>27` 雪崩后取低 32 位）；
+- 哈希本身由 `hashKeyFull(key, seed)` → `types.hashKeyWithSeed`（session/types.zig）计算：
+  **不是 SipHash**；2027-01-01（commit `0c7e4a6`）起在 x86_64 且 CPU 支持 SSE4.2 时，
+  将四元组打包为 lo/hi 两个 u64 后连同 seed 前 8 字节 `s` 依次 `crc32q`（初值 `0xFFFFFFFF`，
+  结果取反后低 32 位），否则回退乘法-异或混列（`(lo^s) *% 0x517cc1b727220a95`、
+  `(hi^s) *% 0x6c62272e07bb0142`，混列 + 二次乘散后取低 32 位）；
+  另有按 2 的幂次分组索引优化减少取模；
   `seed` 取 `Config.hash_seed`（`?[16]u8`）的**前 8 字节**；
   **未配置时默认从 `platform.random()`（getrandom）取随机 16 字节种子**（table.zig:361），
   源码注释明确：“固定 seed 会让攻击者预先算出碰撞”——因此生产环境不应显式指定 seed，

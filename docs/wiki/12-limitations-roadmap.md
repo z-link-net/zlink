@@ -15,7 +15,7 @@
 | 7 | 拥塞控制可插拔但基础 | README：当前实现仍以基础能力为主；BBRv2 等高级算法默认不启用 |
 | 8 | 不做 VLAN | [src/l2/ethernet.zig](../../src/l2/ethernet.zig) 注释明示仅处理 14 字节基础头 |
 | 9 | IPv6 扩展头与分片 | ✅ 已接入 RX（2026-10-31，见 §1.1 F-11）：`parseWithExtensions` 跳过 {0,43,51,60}，分片交 `ipv6_reassembly` 重组后交付；`reassembly.ipv6_*` 两字段随之转正 |
-| 10 | 配置字段存在“能通过校验但不生效” | ✅ 已清零（2026-10-31，见 §1.1 F-16/F-20）：`timers.arp_cache_timeout_ms`、`timers.ndp_cache_timeout_ms`、`tcp.init_cwnd_segments` 已接线；剩余 5 个字段全部落地——`memory.max_buffers`/`prealloc_buffers` 成为 `validate()` 硬约束、`memory.buffer_size` 定位为校验基准、`tcp.enable_nagle=true` 显式 `NotSupported`、`enable_stats` 删除。71 个字段中**没有**“完全无读取点”的字段，清单见 [04](04-config.md) §9 与 [fix-plan 附录 A/附录 C](../fix-plan.md) |
+| 10 | 配置字段存在“能通过校验但不生效” | ✅ 已清零（2026-10-31，见 §1.1 F-16/F-20）：`timers.arp_cache_timeout_ms`、`timers.ndp_cache_timeout_ms`、`tcp.init_cwnd_segments` 已接线；剩余 5 个字段全部落地——`memory.max_buffers`/`prealloc_buffers` 成为 `validate()` 硬约束、`memory.buffer_size` 定位为校验基准、`tcp.enable_nagle=true` 显式 `NotSupported`、`enable_stats` 删除。74 个字段中**没有**“完全无读取点”的字段，清单见 [04](04-config.md) §9 与 [fix-plan 附录 A/附录 C](../fix-plan.md) |
 | 11 | TCP MSS / 窗口缩放是“半接线” | ✅ 已修复（2026-10-31，见 §1.1 F-12/F-13）：`engine_helpers.synOptionLayout` 成为 SYN/SYN-ACK 选项与本地缩放状态的单一来源；MSS 按 `mtu-40/60` 与 `tx_inline_payload_cap` 计算，对端 MSS 进入 `snd_mss` 并约束发送分段。**残留边界**：无状态 SYN Cookie（32 位纯 SipHash）无法保存对端 WS/MSS，被动打开按未知处理（`snd_wscale=0`、`peer_mss=0`，只会低估窗口，不会超发），见 [06](06-tcp-stack.md) §9.4 |
 | 12 | 监听器容量语义与配置不符 | ✅ 已修复 2026-10-31（见 §1.1 F-18/F-19）：监听器仍占 TCP 槽位（可建连接 = `nextPow2(max_tcp_conn)` − 监听器数），这是设计而非缺陷；`max_listeners` 是真实配额（`listen()` 前置 `countActiveListeners >= max_listeners` 拒绝），两个从未写入的 `listener_buckets`/`listener_groups` 数组已删除，`calculateMemorySize()` 的 `handle_slots` 也去掉了该项；accept backlog 按 `max_pending_accepts` 定容，见 [04](04-config.md) §3.1 |
 
@@ -99,7 +99,7 @@
 | [16](16-protocol-compliance.md) §3 | ICMP 差错报文“常量已定义但无生成路径” | `buildDestUnreach` / `buildTimeExceeded` 已实现且有单测，但 `engine_icmp.zig` 当时未接线（**2026-10-31 Port Unreachable 已接线**，见 §1.1 F-15）|
 | [16](16-protocol-compliance.md) §4 | （未记录） | 新增：UDP-v6 校验和为 0 被当作合法跳过（违背 RFC 8200）；ARP 老化时间曾不读配置（**已接线**）|
 | [06](06-tcp-stack.md) §9（新增）| 未区分“可配置”与“已生效” | 实测当时：`arp_cache_timeout_ms`、`ndp_cache_timeout_ms`、`init_cwnd_segments` 与 `TimeoutConfig` 六个字段中的五个均**无消费点**（前三项 **2026-10-31 已接线**，见 §1.1 F-16）|
-| [19](19-dataflow-diagrams.md) §4 | 半开衰减周期写作 2s | 实为 `tcp_syn_timeout_ms = 30000ms`；且整组 DoS 阈值**不可经 Config 覆盖**（`DosProtector.init(.{})`）|
+| [19](19-dataflow-diagrams.md) §4 | 半开衰减周期写作 2s | 实为 `tcp_syn_timeout_ms = 30000ms`；当时整组 DoS 阈值不可经 Config 覆盖（2026-12-21 起可经 `Config.dos` / zlstack `[zlink] dos_*` 配置，见 [14](14-dos-flowcontrol.md) §2.5）|
 | [08](08-udp-l2l3.md) §5、§9 | IPv6 “扩展头链遍历”与“分片重组”写成已生效 | 两者均为库能力：`ipv6.parse` 的 `payload_offset` 恒 40，`parseExtHeaders`/`parseFragHdr`/`ipv6_reassembly` 仅单测调用、引擎未实例化；**IPv6 分片包直接丢**（新增 [17](17-troubleshooting.md) §9 排障条目）|
 | [04](04-config.md) §2、§9 | `buffer_size` / `max_buffers` / `prealloc_buffers` 描述为有效约束 | `Pool.initWithConfig` 只读 `pool_size_*` 与 `packet_headroom`，三者**均无运行时消费点**；全量 72 字段核验后汇总为 §9 未接线总表 |
 | [04](04-config.md) §5、[16](16-protocol-compliance.md) §2 | `enable_nagle` = “关闭即等价 TCP_NODELAY” | 该字段**无读取点**，实现里不存在 Nagle 合流；`enable_stats` 同属死字段（**2026-10-31 已处理**：`enable_nagle=true` 显式 `NotSupported`、`enable_stats` 删除，见 §1.1 F-20）|

@@ -161,10 +161,9 @@ pub const Scoreboard = struct {
         while (i < self.count) : (i += 1) {
             var entry = &self.entries[i];
 
-            // 1. 无交集
-            if (tcp.seqLe(right, entry.seq) or tcp.seqLe(entry.end_seq, left)) {
-                continue;
-            }
+            // 1. 区间有序：right <= entry.seq 时后续 entry.seq 只会更大，可提前结束
+            if (tcp.seqLe(right, entry.seq)) break;
+            if (tcp.seqLe(entry.end_seq, left)) continue;
 
             // 2. 完全包含 entry
             if (tcp.seqLe(left, entry.seq) and tcp.seqLe(entry.end_seq, right)) {
@@ -242,32 +241,29 @@ pub const Scoreboard = struct {
         const effective_mss: u32 = if (mss > 0) mss else 1460;
         const dup_thresh_bytes: u32 = DUP_THRESH_SEGMENTS * effective_mss;
 
-        var i: usize = 0;
-        while (i < self.count) : (i += 1) {
-            if (self.entries[i].state != .unacked) continue;
-
-            // 统计该 unacked 节点后方的高位 SACK 数据
-            var sacked_segs_after: u32 = 0;
-            var sacked_bytes_after: u32 = 0;
-            var total_segs_after: u32 = 0;
-
-            var j: usize = i + 1;
-            while (j < self.count) : (j += 1) {
-                total_segs_after += 1;
-                if (self.entries[j].state == .sacked) {
-                    sacked_segs_after += 1;
-                    sacked_bytes_after +|= self.entries[j].len();
+        // 单次反向扫描：维护当前 entry 之后的 sacked 段数/字节数与总段数，
+        // 将原 O(N^2) 的后方重扫降为 O(N)。
+        var sacked_segs_after: u32 = 0;
+        var sacked_bytes_after: u32 = 0;
+        var total_segs_after: u32 = 0;
+        var i: usize = self.count;
+        while (i > 0) {
+            i -= 1;
+            if (self.entries[i].state == .unacked) {
+                // 1. 标准 RFC 6675 规则：满足 3-DupThresh 段数或 3*MSS 字节数
+                // 2. RFC 5827 早期重传 (Early Retransmit)：当后方总段数 < 3 但后方所有已发段均已被 SACK 确认时，
+                //    判定该空洞已丢失，消除小窗口/尾包 RTO 超时等待
+                if (sacked_segs_after >= DUP_THRESH_SEGMENTS or
+                    sacked_bytes_after >= dup_thresh_bytes or
+                    (total_segs_after > 0 and sacked_segs_after == total_segs_after))
+                {
+                    self.entries[i].state = .lost;
                 }
             }
-
-            // 1. 标准 RFC 6675 规则：满足 3-DupThresh 段数或 3*MSS 字节数
-            // 2. RFC 5827 早期重传 (Early Retransmit)：当后方总段数 < 3 但后方所有已发段均已被 SACK 确认时，
-            //    判定该空洞已丢失，消除小窗口/尾包 RTO 超时等待
-            if (sacked_segs_after >= DUP_THRESH_SEGMENTS or
-                sacked_bytes_after >= dup_thresh_bytes or
-                (total_segs_after > 0 and sacked_segs_after == total_segs_after))
-            {
-                self.entries[i].state = .lost;
+            total_segs_after += 1;
+            if (self.entries[i].state == .sacked) {
+                sacked_segs_after += 1;
+                sacked_bytes_after +|= self.entries[i].len();
             }
         }
 
@@ -378,4 +374,100 @@ test "tcp_scoreboard: Scoreboard flightSize = outstanding - sacked - lost (satur
     try testing.expectEqual(@as(u32, 1000), sb.flightSize(1000, 3500));
     // sacked+lost 超过 outstanding 时饱和到 0（不回绕）
     try testing.expectEqual(@as(u32, 0), sb.flightSize(2000, 2200));
+}
+
+fn sbEntryInvariants(sb: *const Scoreboard) !void {
+    const testing = std.testing;
+    var total: u64 = 0;
+    for (0..sb.count) |i| {
+        try testing.expect(sb.entries[i].end_seq != sb.entries[i].seq);
+        if (i > 0) {
+            try testing.expect(!tcp.seqLt(sb.entries[i].seq, sb.entries[i - 1].end_seq));
+        }
+        total += sb.entries[i].len();
+    }
+}
+
+test "tcp_scoreboard: overlapping and duplicate SACK blocks merge correctly" {
+    const testing = std.testing;
+    var sb = Scoreboard.init();
+    sb.insertTx(1000, 5000, 1); // [1000,6000)
+    try testing.expectEqual(@as(usize, 1), sb.count);
+
+    const b1 = [1]SackBlock{.{ .left = 2000, .right = 3000 }};
+    sb.updateSackBlocks(&b1, 1000, 1000);
+    try testing.expectEqual(@as(u32, 1000), sb.sackedBytes());
+    try sbEntryInvariants(&sb);
+
+    // 重叠块 [2500,4000) 与 [2000,3000) 合并为 [2000,4000)
+    const b2 = [1]SackBlock{.{ .left = 2500, .right = 4000 }};
+    sb.updateSackBlocks(&b2, 1000, 1000);
+    try testing.expectEqual(@as(u32, 2000), sb.sackedBytes());
+    try sbEntryInvariants(&sb);
+
+    // 重复块与块内重叠块不应重复计数
+    const b3 = [2]SackBlock{
+        .{ .left = 2000, .right = 4000 },
+        .{ .left = 2600, .right = 3500 },
+    };
+    sb.updateSackBlocks(&b3, 1000, 1000);
+    try testing.expectEqual(@as(u32, 2000), sb.sackedBytes());
+    try sbEntryInvariants(&sb);
+    try testing.expectEqual(@as(u32, 4000), sb.high_sacked);
+}
+
+test "tcp_scoreboard: cumulative ack trims and evicts sacked entries" {
+    const testing = std.testing;
+    var sb = Scoreboard.init();
+    sb.insertTx(1000, 5000, 1);
+    const blocks = [2]SackBlock{
+        .{ .left = 2000, .right = 3000 },
+        .{ .left = 4000, .right = 5000 },
+    };
+    sb.updateSackBlocks(&blocks, 1000, 1000);
+    try testing.expectEqual(@as(u32, 2000), sb.sackedBytes());
+
+    sb.onCumulativeAck(2500);
+    try sbEntryInvariants(&sb);
+    try testing.expectEqual(@as(u32, 1500), sb.sackedBytes());
+    try testing.expect(sb.count > 0 and sb.entries[0].seq == 2500);
+
+    sb.onCumulativeAck(5000);
+    try testing.expectEqual(@as(u32, 0), sb.sackedBytes());
+    try testing.expectEqual(@as(usize, 1), sb.count);
+    sb.onCumulativeAck(6000);
+    try testing.expectEqual(@as(usize, 0), sb.count);
+}
+
+test "tcp_scoreboard: sequence number wrap SACK and cumulative ack" {
+    const testing = std.testing;
+    var sb = Scoreboard.init();
+    const base: u32 = 0xFFFF_FF00;
+    sb.insertTx(base, 0x300, 1); // wrap to [.., 0x200)
+    const wrapped_blocks = [1]SackBlock{.{ .left = 0xFFFF_FF80, .right = 0x180 }};
+    sb.updateSackBlocks(&wrapped_blocks, base, 0x80);
+    try testing.expectEqual(@as(u32, 0x200), sb.sackedBytes());
+    try sbEntryInvariants(&sb);
+
+    sb.onCumulativeAck(0xFFFF_FFC0);
+    try sbEntryInvariants(&sb);
+    try testing.expectEqual(@as(u32, 0x200 - 0x40), sb.sackedBytes());
+
+    sb.onCumulativeAck(0x200);
+    try testing.expectEqual(@as(usize, 0), sb.count);
+}
+
+test "tcp_scoreboard: RFC6675 loss marking and retransmit state transition" {
+    const testing = std.testing;
+    var sb = Scoreboard.init();
+    sb.insertTx(1000, 2000, 1);
+    const blocks = [1]SackBlock{.{ .left = 1500, .right = 2000 }};
+    sb.updateSackBlocks(&blocks, 1000, 100); // 500B sacked >= 3*100
+    try testing.expect(sb.loss_hole_count >= 1);
+    try testing.expect(sb.loss_bytes >= 500);
+    const retrans = sb.getNextRetransmit() orelse return error.ExpectedLostSegment;
+    try testing.expectEqual(@as(u32, 1000), retrans.seq);
+    try testing.expectEqual(SegmentState.retransmitted, sb.entries[0].state);
+    try testing.expectEqual(@as(u8, 1), sb.entries[0].retrans_count);
+    try testing.expect(sb.getNextRetransmit() == null);
 }

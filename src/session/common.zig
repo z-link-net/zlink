@@ -214,6 +214,8 @@ pub const Shard = struct {
     level2_groups: []SessionGroup,
     /// 分片内掩码
     mask: u32,
+    /// group_count 为 2 的幂次时的组索引掩码；0 表示长度不是 2 的幂次（回退取模）
+    group_mask: u32 = 0,
 };
 
 /// 热/冷数据分离的泛型协议表
@@ -248,6 +250,9 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
 
         /// 初始化协议表
         pub fn init(allocator: std.mem.Allocator, size: u32, max_sessions: u32) !Self {
+            // shard_size/group_count 的掩码与 group_mask 优化依赖 2 的幂次布局；
+            // 最小 64 保证 shard_size>=16、group_count>=2。
+            if (size < 64 or !std.math.isPowerOfTwo(size)) return error.InvalidTableSize;
             // 历史任务10: 仅预留虚拟地址空间，不触碰物理页。
             // allocator.alloc 不写内存 → 惰性按需提交（Linux demand paging）。
             const hot = try allocator.alloc(THot, max_sessions);
@@ -274,6 +279,10 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
                 }
 
                 shard.mask = shard_size - 1;
+                shard.group_mask = if (std.math.isPowerOfTwo(group_count) and group_count > 1)
+                    @as(u32, @intCast(group_count - 1))
+                else
+                    0;
             }
 
             return Self{
@@ -400,6 +409,13 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return self.findByHash(key, full_hash);
         }
 
+        /// 组索引：group_count 为 2 的幂次时用掩码替代运行时整数取模。
+        inline fn groupIndex(shard: *const Shard, value: u32, groups_len: usize) usize {
+            if (shard.group_mask != 0) return @as(usize, value) & @as(usize, shard.group_mask);
+            if (groups_len <= 1) return 0;
+            return @as(usize, value) % groups_len;
+        }
+
         /// 根据预计算哈希值查找会话
         /// 查找顺序：Level-1 Group → Level-2 Group → 主哈希桶链表
         pub fn findByHash(self: *const Self, key: types.PcbKey, full_hash: u32) ?*THot {
@@ -407,11 +423,11 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const h1 = full_hash & shard.mask;
             const h2_ctrl = @as(u8, @intCast(full_hash & 0x7F));
 
-            const g1_idx = (h1 / 8) % (shard.level1_groups.len);
+            const g1_idx = groupIndex(shard, h1 >> 3, shard.level1_groups.len);
             if (self.findInGroup(&shard.level1_groups[g1_idx], h2_ctrl, key)) |s| return s;
 
             const h2 = hashKeyL2(h1, shard.mask);
-            const g2_idx = (h2 / 8) % (shard.level2_groups.len);
+            const g2_idx = groupIndex(shard, h2 >> 3, shard.level2_groups.len);
             if (self.findInGroup(&shard.level2_groups[g2_idx], h2_ctrl, key)) |s| return s;
 
             var idx = shard.buckets[h1];
@@ -452,11 +468,11 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
             session.next = INVALID_IDX;
 
-            const g1_idx = (h1 / 8) % (shard.level1_groups.len);
+            const g1_idx = groupIndex(shard, h1 >> 3, shard.level1_groups.len);
             if (self.insertIntoGroup(&shard.level1_groups[g1_idx], h2_ctrl, slot_idx)) return;
 
             const h2 = hashKeyL2(h1, shard.mask);
-            const g2_idx = (h2 / 8) % (shard.level2_groups.len);
+            const g2_idx = groupIndex(shard, h2 >> 3, shard.level2_groups.len);
             if (self.insertIntoGroup(&shard.level2_groups[g2_idx], h2_ctrl, slot_idx)) return;
 
             var idx = shard.buckets[h1];
@@ -477,14 +493,14 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const h2_ctrl = @as(u8, @intCast(full_hash & 0x7F));
             const slot_idx = @as(u32, @intCast((@intFromPtr(session) - @intFromPtr(self.hot.ptr)) / @sizeOf(THot)));
 
-            const g1_idx = (h1 / 8) % (shard.level1_groups.len);
+            const g1_idx = groupIndex(shard, h1 >> 3, shard.level1_groups.len);
             if (self.removeFromGroup(&shard.level1_groups[g1_idx], h2_ctrl, slot_idx)) {
                 session.next = INVALID_IDX;
                 return;
             }
 
             const h2 = hashKeyL2(h1, shard.mask);
-            const g2_idx = (h2 / 8) % (shard.level2_groups.len);
+            const g2_idx = groupIndex(shard, h2 >> 3, shard.level2_groups.len);
             if (self.removeFromGroup(&shard.level2_groups[g2_idx], h2_ctrl, slot_idx)) {
                 session.next = INVALID_IDX;
                 return;
@@ -571,7 +587,7 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             const shard = self.getShard(full_hash);
             const h1 = full_hash & shard.mask;
             const h2 = if (level == .l1) h1 else hashKeyL2(h1, shard.mask);
-            const g_idx = (h2 / 8) % (if (level == .l1) shard.level1_groups.len else shard.level2_groups.len);
+            const g_idx = groupIndex(shard, h2 >> 3, if (level == .l1) shard.level1_groups.len else shard.level2_groups.len);
             return if (level == .l1) &shard.level1_groups[g_idx] else &shard.level2_groups[g_idx];
         }
 
@@ -599,4 +615,22 @@ pub fn ProtocolTable(comptime Proto: core.Proto, comptime THot: type, comptime T
             return false;
         }
     };
+}
+
+test "common: protocol table validates power-of-two size and sets group_mask" {
+    const testing = std.testing;
+    const TestHot = struct { next: u32 = INVALID_IDX, in_use: bool = false };
+    const TestCold = struct {};
+
+    try testing.expectError(error.InvalidTableSize, ProtocolTable(.tcp, TestHot, TestCold).init(testing.allocator, 32, 16));
+    try testing.expectError(error.InvalidTableSize, ProtocolTable(.tcp, TestHot, TestCold).init(testing.allocator, 96, 16));
+
+    var table = try ProtocolTable(.tcp, TestHot, TestCold).init(testing.allocator, 128, 32);
+    defer table.deinit();
+    // size=128 → shard_size=32 → group_count=4 → group_mask=3
+    for (table.shards) |shard| {
+        try testing.expectEqual(@as(u32, 3), shard.group_mask);
+        try testing.expectEqual(@as(u32, 31), shard.mask);
+        try testing.expectEqual(@as(usize, 4), shard.level1_groups.len);
+    }
 }

@@ -152,8 +152,8 @@ per-core stats、drop reason counters（stage_* 诊断）、CI 门禁、正式 R
 - 架构与代码地图：[02](02-architecture.md)、[15](15-code-map.md)；
 - 外部集成：[11](11-integration.md)；
 - 缺陷台账与验收门禁：[docs/fix-plan.md](../fix-plan.md)；
-- 文档导航：[docs/INDEX.md](../INDEX.md)；
-- 体系级：[docs/INDEX.md](../../../docs/INDEX.md)（工作区根）。
+- 文档导航：[docs/index.md](../index.md)；
+- 体系级：[docs/index.md](../../../docs/index.md)（工作区根）。
 
 > 旧的编号设计文档（`docs/01_guide.md` ~ `docs/15_flow-tcp-state-machine.md`，中英 30 篇）
 > 已于 2026-10-31 全部删除：它们写于 2026-07，与当前实现的文件路径、调用链、状态机

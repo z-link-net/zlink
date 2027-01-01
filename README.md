@@ -1,6 +1,6 @@
 # zlink
 
-> 完整文档导航见 [docs/INDEX.md](docs/INDEX.md)（含 [Repo Wiki](docs/wiki/Home.md)）
+> 完整文档导航见 [docs/index.md](docs/index.md)（含 [Repo Wiki](docs/wiki/Home.md)） · 架构图：[docs/archify/zlink-architecture.html](docs/archify/zlink-architecture.html)
 
 
 > 校对范围：`README`、`src/lib.zig`、`src/core/engine.zig`、`src/core/config.zig`、`docs/wiki/`  
@@ -118,7 +118,7 @@ if (engine.peekTx()) |_| {
 
 | 文档 | 说明 |
 |------|------|
-| [docs/INDEX.md](docs/INDEX.md) | **文档统一导航**（Repo Wiki 23 页 + 修复台账） |
+| [docs/index.md](docs/index.md) | **文档统一导航**（Repo Wiki 23 页 + 修复台账） |
 | [docs/wiki/Home.md](docs/wiki/Home.md) | Repo Wiki 首页（基于源码核查的实现事实、代码地图与故障排查） |
 | [01-overview.md](docs/wiki/01-overview.md) | 项目总览与使用入口 |
 | [02-architecture.md](docs/wiki/02-architecture.md) | 架构设计 |

@@ -116,7 +116,7 @@
 
 ## 9. 相关章节
 
-- 全部章节索引：[Home](Home.md)、[docs/INDEX.md](../INDEX.md)
+- 全部章节索引：[Home](Home.md)、[docs/index.md](../index.md)
 - 架构总览：[02](02-architecture.md)
 - 端到端图解：[19](19-dataflow-diagrams.md)
 
